@@ -2148,4 +2148,63 @@ static inline int cpde_inject_moving_wall_c(
     return touched;
 }
 
+/* Cut-cell wall-safe trilinear evaluation of channel `ch` at continuous domain point `(wx, wy, wz)`!
+ * Solid corner voxels (`is_solid == true`) are excluded from the 8-corner interpolation weights
+ * (`sum(w_open * u) / sum(w_open)`) so solid bulkheads NEVER drag adjacent boundary fluid values toward 0! */
+static inline double cpde_eval_trilinear_c(
+    const uint32_t* dir, const uint32_t* headers, const float* src_f,
+    int bdim, int n_ch, int wall_mode, int ch,
+    double ox, double oy, double oz, double cell_h,
+    double wx, double wy, double wz
+) {
+    if (ch < 0 || ch >= n_ch || cell_h <= 1e-12) return 0.0;
+    const int gvox = bdim * 4;
+    double ux = ((wx - ox) / cell_h) - 0.5;
+    double uy = ((wy - oy) / cell_h) - 0.5;
+    double uz = ((wz - oz) / cell_h) - 0.5;
+    int i0 = (int)floor(ux), j0 = (int)floor(uy), k0 = (int)floor(uz);
+    double fx = ux - (double)i0, fy = uy - (double)j0, fz = uz - (double)k0;
+
+    double w_sum = 0.0, v_sum = 0.0;
+    for (int dz = 0; dz <= 1; dz++) {
+        double wz_w = dz ? fz : (1.0 - fz);
+        int vz_r = k0 + dz;
+        for (int dy = 0; dy <= 1; dy++) {
+            double wy_w = wz_w * (dy ? fy : (1.0 - fy));
+            int vy_r = j0 + dy;
+            for (int dx = 0; dx <= 1; dx++) {
+                double w = wy_w * (dx ? fx : (1.0 - fx));
+                if (w <= 0.0) continue;
+                int vx_r = i0 + dx;
+                bool oob = (vx_r < 0 || vx_r >= gvox || vy_r < 0 || vy_r >= gvox || vz_r < 0 || vz_r >= gvox);
+                if (oob && wall_mode != 0) {
+                    if (wall_mode == 1) continue; /* Solid box wall excluded from fluid average */
+                    w_sum += w;                   /* Open `0.0` vacuum outside */
+                    continue;
+                }
+                int vx = (wall_mode == 0) ? cpde_wrap_coord(vx_r, gvox) : vx_r;
+                int vy = (wall_mode == 0) ? cpde_wrap_coord(vy_r, gvox) : vy_r;
+                int vz = (wall_mode == 0) ? cpde_wrap_coord(vz_r, gvox) : vz_r;
+                int bi = ((vz >> 2) * bdim + (vy >> 2)) * bdim + (vx >> 2);
+                uint32_t sl = dir[bi];
+                if (sl == 0u) {
+                    w_sum += w;
+                } else if ((sl & CPDE_FOLD_BIT) != 0u) {
+                    uint32_t pay = sl & CPDE_PAYLOAD30;
+                    if ((pay & 0x3FFF0000u) == CPDE_SOLID_FOLD_TAG) continue;
+                    w_sum += w;
+                    if (ch == 0) v_sum += w * ((double)(pay & 0xFFFFu) * (1.0 / 256.0));
+                } else {
+                    uint32_t pid = sl & CPDE_PAYLOAD30;
+                    int bit = cpde_local_bit(vx & 3, vy & 3, vz & 3);
+                    if (cpde_hdr_bit(&headers[(size_t)pid * 8u], 2, bit)) continue;
+                    w_sum += w;
+                    v_sum += w * (double)src_f[((size_t)pid * (size_t)n_ch + (size_t)ch) * 64u + (size_t)bit];
+                }
+            }
+        }
+    }
+    return (w_sum > 1e-12) ? (v_sum / w_sum) : 0.0;
+}
+
 #endif /* CARP_PDE_RUNTIME_H */

@@ -12,10 +12,12 @@
 ;;     vacuum brick garbage collection (`sleep-eps`).
 ;; =============================================================================
 
+(load-once "../carp-math/transform.carp")
 (load-once "../carp-blas/carp-blas.carp")
 (relative-include "pde_runtime.h")
 
 (use Double)
+(use Vector3)
 
 (deftemplate cpde-flt-arr-ptr (Fn [(Ref (Array Float))] (Ptr Float))
   "float* $NAME(Array* a)" "$DECL { return (float*)a->data; }")
@@ -90,12 +92,24 @@
   "void $NAME(uint32_t* sh, float* df, int pcap, int nch)"
   "$DECL { cpde_unpack_f16_buf_to_f32(sh, df, pcap, nch); }")
 
+(deftemplate cpde-eval-trilinear-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       Int Int Int Int
+       Double Double Double Double
+       Double Double Double] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, float* sf,
+                int bd, int nch, int wm, int ch,
+                double ox, double oy, double oz, double h,
+                double wx, double wy, double wz)"
+  "$DECL { return cpde_eval_trilinear_c(dir, hdr, sf, bd, nch, wm, ch, ox, oy, oz, h, wx, wy, wz); }")
+
 (deftype PdeGrid [
   pool       RingPool
   blas       PyramidBlas64
   n-ch       Int
   pool-cap   Int
   cell-h     Double
+  origin     (Vector3 Double) ;; Physical world-space corner `(ox, oy, oz)` of voxel `(0, 0, 0)`!
   wall-mode  Int            ;; `0` = periodic, `1` = closed impermeable box, `2` = open `P = 0` vacuum!
   wake-eps   Double
   sleep-eps  Double
@@ -141,12 +155,16 @@
           lut    (Array.replicate 1024 &fz)
           mrk    (Array.replicate nb &0)
           h      (if (> cell-h 0.00001) cell-h 1.0)
+          orig   (Vector3.init 0.0 0.0 0.0)
           wm     (Int.clamp 0 2 wall-mode)
           we     (if (> wake-eps 0.0) wake-eps 0.0005)
           se     (if (and (> sleep-eps 0.0) (< sleep-eps we)) sleep-eps (* 0.30 we))]
       (do
         (cpde-init-mat-lut-c (cpde-flt-arr-ptr &lut))
-        (PdeGrid.init rp pb nch pcap h wm we se 0 ba bb ha hb mp lut mrk 1))))
+        (PdeGrid.init rp pb nch pcap h orig wm we se 0 ba bb ha hb mp lut mrk 1))))
+
+  (defn set-origin-pos! [g pos]
+    (PdeGrid.set-origin! g @pos))
 
   ;; Configure programmable 256-entry material properties for `mat-id` (`0..255`):
   ;;   `sigma`         : Electrical conductivity (`>= 0.0`)
@@ -811,4 +829,145 @@
           @(PdeGrid.wall-mode g)
           (cblas-int-arr-ptr &act) na
           vx-ch vy-ch vz-ch @(PdeGrid.cell-h g)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine-Agnostic Physical Domain Primitives:
+  ;;   1. Continuous `R^3` Cut-Cell Trilinear Evaluation (`eval-at`, `eval-vec3-at`, `eval-grad-at`)
+  ;;   2. Generic Raw `64`-Bit (`lo32, hi32`) `4x4x4` Brick Obstacle Mask (`set-brick-solid-mask!`)
+  ;;   3. Analytic Radial Gaussian / Smooth-Ball Source Term (`add-radial!`)
+  ;; ---------------------------------------------------------------------------
+
+  (defn eval-at [g ch pt]
+    (let [blas (PdeGrid.blas g)
+          orig (PdeGrid.origin g)]
+      (cpde-eval-trilinear-c
+        (cslab-arr-ptr (PyramidBlas64.dir blas))
+        (cslab-arr-ptr (PyramidBlas64.headers blas))
+        (cpde-flt-arr-ptr (src-buf g))
+        @(PyramidBlas64.bdim blas)
+        @(PdeGrid.n-ch g)
+        @(PdeGrid.wall-mode g)
+        ch
+        @(Vector3.x orig) @(Vector3.y orig) @(Vector3.z orig)
+        @(PdeGrid.cell-h g)
+        @(Vector3.x pt) @(Vector3.y pt) @(Vector3.z pt))))
+
+  (defn eval-vec3-at [g chx chy chz pt]
+    (Vector3.init (eval-at g chx pt)
+                  (eval-at g chy pt)
+                  (eval-at g chz pt)))
+
+  (defn eval-grad-at [g ch pt]
+    (let [eps  (* 0.5 @(PdeGrid.cell-h g))
+          inve (/ 0.5 eps)
+          pxp  (Vector3.init (+ @(Vector3.x pt) eps) @(Vector3.y pt) @(Vector3.z pt))
+          pxm  (Vector3.init (- @(Vector3.x pt) eps) @(Vector3.y pt) @(Vector3.z pt))
+          pyp  (Vector3.init @(Vector3.x pt) (+ @(Vector3.y pt) eps) @(Vector3.z pt))
+          pym  (Vector3.init @(Vector3.x pt) (- @(Vector3.y pt) eps) @(Vector3.z pt))
+          pzp  (Vector3.init @(Vector3.x pt) @(Vector3.y pt) (+ @(Vector3.z pt) eps))
+          pzm  (Vector3.init @(Vector3.x pt) @(Vector3.y pt) (- @(Vector3.z pt) eps))]
+      (Vector3.init (* (- (eval-at g ch &pxp) (eval-at g ch &pxm)) inve)
+                    (* (- (eval-at g ch &pyp) (eval-at g ch &pym)) inve)
+                    (* (- (eval-at g ch &pzp) (eval-at g ch &pzm)) inve))))
+
+  ;; Bulk-set the `64`-bit (`lo32`, `hi32`) solid obstacle mask of `4x4x4` brick `(bx, by, bz)`:
+  ;;   - Automatically folds `100%`-solid bricks (`lo32 = hi32 = 0xFFFFFFFF`) inline into `FOLD_BIT` (`0` pool slots!).
+  ;;   - Automatically zeroes newly covered cells and wakes 6 neighbor bricks whenever previously solid cells open!
+  (defn set-brick-solid-mask! [g bx by bz lo32 hi32 mat-id]
+    (let [blas (PdeGrid.blas g)
+          bd   @(PyramidBlas64.bdim blas)
+          ff   (u32-f)
+          uz   (u32-z)]
+      (when (and (>= bx 0) (and (< bx bd) (and (>= by 0) (and (< by bd) (and (>= bz 0) (< bz bd))))))
+        (if (and (Uint32.= lo32 ff) (Uint32.= hi32 ff))
+          (PyramidBlas64.set-folded-brick! blas (PdeGrid.pool g) bx by bz (cpde-solid-fold-payload mat-id))
+          (let [bi        (PyramidBlas64.brick-index blas bx by bz)
+                sl        @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+                was-empty (Uint32.= sl uz)
+                was-sfold (cpde-is-solid-fold sl)]
+            (if (and was-empty (and (Uint32.= lo32 uz) (Uint32.= hi32 uz)))
+              () ;; Already empty vacuum!
+              (let [pid (PyramidBlas64.ensure-unfolded-brick! blas (PdeGrid.pool g) bx by bz false)]
+                (when (> pid 0)
+                  (let [hb     (* pid 8)
+                        hdr    (PyramidBlas64.headers blas)
+                        mp     (PdeGrid.mat-pool g)
+                        nch    @(PdeGrid.n-ch g)
+                        npairs (/ (+ nch 1) 2)
+                        fbase  (* (* pid nch) 64)
+                        hbase  (* (* pid npairs) 64)
+                        ba     (PdeGrid.buf-a g)
+                        bb     (PdeGrid.buf-b g)
+                        ha     (PdeGrid.f16-a g)
+                        hb-arr (PdeGrid.f16-b g)
+                        mb     (Byte.from-int (Int.bit-and mat-id 255))
+                        bz-b   (byte-z)]
+                    (do
+                      (when (or was-empty was-sfold) (zero-slot! g pid))
+                      (let [old-slo (if was-sfold ff @(Array.unsafe-nth hdr (+ hb 2)))
+                            old-shi (if was-sfold ff @(Array.unsafe-nth hdr (+ hb 3)))
+                            opened  (or (not (Uint32.= (Uint32.bit-and old-slo (Uint32.bit-not lo32)) uz))
+                                        (not (Uint32.= (Uint32.bit-and old-shi (Uint32.bit-not hi32)) uz)))]
+                        (do
+                          (for [bit 0 64]
+                            (let [now-s (cblas-bit? lo32 hi32 bit)
+                                  was-s (cblas-bit? old-slo old-shi bit)]
+                              (if now-s
+                                (do
+                                  (Array.aset! mp (+ (* pid 64) bit) mb)
+                                  (for [c 0 nch]
+                                    (let [idx (+ fbase (+ (* c 64) bit))]
+                                      (do (Array.aset! ba idx 0.0f) (Array.aset! bb idx 0.0f))))
+                                  (for [pr 0 npairs]
+                                    (let [hidx (+ hbase (+ (* pr 64) bit))]
+                                      (do (Array.aset! ha hidx uz) (Array.aset! hb-arr hidx uz)))))
+                                (when was-s
+                                  (Array.aset! mp (+ (* pid 64) bit) bz-b)))))
+                          (Array.aset! hdr (+ hb 0) (Uint32.bit-or @(Array.unsafe-nth hdr (+ hb 0)) lo32))
+                          (Array.aset! hdr (+ hb 1) (Uint32.bit-or @(Array.unsafe-nth hdr (+ hb 1)) hi32))
+                          (Array.aset! hdr (+ hb 2) lo32)
+                          (Array.aset! hdr (+ hb 3) hi32)
+                          (Array.aset! hdr (+ hb 4) (Uint32.bit-and @(Array.unsafe-nth hdr (+ hb 4)) (Uint32.bit-not lo32)))
+                          (Array.aset! hdr (+ hb 5) (Uint32.bit-and @(Array.unsafe-nth hdr (+ hb 5)) (Uint32.bit-not hi32)))
+                          (when opened
+                            (let [gen @(PdeGrid.step-gen g)]
+                              (do
+                                (wake-brick-at! g bx by bz gen)
+                                (wake-brick-at! g (- bx 1) by bz gen)
+                                (wake-brick-at! g (+ bx 1) by bz gen)
+                                (wake-brick-at! g bx (- by 1) bz gen)
+                                (wake-brick-at! g bx (+ by 1) bz gen)
+                                (wake-brick-at! g bx by (- bz 1) gen)
+                                (wake-brick-at! g bx by (+ bz 1) gen))))))))))))))))
+
+  ;; Add an analytic radial Gaussian (`gaussian? = true`) or compactly-supported smoothstep ball
+  ;; (`gaussian? = false`) source centered at physical domain point `center` (`(Vector3 Double)`)!
+  (defn add-radial! [g ch center radius amplitude gaussian?]
+    (when (> radius 0.000001)
+      (let [dm   (dim g)
+            h    @(PdeGrid.cell-h g)
+            orig (PdeGrid.origin g)
+            ox   @(Vector3.x orig) oy @(Vector3.y orig) oz @(Vector3.z orig)
+            cx   @(Vector3.x center) cy @(Vector3.y center) cz @(Vector3.z center)
+            i0   (Int.clamp 0 dm (Double.round (Double.floor (/ (- (- cx radius) ox) h))))
+            i1   (Int.clamp 0 dm (+ (Double.round (Double.ceil  (/ (- (+ cx radius) ox) h))) 1))
+            j0   (Int.clamp 0 dm (Double.round (Double.floor (/ (- (- cy radius) oy) h))))
+            j1   (Int.clamp 0 dm (+ (Double.round (Double.ceil  (/ (- (+ cy radius) oy) h))) 1))
+            k0   (Int.clamp 0 dm (Double.round (Double.floor (/ (- (- cz radius) oz) h))))
+            k1   (Int.clamp 0 dm (+ (Double.round (Double.ceil  (/ (- (+ cz radius) oz) h))) 1))
+            invr (/ 1.0 radius)]
+        (for [vz k0 k1]
+          (for [vy j0 j1]
+            (for [vx i0 i1]
+              (let [wx (+ ox (* (+ (Double.from-int vx) 0.5) h))
+                    wy (+ oy (* (+ (Double.from-int vy) 0.5) h))
+                    wz (+ oz (* (+ (Double.from-int vz) 0.5) h))
+                    dx (- wx cx) dy (- wy cy) dz (- wz cz)
+                    r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))]
+                (when (< r2 (* radius radius))
+                  (let [u  (* (Double.sqrt r2) invr)
+                        wt (if gaussian?
+                             (Double.exp (* -4.0 (* u u)))
+                             (let [s (- 1.0 u)] (* (* s s) (- 3.0 (* 2.0 s)))))]
+                    (set-val! g ch vx vy vz (+ (get-val g ch vx vy vz) (* amplitude wt))))))))))))
 )

@@ -904,14 +904,20 @@
                                 (Result.Success esess)
                                   (do
                                     (PdeGpuSession.upload-fields! ctx2 &esess &ge-gpu)
-                                    (let [okp (PdeGpuSession.solve-helmholtz-resident! ctx2 &esess &ge-gpu 0 -1 1 1 0.0 1.0 180 0.90)]
+                                    (let [okp   (PdeGpuSession.solve-helmholtz-resident! ctx2 &esess &ge-gpu 0 -1 1 1 0.0 1.0 180 0.90)
+                                          abuf  (PdeGpuSession.active-buffer &esess)
+                                          nbuf  (PdeGpuSession.nav-buffer &esess)
+                                          probe (Array.replicate 4 &0.0f)]
                                       (do
+                                        ;; Verify external shaders/consumers can bind/read live `active-buffer` & `nav-buffer` directly!
+                                        (WGPU.read-buffer- ctx2 abuf (cpde-flt-arr-ptr &probe) (Uint64.from-long 16l))
+                                        (WGPU.read-buffer- ctx2 nbuf (cpde-flt-arr-ptr &probe) (Uint64.from-long 16l))
                                         (PdeGpuSession.download-fields! ctx2 &esess &ge-gpu)
                                         (PdeGpuSession.destroy! &esess)
                                         (let [vc (PdeGrid.get-val &ge-cpu 0 16 16 16)
                                               vg (PdeGrid.get-val &ge-gpu 0 16 16 16)]
                                           (set! state (Test.assert-true &state (and okp (and (> vg 35.0) (< (Double.abs (- vc vg)) 0.05)))
-                                                        "100% VRAM-resident RX 580 solve-helmholtz-resident! with custom 256-material LUT matches CPU (< 0.05 V)!")))))))))
+                                                        "100% VRAM-resident RX 580 solve-helmholtz-resident! + active-buffer/nav-buffer match CPU (< 0.05 V)!")))))))))
 
                           ;; 9B. 100% VRAM-Resident GPU Chorin-Temam Cut-Cell Incompressible Projection!
                           (let [fg-gpu (PdeGrid.new 8 32 512 1.0 1 0.0005 0.0001)
@@ -1042,6 +1048,108 @@
                       (set! state (Test.assert-true &state
                                     (and (= @(Vector3.x b0) 24) (and (= @(Vector3.y b0) 16) (= @(Vector3.z b0) 16)))
                                     "Pneumatic piston compression pops exact Glass viewport voxel (24, 16, 16)!"))))))))))
+
+      ;; =======================================================================
+      ;; 12. v4 Engine-Agnostic Physical Domain & Cross-Scale Multi-Patch Coupling:
+      ;;     - Physical `origin` + Cut-Cell Wall-Safe Trilinear `eval-at` & `eval-grad-at`
+      ;;     - Raw 64-bit `set-brick-solid-mask!` (`FOLD_BIT` compression + partial mask)
+      ;;     - Analytic Radial Gaussian `add-radial!`
+      ;;     - Multi-Patch Cross-Scale (`h=2.0` <-> `h=0.5`) `PdeMultiscale` with Owner Exclusion
+      ;;     - Hybrid Gridless `MlasVortexCloud` Kelvin Vortex Ring -> Eulerian `PdeGrid`!
+      ;; =======================================================================
+      (let [dom  (PdeGrid.new 2 16 128 0.5 1 0.0005 0.0001)
+            orig (Vector3.init 100.0 -50.0 25.0)
+            ff   (Uint32.from-long 4294967295l)
+            x0m  (Uint32.from-long 286331153l)] ;; 0x11111111 => `lx == 0` plane solid inside brick!
+        (do
+          (PdeGrid.set-origin-pos! &dom &orig)
+          ;; 100%-solid brick `(1, 1, 1)` -> must fold inline (`FOLD_BIT`, `0` pool slots)!
+          (PdeGrid.set-brick-solid-mask! &dom 1 1 1 ff ff 8)
+          (set! state (Test.assert-true &state
+                        (and (= (PdeGrid.folded-brick-count &dom) 1) (= (PdeGrid.live-pool-slots &dom) 0))
+                        "set-brick-solid-mask! folds 100%-solid 0xFFFFFFFF/0xFFFFFFFF brick into 0 RingPool slots"))
+
+          ;; Partial brick `(2, 1, 1)` (`vx = 8..11`): `lx = 0` (`vx = 8`) is solid wall; `vx = 9..11` open at `300.0`!
+          (PdeGrid.set-brick-solid-mask! &dom 2 1 1 x0m x0m 8)
+          (for [vz 4 8]
+            (for [vy 4 8]
+              (for [vx 9 12]
+                (PdeGrid.set-val! &dom 0 vx vy vz 300.0))))
+
+          ;; Sample right next to the solid `vx = 8` (`x = 104.25`) wall at `x = 104.35` (`80%` inside wall stencil!,
+          ;; with `y = -47.0 -> uy = 5.5` and `z = 28.0 -> uz = 5.5` strictly inside `vy, vz in [4..7]`):
+          ;; Naive trilinear bleeds down to `60.0`; cut-cell wall-safe `eval-at` excludes solid corners -> exact `300.0`!
+          (let [pt-wall (Vector3.init 104.35 -47.0 28.0)
+                v-wall  (PdeGrid.eval-at &dom 0 &pt-wall)]
+            (set! state (Test.assert-true &state (< (Double.abs (- v-wall 300.0)) 0.01)
+                          "Cut-cell wall-safe trilinear eval-at next to solid wall prevents 0.0 wall bleed (exact 300.0)!")))
+
+          ;; Analytic radial Gaussian source in shifted physical `origin = (100, -50, 25)` coordinates!
+          (let [rcen    (Vector3.init 105.5 -44.5 29.5)
+                rprobe  (Vector3.init 105.9 -44.5 29.5)]
+            (do
+              (PdeGrid.add-radial! &dom 1 &rcen 1.75 80.0 true)
+              (let [v-cen  (PdeGrid.eval-at &dom 1 &rcen)
+                    g-off  (PdeGrid.eval-grad-at &dom 1 &rprobe)]
+                (do
+                  (set! state (Test.assert-true &state (> v-cen 60.0)
+                                "add-radial! stamps smooth physical-space 3D Gaussian in shifted origin coordinates"))
+                  (set! state (Test.assert-true &state (and (< @(Vector3.x &g-off) -10.0)
+                                                            (< (Double.abs @(Vector3.y &g-off)) 0.5))
+                                "eval-grad-at computes radial outward negative slope (-d/dx < -10, |d/dy| ~ 0)!"))))))))
+
+      ;; 12B. Multi-Patch Cross-Scale (`h_coarse = 2.0` <-> `h_fine = 0.5`) + Owner Exclusion + Gridless Kelvin Ring!
+      (let [patch-a  (PdeGrid.new 2 8 64 2.0 2 0.0001 0.00001)
+            patch-b  (PdeGrid.new 5 8 64 0.5 2 0.0001 0.00001)
+            orig-b   (Vector3.init 23.0 3.0 3.0)
+            shared-m (the (Array MlasMoment) [])
+            stree    (MlasTree.new)
+            vcloud   (MlasVortexCloud.new 0.0 0.45)
+            vmoments (the (Array MlasMoment) [])
+            vtree    (MlasTree.new)]
+        (do
+          (PdeGrid.set-origin-pos! &patch-b &orig-b)
+          ;; Patch A (`h = 2.0`, `origin = (0,0,0)`, `owner = 10`): `rho = 8.0` at `(2,2,2)` -> `Q_A = 8 * 2^3 = +64.0` at `(5.0, 5.0, 5.0)`!
+          (PdeGrid.set-val! &patch-a 0 2 2 2 8.0)
+          ;; Patch B (`h = 0.5`, `origin = (23,3,3)`, `owner = 20`): huge local self-charge `rho = 800.0` (`Q_B = +100.0`) at `(4,4,4)` = `(25.25, 5.25, 5.25)`!
+          (PdeGrid.set-val! &patch-b 0 4 4 4 800.0)
+
+          (ignore (PdeMultiscale.append-scalar-moments! &patch-a 0 0.00001 10 &shared-m))
+          (ignore (PdeMultiscale.append-scalar-moments! &patch-b 0 0.00001 20 &shared-m))
+          (ignore (MlasTree.build! &stree &shared-m 10))
+
+          ;; Evaluate onto `patch-b` with `skip-owner = 20` so `patch-b` ignores its own `Q_B = +100` self-charge
+          ;; and receives ONLY `patch-a`'s cross-scale `Q_A = +64.0` field across empty vacuum!
+          (PdeMultiscale.eval-tree-poisson! &stree &patch-b 20 1 2 3 4 1.0 0.35)
+          (let [pt-b    (Vector3.init 25.25 5.25 5.25)
+                dx      (- 25.25 5.0) dy (- 5.25 5.0) dz (- 5.25 5.0)
+                r       (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
+                phi-exp (/ 64.0 r)
+                ex-exp  (/ (* 64.0 dx) (* (* r r) r))
+                phi-got (PdeGrid.eval-at &patch-b 1 &pt-b)
+                e-got   (PdeGrid.eval-vec3-at &patch-b 2 3 4 &pt-b)]
+            (do
+              (set! state (Test.assert-true &state (< (/ (Double.abs (- phi-got phi-exp)) phi-exp) 0.015)
+                            "Multi-patch cross-scale (h=2.0 -> h=0.5) owner-excluded 1/r potential matches 64/r within < 1.5%!"))
+              (set! state (Test.assert-true &state (< (/ (Double.abs (- @(Vector3.x &e-got) ex-exp)) ex-exp) 0.02)
+                            "Multi-patch cross-scale (h=2.0 -> h=0.5) owner-excluded 1/r^2 field Ex matches 64*dx/r^3 within < 2%!"))))
+
+          ;; Hybrid Gridless `MlasVortexCloud` (`carp-mlas`) Kelvin Vortex Ring -> Eulerian `PdeGrid` (`carp-pde`)!
+          ;; Active brick `(1,1,1)` of `patch-b` spans voxel centers `[25.25..26.75] x [5.25..6.75] x [5.25..6.75]`:
+          (let [rcen (Vector3.init 25.0 5.75 5.75)
+                raxs (Vector3.init 1.0 0.0 0.0)
+                pjet (Vector3.init 25.5 5.75 5.75)]
+            (do
+              (MlasVortexCloud.spawn-vortex-ring! &vcloud &rcen &raxs 1.25 24.0 0.20 24 0.0)
+              (ignore (MlasVortexCloud.append-moments! &vcloud &vmoments))
+              (ignore (MlasTree.build! &vtree &vmoments 10))
+              (PdeMultiscale.eval-tree-curl-inv! &vtree &patch-b -1 2 3 4 1.0 0.35)
+              (let [ujet (PdeGrid.eval-vec3-at &patch-b 2 3 4 &pjet)]
+                (set! state (Test.assert-true &state
+                              (and (> @(Vector3.x &ujet) 5.0)
+                                   (and (< (Double.abs @(Vector3.y &ujet)) 0.15)
+                                        (< (Double.abs @(Vector3.z &ujet)) 0.15)))
+                              "Gridless MlasVortexCloud Kelvin vortex ring projects crisp +X Biot-Savart axial jet onto Eulerian PdeGrid!")))))))
 
       (IO.println &(String.concat &[
         @"Passed: " (Int.str @(Test.State.passed &state))

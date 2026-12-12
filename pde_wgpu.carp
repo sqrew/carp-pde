@@ -374,6 +374,22 @@
   (defn vram-field-bytes [sess]
     (* (* @(PdeGpuSession.field-words sess) 4) 2))
 
+  ;; Zero-copy VRAM buffer handle getters so any external compute shader / volumetric raymarcher
+  ;; can bind the live ping-pong PDE field (`active-buffer`) and brick directory/headers (`nav-buffer`)
+  ;; directly in VRAM with `0` CPU readback!
+  (defn active-buffer [sess]
+    (if (= @(PdeGpuSession.gpu-ping sess) 0)
+      @(PdeGpuSession.b-ping-a sess)
+      @(PdeGpuSession.b-ping-b sess)))
+
+  (defn scratch-buffer [sess]
+    (if (= @(PdeGpuSession.gpu-ping sess) 0)
+      @(PdeGpuSession.b-ping-b sess)
+      @(PdeGpuSession.b-ping-a sess)))
+
+  (defn nav-buffer [sess]
+    @(PdeGpuSession.b-nav sess))
+
   ;; Release all persistent GPU bind groups, storage buffers, and pipeline
   (defn destroy! [sess]
     (do

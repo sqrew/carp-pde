@@ -80,9 +80,13 @@
         vx vy vz)))
 
   ;; Integrate net pressure force `F` and torque `tau` exerted by the PDE fluid/gas onto
-  ;; solid cut-cell walls inside inclusive voxel box `[x0..x1] x [y0..y1] x [z0..z1]` about `com`.
+  ;; solid cut-cell walls inside inclusive voxel box `[x0..x1] x [y0..y1] x [z0..z1]` about physical `com`.
   (defn integrate-wall-wrench [g p-or-rho-ch temp-ch r-gas x0 x1 y0 y1 z0 z1 com]
     (let [blas (PdeGrid.blas g)
+          orig (PdeGrid.origin g)
+          cx   (- @(Vector3.x com) @(Vector3.x orig))
+          cy   (- @(Vector3.y com) @(Vector3.y orig))
+          cz   (- @(Vector3.z com) @(Vector3.z orig))
           out6 (Array.replicate 6 &0.0)]
       (do
         (cpde-wall-wrench-c
@@ -94,7 +98,7 @@
           @(PdeGrid.wall-mode g)
           p-or-rho-ch temp-ch r-gas @(PdeGrid.cell-h g)
           x0 x1 y0 y1 z0 z1
-          @(Vector3.x com) @(Vector3.y com) @(Vector3.z com)
+          cx cy cz
           (cblas-dbl-arr-ptr &out6))
         (PdeWrench.init
           (Vector3.init @(Array.unsafe-nth &out6 0)
@@ -138,7 +142,11 @@
   ;; and adiabatic compression work onto all open fluid cells bordering solid walls in `[x0..x1]x[y0..y1]x[z0..z1]`!
   (defn inject-wall-velocity! [g x0 x1 y0 y1 z0 z1 lin-vel ang-vel com
                                rho-ch temp-ch vx-ch vy-ch vz-ch gamma dt]
-    (let [blas (PdeGrid.blas g)]
+    (let [blas (PdeGrid.blas g)
+          orig (PdeGrid.origin g)
+          cx   (- @(Vector3.x com) @(Vector3.x orig))
+          cy   (- @(Vector3.y com) @(Vector3.y orig))
+          cz   (- @(Vector3.z com) @(Vector3.z orig))]
       (cpde-inject-moving-wall-c
         (cslab-arr-ptr (PyramidBlas64.dir blas))
         (cslab-arr-ptr (PyramidBlas64.headers blas))
@@ -149,7 +157,7 @@
         x0 x1 y0 y1 z0 z1
         @(Vector3.x lin-vel) @(Vector3.y lin-vel) @(Vector3.z lin-vel)
         @(Vector3.x ang-vel) @(Vector3.y ang-vel) @(Vector3.z ang-vel)
-        @(Vector3.x com)     @(Vector3.y com)     @(Vector3.z com)
+        cx cy cz
         rho-ch temp-ch vx-ch vy-ch vz-ch
         gamma @(PdeGrid.cell-h g) dt)))
 
