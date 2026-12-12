@@ -29,26 +29,26 @@
   "$DECL { return cpde_is_voxel_solid_global(dir, hdr, bd, wm, vx, vy, vz); }")
 
 (deftemplate cpde-wall-wrench-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
        Int Int Int Int Int Double Double
        Int Int Int Int Int Int
        Double Double Double (Ptr Double)] ())
-  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf,
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* fpal,
               int bd, int nch, int wm, int pch, int tch, double rg, double h,
               int x0, int x1, int y0, int y1, int z0, int z1,
               double cx, double cy, double cz, double* out6)"
-  "$DECL { cpde_integrate_wall_wrench_c(dir, hdr, sf, bd, nch, wm, pch, tch, rg, h, x0, x1, y0, y1, z0, z1, cx, cy, cz, out6); }")
+  "$DECL { cpde_integrate_wall_wrench_ex(dir, hdr, sf, fpal, bd, nch, wm, pch, tch, rg, h, x0, x1, y0, y1, z0, z1, cx, cy, cz, out6); }")
 
 (deftemplate cpde-scan-ruptures-lut-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Float)
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Float)
        Int Int Int Int Int Double Double Int
        Int Int Int Int Int Int (Ptr Int) Int] Int)
-  "int $NAME(uint32_t* dir, uint32_t* hdr, float* sf, uint8_t* mp, float* lut,
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* fpal, uint8_t* mp, float* lut,
              int bd, int nch, int wm, int pch, int tch,
              double rg, double tlim, int mth,
              int x0, int x1, int y0, int y1, int z0, int z1,
              int* out_xyz, int max_out)"
-  "$DECL { return cpde_scan_thin_wall_ruptures_lut_c(dir, hdr, sf, mp, lut, bd, nch, wm, pch, tch, rg, tlim, mth, x0, x1, y0, y1, z0, z1, out_xyz, max_out); }")
+  "$DECL { return cpde_scan_thin_wall_ruptures_lut_ex(dir, hdr, sf, mp, lut, fpal, bd, nch, wm, pch, tch, rg, tlim, mth, x0, x1, y0, y1, z0, z1, out_xyz, max_out); }")
 
 (deftemplate cpde-inject-moving-wall-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
@@ -93,6 +93,7 @@
           (cslab-arr-ptr (PyramidBlas64.dir blas))
           (cslab-arr-ptr (PyramidBlas64.headers blas))
           (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+          (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
           @(PyramidBlas64.bdim blas)
           @(PdeGrid.n-ch g)
           @(PdeGrid.wall-mode g)
@@ -118,6 +119,7 @@
                     (cslab-arr-ptr (PyramidBlas64.dir blas))
                     (cslab-arr-ptr (PyramidBlas64.headers blas))
                     (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+                    (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
                     (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
                     (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
                     @(PyramidBlas64.bdim blas)
@@ -143,23 +145,41 @@
   (defn inject-wall-velocity! [g x0 x1 y0 y1 z0 z1 lin-vel ang-vel com
                                rho-ch temp-ch vx-ch vy-ch vz-ch gamma dt]
     (let [blas (PdeGrid.blas g)
+          bd   @(PyramidBlas64.bdim blas)
+          dir  (PyramidBlas64.dir blas)
+          gen  @(PdeGrid.step-gen g)
+          bx0  (Int.clamp 0 (- bd 1) (/ (- x0 1) 4))
+          bx1  (Int.clamp 0 (- bd 1) (/ (+ x1 1) 4))
+          by0  (Int.clamp 0 (- bd 1) (/ (- y0 1) 4))
+          by1  (Int.clamp 0 (- bd 1) (/ (+ y1 1) 4))
+          bz0  (Int.clamp 0 (- bd 1) (/ (- z0 1) 4))
+          bz1  (Int.clamp 0 (- bd 1) (/ (+ z1 1) 4))
           orig (PdeGrid.origin g)
           cx   (- @(Vector3.x com) @(Vector3.x orig))
           cy   (- @(Vector3.y com) @(Vector3.y orig))
           cz   (- @(Vector3.z com) @(Vector3.z orig))]
-      (cpde-inject-moving-wall-c
-        (cslab-arr-ptr (PyramidBlas64.dir blas))
-        (cslab-arr-ptr (PyramidBlas64.headers blas))
-        (cpde-flt-arr-ptr (PdeGrid.src-buf g))
-        @(PyramidBlas64.bdim blas)
-        @(PdeGrid.n-ch g)
-        @(PdeGrid.wall-mode g)
-        x0 x1 y0 y1 z0 z1
-        @(Vector3.x lin-vel) @(Vector3.y lin-vel) @(Vector3.z lin-vel)
-        @(Vector3.x ang-vel) @(Vector3.y ang-vel) @(Vector3.z ang-vel)
-        cx cy cz
-        rho-ch temp-ch vx-ch vy-ch vz-ch
-        gamma @(PdeGrid.cell-h g) dt)))
+      (do
+        ;; Unfold any `CPDE_STATE_FOLD_TAG` bricks bordering moving walls before imparting `P * dV`!
+        (for [bz bz0 (+ bz1 1)]
+          (for [by by0 (+ by1 1)]
+            (for [bx bx0 (+ bx1 1)]
+              (let [bi (PyramidBlas64.brick-index blas bx by bz)
+                    sl @(Array.unsafe-nth dir bi)]
+                (when (cpde-is-state-fold sl)
+                  (PdeGrid.wake-brick-at! g bx by bz gen))))))
+        (cpde-inject-moving-wall-c
+          (cslab-arr-ptr (PyramidBlas64.dir blas))
+          (cslab-arr-ptr (PyramidBlas64.headers blas))
+          (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+          bd
+          @(PdeGrid.n-ch g)
+          @(PdeGrid.wall-mode g)
+          x0 x1 y0 y1 z0 z1
+          @(Vector3.x lin-vel) @(Vector3.y lin-vel) @(Vector3.z lin-vel)
+          @(Vector3.x ang-vel) @(Vector3.y ang-vel) @(Vector3.z ang-vel)
+          cx cy cz
+          rho-ch temp-ch vx-ch vy-ch vz-ch
+          gamma @(PdeGrid.cell-h g) dt))))
 
   (defn- in-box? [vx vy vz x0 x1 y0 y1 z0 z1]
     (and (>= vx x0) (and (<= vx x1)
