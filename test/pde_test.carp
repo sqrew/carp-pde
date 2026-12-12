@@ -118,6 +118,47 @@
   (MhdAdvect.step-cpu! g params dt 1)
   (PdeGrid.project-incompressible! g 0 1 2 6 7 dt 6))
 
+;; -----------------------------------------------------------------------------
+;; PDE #6: 3D Quantum Schrödinger Wavepacket (`:integrator :rk2` vs `:euler`!)
+;;         `d(psi_r)/dt = -(hbar/2) lap(psi_i) + V * psi_i`
+;;         `d(psi_i)/dt = +(hbar/2) lap(psi_r) - V * psi_r`
+;; -----------------------------------------------------------------------------
+(defpde SchrodingerEuler
+  [:channels   [psi-r psi-i pot]
+   :params     [hbar]
+   :integrator :euler]
+  (dt! psi-r (+ (* (* -0.5 hbar) (laplacian psi-i)) (* pot psi-i)))
+  (dt! psi-i (- (* (*  0.5 hbar) (laplacian psi-r)) (* pot psi-r))))
+
+(defpde SchrodingerRK2
+  [:channels   [psi-r psi-i pot]
+   :params     [hbar]
+   :integrator :rk2]
+  (dt! psi-r (+ (* (* -0.5 hbar) (laplacian psi-i)) (* pot psi-i)))
+  (dt! psi-i (- (* (*  0.5 hbar) (laplacian psi-r)) (* pot psi-r))))
+
+;; -----------------------------------------------------------------------------
+;; PDE #7 & #8: Auto-Promoted `8x8x8` (`±2`-Halo) 2nd-Order TVD `div-muscl`
+;;              vs 1st-Order `div-upwind`, + 4th-Order `biharmonic` Cahn-Hilliard!
+;; -----------------------------------------------------------------------------
+(defpde RusanovPlume
+  [:channels [q vx vy vz]
+   :params   [c-extra]]
+  (dt! q (neg (div-upwind (* q vx) (* q vy) (* q vz) q (+ (abs vx) c-extra)))))
+
+(defpde MusclPlume
+  [:channels   [q vx vy vz]
+   :params     [c-extra]
+   :integrator :rk2]
+  (dt! q (neg (div-muscl vx vy vz q c-extra))))
+
+(defpde CahnHilliard
+  [:channels   [u]
+   :params     [mob gamma-ch]
+   :integrator :rk2]
+  (let [mu (- (* u (* u u)) u)]
+    (dt! u (* mob (- (laplacian mu) (* gamma-ch (biharmonic u)))))))
+
 (defn assert-wgsl-compiles [ctx state wgsl label]
   (match (WGPU.create-pipeline ctx wgsl "cs_main")
     (Result.Error e)
@@ -682,6 +723,325 @@
                             "Biot-Savart curl-inv FMM matches analytical Bz = mu_0*I/(2*R) = +0.50 at loop center across vacuum!"))
               (set! state (Test.assert-true &state (and (< (Double.abs bx-c) 0.02) (< (Double.abs by-c) 0.02))
                             "In-plane Bx, By cancel symmetrically at circular current loop center"))))))
+
+      ;; =======================================================================
+      ;; 8. v3 UPGRADE #1 & #2: `:integrator :rk2` (`SSP-RK2`) Quantum Schrödinger
+      ;;    + Automatic `8x8x8` `±2`-Halo `div-muscl` & 4th-Order `biharmonic`
+      ;;    on BOTH CPU C99 & Live Radeon RX 580!
+      ;; =======================================================================
+      (set! state (Test.assert-true &state (and (SchrodingerRK2.rk2?) (not (SchrodingerEuler.rk2?)))
+                    "defpde :integrator :rk2 enables 2-stage Shu-Osher SSP-RK2"))
+      (set! state (Test.assert-true &state (and (= 6 (RusanovPlume.apron-dim))
+                                                (and (= 8 (MusclPlume.apron-dim))
+                                                     (= 8 (CahnHilliard.apron-dim))))
+                    "defpde auto-promotes apron 6x6x6 -> 8x8x8 when div-muscl, advect2, or biharmonic is used!"))
+
+      ;; 8A. Quantum probability norm `int |psi|^2 dV` conservation: `:rk2` vs `:euler` + Live RX 580!
+      (let [q-eul (PdeGrid.new 3 32 512 1.0 1 0.0002 0.00005)
+            q-rk2 (PdeGrid.new 3 32 512 1.0 1 0.0002 0.00005)
+            q-gpu (PdeGrid.new 3 32 512 1.0 1 0.0002 0.00005)
+            qpar  [0.65]
+            norm0 0.0]
+        (do
+          (for [vz 10 22]
+            (for [vy 10 22]
+              (for [vx 10 22]
+                (let [dx (- (+ (Double.from-int vx) 0.5) 16.0)
+                      dy (- (+ (Double.from-int vy) 0.5) 16.0)
+                      dz (- (+ (Double.from-int vz) 0.5) 16.0)
+                      r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                      env (Double.exp (* -0.28 r2))
+                      pr  (* env (Double.cos (* 0.8 dx)))
+                      pi  (* env (Double.sin (* 0.8 dx)))]
+                  (when (> env 0.0005)
+                    (do
+                      (set! norm0 (+ norm0 (+ (* pr pr) (* pi pi))))
+                      (PdeGrid.set-val! &q-eul 0 vx vy vz pr) (PdeGrid.set-val! &q-eul 1 vx vy vz pi)
+                      (PdeGrid.set-val! &q-rk2 0 vx vy vz pr) (PdeGrid.set-val! &q-rk2 1 vx vy vz pi)
+                      (PdeGrid.set-val! &q-gpu 0 vx vy vz pr) (PdeGrid.set-val! &q-gpu 1 vx vy vz pi)))))))
+          (SchrodingerEuler.step-cpu! &q-eul &qpar 0.08 22)
+          (SchrodingerRK2.step-cpu!   &q-rk2 &qpar 0.08 22)
+
+          (let [n-eul 0.0
+                n-rk2 0.0]
+            (do
+              (for [vz 6 26]
+                (for [vy 6 26]
+                  (for [vx 6 26]
+                    (let [er (PdeGrid.get-val &q-eul 0 vx vy vz) ei (PdeGrid.get-val &q-eul 1 vx vy vz)
+                          rr (PdeGrid.get-val &q-rk2 0 vx vy vz) ri (PdeGrid.get-val &q-rk2 1 vx vy vz)]
+                      (do
+                        (set! n-eul (+ n-eul (+ (* er er) (* ei ei))))
+                        (set! n-rk2 (+ n-rk2 (+ (* rr rr) (* ri ri)))))))))
+              (let [err-eul (/ (Double.abs (- n-eul norm0)) norm0)
+                    err-rk2 (/ (Double.abs (- n-rk2 norm0)) norm0)]
+                (do
+                  (set! state (Test.assert-true &state (< err-rk2 0.005)
+                                ":integrator :rk2 conserves 3D quantum Schrödinger probability norm within < 0.5%"))
+                  (set! state (Test.assert-true &state (< (* 15.0 err-rk2) err-eul)
+                                ":integrator :rk2 cuts skew-symmetric wave energy drift by > 15x over Forward Euler!"))))))
+
+          ;; 8B. 2nd-Order TVD `div-muscl` vs 1st-Order `div-upwind` + 4th-Order `biharmonic` + Live RX 580!
+          (let [p-rus (PdeGrid.new 4 32 512 1.0 0 0.0001 0.00002)
+                p-mus (PdeGrid.new 4 32 512 1.0 0 0.0001 0.00002)
+                p-mgp (PdeGrid.new 4 32 512 1.0 0 0.0001 0.00002)
+                ch-c  (PdeGrid.new 1 16 128 1.0 0 0.0001 0.00002)
+                ch-g  (PdeGrid.new 1 16 128 1.0 0 0.0001 0.00002)
+                ppar  [0.0]
+                chpar [0.15 0.35]]
+            (do
+              ;; Uniform `+X` flow `vx = 1.0` carrying a sharp localized top-hat/steep smoke packet across brick borders!
+              (for [vz 8 24]
+                (for [vy 8 24]
+                  (for [vx 4 28]
+                    (let [dx (- (+ (Double.from-int vx) 0.5) 10.5)
+                          dy (- (+ (Double.from-int vy) 0.5) 16.0)
+                          dz (- (+ (Double.from-int vz) 0.5) 16.0)
+                          r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                          q0 (if (<= r2 6.25) 2.0 0.0)]
+                      (do
+                        (PdeGrid.set-val! &p-rus 1 vx vy vz 1.0)
+                        (PdeGrid.set-val! &p-mus 1 vx vy vz 1.0)
+                        (PdeGrid.set-val! &p-mgp 1 vx vy vz 1.0)
+                        (when (> q0 0.0)
+                          (do
+                            (PdeGrid.set-val! &p-rus 0 vx vy vz q0)
+                            (PdeGrid.set-val! &p-mus 0 vx vy vz q0)
+                            (PdeGrid.set-val! &p-mgp 0 vx vy vz q0))))))))
+              (let [m-init (PdeGrid.sum-channel &p-mus 0)]
+                (do
+                  (RusanovPlume.step-cpu! &p-rus &ppar 0.25 24) ;; 6.0 voxels across brick boundaries!
+                  (MusclPlume.step-cpu!   &p-mus &ppar 0.25 24)
+                  (let [m-mus    (PdeGrid.sum-channel &p-mus 0)
+                        pk-rus   (PdeGrid.max-in-box &p-rus 0 0 32 0 32 0 32 false)
+                        pk-mus   (PdeGrid.max-in-box &p-mus 0 0 32 0 32 0 32 false)
+                        min-mus  (PdeGrid.min-in-box &p-mus 0 0 32 0 32 0 32)]
+                    (do
+                      (set! state (Test.assert-true &state (< (/ (Double.abs (- m-mus m-init)) m-init) 0.00002)
+                                    "2nd-order 8x8x8 div-muscl conserves total mass across 4x4x4 brick borders (< 2e-5)"))
+                      (set! state (Test.assert-true &state (>= min-mus -0.00001)
+                                    "2nd-order Van-Leer MC div-muscl is strictly TVD positivity-preserving (0 negative undershoot)"))
+                      (set! state (Test.assert-true &state (> pk-mus (* 1.35 pk-rus))
+                                    "2nd-order TVD div-muscl preserves > 1.35x crisper plume peak than 1st-order Rusanov!"))))))
+
+              ;; Seed 3D Cahn-Hilliard spinodal checkerboard perturbation (`biharmonic` nabla^4!)
+              (for [vz 0 16]
+                (for [vy 0 16]
+                  (for [vx 0 16]
+                    (let [v (* 0.25 (Double.sin (+ (* 0.8 (Double.from-int vx)) (* 0.7 (Double.from-int vy)))))]
+                      (do
+                        (PdeGrid.set-val! &ch-c 0 vx vy vz v)
+                        (PdeGrid.set-val! &ch-g 0 vx vy vz v))))))
+              (let [ch-sum0 (PdeGrid.sum-channel &ch-c 0)]
+                (do
+                  (CahnHilliard.step-cpu! &ch-c &chpar 0.01 12)
+                  (set! state (Test.assert-true &state (< (Double.abs (- (PdeGrid.sum-channel &ch-c 0) ch-sum0)) 0.001)
+                                "4th-order biharmonic Cahn-Hilliard spinodal PDE conserves total phase integral"))
+
+                  ;; Live Radeon RX 580 verification of `:rk2`, `8x8x8` `div-muscl` & `biharmonic`,
+                  ;; AND 100% GPU-Resident Poisson & GPU-Resident Chorin Projection!
+                  (match (WGPU.create-context)
+                    (Result.Error _)
+                      (set! state (Test.assert-true &state false "WGPU context for v3 upgrades"))
+                    (Result.Success ctx2)
+                      (let [w-sch (SchrodingerRK2.wgsl)
+                            w-mus (MusclPlume.wgsl)
+                            w-ch  (CahnHilliard.wgsl)]
+                        (do
+                          (set! state (assert-wgsl-compiles ctx2 &state &w-sch
+                                        "RX 580 compiles :integrator :rk2 SchrodingerRK2 WGSL compute shader"))
+                          (set! state (assert-wgsl-compiles ctx2 &state &w-mus
+                                        "RX 580 compiles auto-promoted 8x8x8 div-muscl MusclPlume WGSL compute shader"))
+                          (set! state (assert-wgsl-compiles ctx2 &state &w-ch
+                                        "RX 580 compiles 8x8x8 4th-order biharmonic CahnHilliard WGSL compute shader"))
+
+                          (let [ok-sch (PdeWGPU.step-gpu-full! ctx2 &w-sch false true &q-gpu &qpar 0.08 22)
+                                ok-mus (PdeWGPU.step-gpu-full! ctx2 &w-mus false true &p-mgp &ppar 0.25 24)
+                                ok-ch  (PdeWGPU.step-gpu-full! ctx2 &w-ch  false true &ch-g  &chpar 0.01 12)
+                                d-sch  (Double.abs (- (PdeGrid.get-val &q-rk2 0 16 16 16) (PdeGrid.get-val &q-gpu 0 16 16 16)))
+                                d-mus  (Double.abs (- (PdeGrid.max-in-box &p-mus 0 0 32 0 32 0 32 false)
+                                                      (PdeGrid.max-in-box &p-mgp 0 0 32 0 32 0 32 false)))
+                                d-ch   (Double.abs (- (PdeGrid.get-val &ch-c 0 7 7 7) (PdeGrid.get-val &ch-g 0 7 7 7)))]
+                            (do
+                              (set! state (Test.assert-true &state (and ok-sch (< d-sch 0.00005))
+                                            "Live RX 580 2-stage :rk2 Schrodinger matches CPU C99 within < 5e-5!"))
+                              (set! state (Test.assert-true &state (and ok-mus (< d-mus 0.00005))
+                                            "Live RX 580 8x8x8 LDS div-muscl matches CPU C99 within < 5e-5!"))
+                              (set! state (Test.assert-true &state (and ok-ch (< d-ch 0.00005))
+                                            "Live RX 580 8x8x8 LDS 4th-order biharmonic matches CPU C99 within < 5e-5!"))))
+
+                          ;; 9. 100% VRAM-Resident GPU Custom-Material Poisson & GPU Chorin-Temam Projection!
+                          (let [ge-cpu (PdeGrid.new 3 32 512 1.0 1 0.0005 0.0001)
+                                ge-gpu (PdeGrid.new 3 32 512 1.0 1 0.0005 0.0001)
+                                w-el   (ElectroThermal.wgsl)]
+                            (do
+                              ;; Define custom materials in the 256-entry LUT (`mat 40` = Custom Anode, `mat 41` = Custom Ground,
+                              ;; `mat 30` = SuperWire `sigma=3.0`, `mat 31` = CarbonNeck `sigma=0.15`)!
+                              (PdeGrid.set-material! &ge-cpu 40 3.0 2.0 1.0 true)
+                              (PdeGrid.set-material! &ge-gpu 40 3.0 2.0 1.0 true)
+                              (PdeGrid.set-material! &ge-cpu 41 3.0 2.0 1.0 true)
+                              (PdeGrid.set-material! &ge-gpu 41 3.0 2.0 1.0 true)
+                              (PdeGrid.set-material! &ge-cpu 30 3.0 2.0 1.0 false)
+                              (PdeGrid.set-material! &ge-gpu 30 3.0 2.0 1.0 false)
+                              (PdeGrid.set-material! &ge-cpu 31 0.15 0.4 1.0 false)
+                              (PdeGrid.set-material! &ge-gpu 31 0.15 0.4 1.0 false)
+
+                              (PdeGrid.set-medium-tag! &ge-cpu 10 16 16 40) (PdeGrid.set-val! &ge-cpu 0 10 16 16 100.0)
+                              (PdeGrid.set-medium-tag! &ge-gpu 10 16 16 40) (PdeGrid.set-val! &ge-gpu 0 10 16 16 100.0)
+                              (for [vx 11 15]
+                                (do (PdeGrid.set-medium-tag! &ge-cpu vx 16 16 30) (PdeGrid.set-medium-tag! &ge-gpu vx 16 16 30)))
+                              (for [vx 15 18]
+                                (do (PdeGrid.set-medium-tag! &ge-cpu vx 16 16 31) (PdeGrid.set-medium-tag! &ge-gpu vx 16 16 31)))
+                              (for [vx 18 22]
+                                (do (PdeGrid.set-medium-tag! &ge-cpu vx 16 16 30) (PdeGrid.set-medium-tag! &ge-gpu vx 16 16 30)))
+                              (PdeGrid.set-medium-tag! &ge-cpu 22 16 16 41) (PdeGrid.set-val! &ge-cpu 0 22 16 16 0.0)
+                              (PdeGrid.set-medium-tag! &ge-gpu 22 16 16 41) (PdeGrid.set-val! &ge-gpu 0 22 16 16 0.0)
+
+                              (ignore (PdeGrid.solve-poisson! &ge-cpu 0 -1 1 true 180 0.90))
+                              (match (PdeGpuSession.create ctx2 &w-el &ge-gpu 2 false)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create GPU elliptic session"))
+                                (Result.Success esess)
+                                  (do
+                                    (PdeGpuSession.upload-fields! ctx2 &esess &ge-gpu)
+                                    (let [okp (PdeGpuSession.solve-helmholtz-resident! ctx2 &esess &ge-gpu 0 -1 1 1 0.0 1.0 180 0.90)]
+                                      (do
+                                        (PdeGpuSession.download-fields! ctx2 &esess &ge-gpu)
+                                        (PdeGpuSession.destroy! &esess)
+                                        (let [vc (PdeGrid.get-val &ge-cpu 0 16 16 16)
+                                              vg (PdeGrid.get-val &ge-gpu 0 16 16 16)]
+                                          (set! state (Test.assert-true &state (and okp (and (> vg 35.0) (< (Double.abs (- vc vg)) 0.05)))
+                                                        "100% VRAM-resident RX 580 solve-helmholtz-resident! with custom 256-material LUT matches CPU (< 0.05 V)!")))))))))
+
+                          ;; 9B. 100% VRAM-Resident GPU Chorin-Temam Cut-Cell Incompressible Projection!
+                          (let [fg-gpu (PdeGrid.new 8 32 512 1.0 1 0.0005 0.0001)
+                                w-mhd2 (MhdAdvect.wgsl)]
+                            (do
+                              (PdeGrid.fill-solid-box! &fg-gpu 18 20 14 18 14 18 1)
+                              (for [vz 8 24]
+                                (for [vy 8 24]
+                                  (for [vx 8 24]
+                                    (let [dx (- (+ (Double.from-int vx) 0.5) 15.5)
+                                          dy (- (+ (Double.from-int vy) 0.5) 16.0)
+                                          dz (- (+ (Double.from-int vz) 0.5) 16.0)
+                                          w  (Double.exp (* -0.09 (+ (* dx dx) (+ (* dy dy) (* dz dz)))))]
+                                      (do
+                                        (PdeGrid.set-val! &fg-gpu 0 vx vy vz (* (* 0.85 dx) w))
+                                        (PdeGrid.set-val! &fg-gpu 1 vx vy vz (* (* 0.85 dy) w))
+                                        (PdeGrid.set-val! &fg-gpu 2 vx vy vz (* (* 0.85 dz) w)))))))
+                              (let [d0 (PdeGrid.max-divergence &fg-gpu 0 1 2)]
+                                (match (PdeGpuSession.create ctx2 &w-mhd2 &fg-gpu 2 false)
+                                  (Result.Error _)
+                                    (set! state (Test.assert-true &state false "Create GPU Chorin session"))
+                                  (Result.Success csess)
+                                    (do
+                                      (PdeGpuSession.upload-fields! ctx2 &csess &fg-gpu)
+                                      (let [okc (PdeGpuSession.project-incompressible-resident! ctx2 &csess &fg-gpu 0 1 2 6 7 0.05 90)]
+                                        (do
+                                          (PdeGpuSession.download-fields! ctx2 &csess &fg-gpu)
+                                          (PdeGpuSession.destroy! &csess)
+                                          (let [d1 (PdeGrid.max-divergence &fg-gpu 0 1 2)
+                                                sv (PdeGrid.max-in-box &fg-gpu 0 18 21 14 19 14 19 true)]
+                                            (set! state (Test.assert-true &state (and okc (and (< d1 (* 0.16 d0)) (= 0.0 sv)))
+                                                          "100% VRAM-resident RX 580 project-incompressible-resident! collapses cut-cell divergence > 6x with 0.0 wall penetration!"))))))))))
+
+                          (WGPU.free-context ctx2))))))))))
+
+      ;; =======================================================================
+      ;; 10. v3 UPGRADE #3: Unconditionally-Stable Implicit Stiff Diffusion
+      ;;     (`dt = 50.0`, `CFL = 100.0` = `600x` Explicit Limit!)
+      ;; =======================================================================
+      (let [stiff (PdeGrid.new 2 16 128 1.0 1 0.0005 0.0001)]
+        (do
+          ;; Sealed solid Basalt partition across `x = 8..9` dividing `16^3` insulated box into 2 rooms!
+          (PdeGrid.fill-solid-box! &stiff 8 9 0 15 0 15 1)
+          ;; Fill sealed Left Room `[0..8) x [0..16) x [0..16)` with `10 K` + a `2,000 K` spike at `(4, 8, 8)`!
+          (for [vz 0 16]
+            (for [vy 0 16]
+              (for [vx 0 8]
+                (PdeGrid.set-val! &stiff 0 vx vy vz (if (and (= vx 4) (and (= vy 8) (= vz 8))) 2000.0 10.0)))))
+          (let [e-before (PdeGrid.sum-channel &stiff 0)
+                _        (PdeGrid.diffuse-implicit! &stiff 0 1 2.0 0 50.0 10) ;; CFL = 2.0 * 50.0 / 1^2 = 100.0!!
+                e-after  (PdeGrid.sum-channel &stiff 0)
+                pk-after (PdeGrid.max-in-box &stiff 0 0 8 0 16 0 16 false)
+                leak-r   (PdeGrid.max-in-box &stiff 0 10 16 0 16 0 16 true)]
+            (do
+              (set! state (Test.assert-true &state (and (> pk-after 10.5) (< pk-after 120.0))
+                            "Implicit Backward-Euler V-cycle steps CFL=100 stiff diffusion cleanly in 1 step without blowup!"))
+              (set! state (Test.assert-true &state (= 0.0 leak-r)
+                            "Implicit stiff Helmholtz V-cycle maintains exact 0.0 thermal leakage across solid bulkhead"))
+              (set! state (Test.assert-true &state (< (/ (Double.abs (- e-after e-before)) e-before) 0.001)
+                            "Implicit stiff Helmholtz V-cycle conserves total thermal energy (< 1e-3)"))))))
+
+      ;; =======================================================================
+      ;; 11. v3 UPGRADE #4: Pneumatic "Hulk-Piston" Potato Cannon!
+      ;;     Moving-Wall Swept Piston Compression + Custom Material LUT Blowout
+      ;;     (1-Voxel Titanium Walls Hold While 1-Voxel Glass End-Cap Asplodes!)
+      ;; =======================================================================
+      (let [cannon  (PdeGrid.new 7 36 1024 1.0 2 0.001 0.0002)
+            cparams [0.05 9000.0 0.0 0.0 3.0 0.25] ;; r_gas = 0.05, no combustion (pure mechanical adiabatic compression!)
+            con-chs [0 1 2]]
+        (do
+          ;; `mat 8` = Armored Titanium (`tensile_scale = 5.0`); `mat 4` = Brittle Glass Viewport (`tensile_scale = 0.20`)!
+          (PdeGrid.set-material! &cannon 8 0.0 0.2 5.00 false)
+          (PdeGrid.set-material! &cannon 4 0.0 0.1 0.20 false)
+
+          ;; 1-voxel-thick Titanium barrel `[10..24] x [13..19] x [13..19]` with hollow interior `[11..23] x [14..18] x [14..18]`
+          (PdeGrid.fill-solid-box! &cannon 10 24 13 19 13 19 8)
+          (for [vz 14 19]
+            (for [vy 14 19]
+              (for [vx 11 24]
+                (PdeGrid.set-solid-voxel! &cannon vx vy vz false 0))))
+          ;; Install 1-voxel Brittle Glass viewport at `(24, 16, 16)` (same 1-voxel thickness as Titanium walls!)
+          (PdeGrid.set-solid-voxel! &cannon 24 16 16 true 4)
+          ;; Initial Titanium piston block at `x = [11..12], y = [14..18], z = [14..18]`
+          (PdeGrid.fill-solid-box! &cannon 11 12 14 18 14 18 8)
+
+          ;; Fill `[13..23] x [14..18] x [14..18]` with cool gas (`rho = 2.0, T = 300 K` -> `P0 = 30.0`)
+          (for [vz 14 19]
+            (for [vy 14 19]
+              (for [vx 13 24]
+                (do
+                  (PdeGrid.set-val! &cannon 0 vx vy vz 2.0)
+                  (PdeGrid.set-val! &cannon 3 vx vy vz 300.0)))))
+
+          (let [m-gas0     (PdeGrid.sum-channel &cannon 0)
+                ;; At `P0 = 30`, Glass stress = `30 / 0.20 = 150 < 230` -> intact before piston stroke!
+                pre-breach (PdeCoupling.rupture-thin-walls! &cannon 0 3 0.05 230.0 4 10 24 13 19 13 19 4)]
+            (do
+              (set! state (Test.assert-equal &state 0 (Array.length &pre-breach)
+                            "Before piston compression, 1-voxel Glass viewport holds initial P=30 chamber pressure"))
+
+              ;; Slam Titanium piston 7 voxels forward (`x = [11..12] -> [18..19]`), compressing `11` columns into `4`!
+              (let [pvel (Vector3.init 25.0 0.0 0.0)
+                    zvec (Vector3.init 0.0 0.0 0.0)
+                    pcom (Vector3.init 15.0 16.0 16.0)]
+                (for [step 0 7]
+                  (let [ox0 (+ 11 step) ox1 (+ 12 step)
+                        nx0 (+ 12 step) nx1 (+ 13 step)]
+                    (do
+                      (PdeCoupling.advance-piston-box! &cannon ox0 ox1 14 18 14 18 nx0 nx1 14 18 14 18
+                                                       8 0 &con-chs 3 4 5 6 1.4 0.04)
+                      (ignore (PdeCoupling.inject-wall-velocity! &cannon nx0 nx1 14 18 14 18 &pvel &zvec &pcom
+                                                                 0 3 4 5 6 1.4 0.04))
+                      (SpaceAtmos.step-cpu! &cannon &cparams 0.03 8)))))
+
+              (let [m-gas1    (PdeGrid.sum-channel &cannon 0)
+                    rho-comp  (PdeGrid.max-in-box &cannon 0 20 24 14 19 14 19 false)
+                    temp-comp (PdeGrid.max-in-box &cannon 3 20 24 14 19 14 19 false)
+                    breaches  (PdeCoupling.rupture-thin-walls! &cannon 0 3 0.05 230.0 4 10 24 13 19 13 19 4)]
+                (do
+                  (set! state (Test.assert-true &state (< (/ (Double.abs (- m-gas1 m-gas0)) m-gas0) 0.0002)
+                                "Swept moving-wall piston crushes chamber volume by 2.75x with < 2e-4 gas mass loss!"))
+                  (set! state (Test.assert-true &state (and (> rho-comp 4.5) (> temp-comp 350.0))
+                                "Piston compression spikes gas density > 2.25x and adiabatically heats gas past > 350 K"))
+                  (set! state (Test.assert-equal &state 1 (Array.length &breaches)
+                                "LUT-weighted rupture blows out ONLY the 1-voxel Glass viewport while 1-voxel Titanium walls hold!"))
+                  (when (= (Array.length &breaches) 1)
+                    (let [b0 (Array.unsafe-nth &breaches 0)]
+                      (set! state (Test.assert-true &state
+                                    (and (= @(Vector3.x b0) 24) (and (= @(Vector3.y b0) 16) (= @(Vector3.z b0) 16)))
+                                    "Pneumatic piston compression pops exact Glass viewport voxel (24, 16, 16)!"))))))))))
 
       (IO.println &(String.concat &[
         @"Passed: " (Int.str @(Test.State.passed &state))

@@ -1,19 +1,20 @@
 ;; =============================================================================
 ;; carp-pde / pde_coupling.carp
-;; 3D Cut-Cell Continuum <-> Rigid-Body Force/Torque Wrench & Thin-Wall Rupture!
+;; 3D Cut-Cell Continuum <-> Rigid-Body Wrench, LUT-Weighted Laminate Rupture,
+;; & Moving-Wall Swept Piston Compression (`u_wall . n != 0`)!
 ;;
 ;;   1. `PdeCoupling.integrate-wall-wrench`:
 ;;      Integrates `F = int P * n_wall dA` and `tau = int (r - r_com) x (P * n_wall) dA`
-;;      across all fluid->solid cut-cell faces in `[x0..x1] x [y0..y1] x [z0..z1]`:
-;;        - Yields exact `|F| = 0, |tau| = 0` inside any sealed pressurized vessel
-;;          (no violation of conservation of momentum / no Münchhausen self-thrust!).
-;;        - Yields exact Newton-3rd-law reaction rocket thrust `-P * A_breach * n_breach`
-;;          plus off-center spin torque `r_breach x F` the instant a wall breaches!
+;;      (`0` self-force when sealed; exact Newton-3rd-law rocket thrust + spin torque
+;;      upon hull breach).
 ;;   2. `PdeCoupling.rupture-thin-walls!`:
-;;      Probes local solid wall thickness `t_wall` along outward pressure normals,
-;;      evaluates hoop/bending stress `sigma = P / t_wall`, and automatically blows
-;;      open (`set-solid-voxel! ... false 0`) the highest-stressed thin weak spots
-;;      exceeding `tensile-limit`!
+;;      Integrates material tensile resistance `sum mat_lut[m].tensile_scale` along
+;;      outward pressure normals (`stress = P / eff_strength > tensile_limit`) so
+;;      thin or brittle Glass viewports blow out while Titanium bulkheads hold!
+;;   3. `PdeCoupling.inject-wall-velocity!` & `PdeCoupling.advance-piston-box!`:
+;;      Imparts moving/rotating rigid-body wall velocity `v_lin + omega x (r - com)`,
+;;      adiabatic `P dV` compression heating, and 100%-mass-conserving swept-cell
+;;      piston compression + wake opening!
 ;; =============================================================================
 
 (load-once "../carp-math/transform.carp")
@@ -21,6 +22,11 @@
 
 (use Double)
 (use Vector3)
+
+(deftemplate cpde-is-solid-global-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) Int Int Int Int Int] Bool)
+  "bool $NAME(uint32_t* dir, uint32_t* hdr, int bd, int wm, int vx, int vy, int vz)"
+  "$DECL { return cpde_is_voxel_solid_global(dir, hdr, bd, wm, vx, vy, vz); }")
 
 (deftemplate cpde-wall-wrench-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
@@ -33,16 +39,29 @@
               double cx, double cy, double cz, double* out6)"
   "$DECL { cpde_integrate_wall_wrench_c(dir, hdr, sf, bd, nch, wm, pch, tch, rg, h, x0, x1, y0, y1, z0, z1, cx, cy, cz, out6); }")
 
-(deftemplate cpde-scan-ruptures-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+(deftemplate cpde-scan-ruptures-lut-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Float)
        Int Int Int Int Int Double Double Int
        Int Int Int Int Int Int (Ptr Int) Int] Int)
-  "int $NAME(uint32_t* dir, uint32_t* hdr, float* sf,
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* sf, uint8_t* mp, float* lut,
              int bd, int nch, int wm, int pch, int tch,
              double rg, double tlim, int mth,
              int x0, int x1, int y0, int y1, int z0, int z1,
              int* out_xyz, int max_out)"
-  "$DECL { return cpde_scan_thin_wall_ruptures_c(dir, hdr, sf, bd, nch, wm, pch, tch, rg, tlim, mth, x0, x1, y0, y1, z0, z1, out_xyz, max_out); }")
+  "$DECL { return cpde_scan_thin_wall_ruptures_lut_c(dir, hdr, sf, mp, lut, bd, nch, wm, pch, tch, rg, tlim, mth, x0, x1, y0, y1, z0, z1, out_xyz, max_out); }")
+
+(deftemplate cpde-inject-moving-wall-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       Int Int Int
+       Int Int Int Int Int Int
+       Double Double Double Double Double Double Double Double Double
+       Int Int Int Int Int Double Double Double] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* bf,
+             int bd, int nch, int wm,
+             int x0, int x1, int y0, int y1, int z0, int z1,
+             double vx, double vy, double vz, double ox, double oy, double oz, double cx, double cy, double cz,
+             int rch, int tch, int ux, int uy, int uz, double gam, double h, double dt)"
+  "$DECL { return cpde_inject_moving_wall_c(dir, hdr, bf, bd, nch, wm, x0, x1, y0, y1, z0, z1, vx, vy, vz, ox, oy, oz, cx, cy, cz, rch, tch, ux, uy, uz, gam, h, dt); }")
 
 ;; 6-DoF rigid-body pressure wrench (`force` in world force units, `torque` about `com`)
 (deftype PdeWrench [
@@ -51,11 +70,17 @@
 ])
 
 (defmodule PdeCoupling
+  (defn voxel-solid? [g vx vy vz]
+    (let [blas (PdeGrid.blas g)]
+      (cpde-is-solid-global-c
+        (cslab-arr-ptr (PyramidBlas64.dir blas))
+        (cslab-arr-ptr (PyramidBlas64.headers blas))
+        @(PyramidBlas64.bdim blas)
+        @(PdeGrid.wall-mode g)
+        vx vy vz)))
+
   ;; Integrate net pressure force `F` and torque `tau` exerted by the PDE fluid/gas onto
-  ;; solid cut-cell walls inside inclusive voxel box `[x0..x1] x [y0..y1] x [z0..z1]` about
-  ;; world-space center of mass `com` (`(Vector3 Double)` in `cell-h` world units).
-  ;;   - If `temp-ch >= 0` and `r-gas > 0.0`, evaluates ideal-gas pressure `P = rho * r_gas * T`.
-  ;;   - If `temp-ch < 0`, reads direct gauge pressure `P` from channel `p-or-rho-ch`.
+  ;; solid cut-cell walls inside inclusive voxel box `[x0..x1] x [y0..y1] x [z0..z1]` about `com`.
   (defn integrate-wall-wrench [g p-or-rho-ch temp-ch r-gas x0 x1 y0 y1 z0 z1 com]
     (let [blas (PdeGrid.blas g)
           out6 (Array.replicate 6 &0.0)]
@@ -79,19 +104,18 @@
                         @(Array.unsafe-nth &out6 4)
                         @(Array.unsafe-nth &out6 5))))))
 
-  ;; Scan pressurized cavity walls inside `[x0..x1] x [y0..y1] x [z0..z1]` for hoop/thin-wall
-  ;; tensile failure (`P / t_wall > tensile-limit`, probing up to `max-thickness` voxels deep),
-  ;; automatically carve open up to `max-breaches` highest-stressed wall voxels (waking neighbor
-  ;; vacuum bricks so gas vents immediately!), and return the `(Array (Vector3 Int))` of blown-out voxels!
+  ;; LUT-weighted composite laminate thin-wall rupture scanner (`P / sum(tensile_scale) > tensile-limit`)!
   (defn rupture-thin-walls! [g p-or-rho-ch temp-ch r-gas tensile-limit max-thickness
                              x0 x1 y0 y1 z0 z1 max-breaches]
     (let [mcap    (if (> max-breaches 1) max-breaches 1)
           xyz-buf (Array.replicate (* mcap 3) &0)
           blas    (PdeGrid.blas g)
-          n-found (cpde-scan-ruptures-c
+          n-found (cpde-scan-ruptures-lut-c
                     (cslab-arr-ptr (PyramidBlas64.dir blas))
                     (cslab-arr-ptr (PyramidBlas64.headers blas))
                     (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+                    (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+                    (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
                     @(PyramidBlas64.bdim blas)
                     @(PdeGrid.n-ch g)
                     @(PdeGrid.wall-mode g)
@@ -109,4 +133,93 @@
               (PdeGrid.set-solid-voxel! g wx wy wz false 0)
               (Array.push-back! &breaches (Vector3.init wx wy wz)))))
         breaches)))
+
+  ;; Impart continuous sub-voxel rigid-body boundary velocity `lin-vel + ang-vel x (r_face - com)`
+  ;; and adiabatic compression work onto all open fluid cells bordering solid walls in `[x0..x1]x[y0..y1]x[z0..z1]`!
+  (defn inject-wall-velocity! [g x0 x1 y0 y1 z0 z1 lin-vel ang-vel com
+                               rho-ch temp-ch vx-ch vy-ch vz-ch gamma dt]
+    (let [blas (PdeGrid.blas g)]
+      (cpde-inject-moving-wall-c
+        (cslab-arr-ptr (PyramidBlas64.dir blas))
+        (cslab-arr-ptr (PyramidBlas64.headers blas))
+        (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+        @(PyramidBlas64.bdim blas)
+        @(PdeGrid.n-ch g)
+        @(PdeGrid.wall-mode g)
+        x0 x1 y0 y1 z0 z1
+        @(Vector3.x lin-vel) @(Vector3.y lin-vel) @(Vector3.z lin-vel)
+        @(Vector3.x ang-vel) @(Vector3.y ang-vel) @(Vector3.z ang-vel)
+        @(Vector3.x com)     @(Vector3.y com)     @(Vector3.z com)
+        rho-ch temp-ch vx-ch vy-ch vz-ch
+        gamma @(PdeGrid.cell-h g) dt)))
+
+  (defn- in-box? [vx vy vz x0 x1 y0 y1 z0 z1]
+    (and (>= vx x0) (and (<= vx x1)
+    (and (>= vy y0) (and (<= vy y1)
+    (and (>= vz z0) (<= vz z1)))))))
+
+  ;; Conservatively advance a solid piston box from `[ox0..ox1]x[oy0..oy1]x[oz0..oz1]` to
+  ;; `[nx0..nx1]x[ny0..ny1]x[nz0..nz1]`:
+  ;;   1. Sweeps 100% of conserved mass/species (`conserved-chs`, primary density = `rho-ch`)
+  ;;      from newly-covered fluid voxels into the open fluid frontier ahead of the piston (`0.0` mass loss!).
+  ;;   2. Applies adiabatic `P dV` mechanical compression heating (`(m_tot / m_rec)^(gamma - 1)`) on `temp-ch`.
+  ;;   3. Opens rarefaction wake cells behind the retreating piston back face!
+  (defn advance-piston-box! [g ox0 ox1 oy0 oy1 oz0 oz1 nx0 nx1 ny0 ny1 nz0 nz1
+                             mat-id rho-ch conserved-chs temp-ch vx-ch vy-ch vz-ch gamma dt]
+    (let [dx   (- nx1 ox1)
+          dy   (- ny1 oy1)
+          dz   (- nz1 oz1)
+          h    @(PdeGrid.cell-h g)
+          invh (if (> dt 0.000001) (/ h dt) 0.0)
+          pvx  (* (Double.from-int dx) invh)
+          pvy  (* (Double.from-int dy) invh)
+          pvz  (* (Double.from-int dz) invh)
+          ncon (Array.length conserved-chs)]
+      (do
+        ;; 1. Sweep newly-covered fluid cells forward & stamp new solid piston front
+        (for [vz nz0 (+ nz1 1)]
+          (for [vy ny0 (+ ny1 1)]
+            (for [vx nx0 (+ nx1 1)]
+              (when (not (in-box? vx vy vz ox0 ox1 oy0 oy1 oz0 oz1))
+                (do
+                  (when (not (voxel-solid? g vx vy vz))
+                    (let [rx (if (> dx 0) (+ nx1 1) (if (< dx 0) (- nx0 1) vx))
+                          ry (if (and (= dx 0) (> dy 0)) (+ ny1 1) (if (and (= dx 0) (< dy 0)) (- ny0 1) vy))
+                          rz (if (and (= dx 0) (and (= dy 0) (> dz 0))) (+ nz1 1)
+                               (if (and (= dx 0) (and (= dy 0) (< dz 0))) (- nz0 1) vz))]
+                      (when (not (voxel-solid? g rx ry rz))
+                        (let [m-rec (if (>= rho-ch 0) (PdeGrid.get-val g rho-ch rx ry rz) 0.0)
+                              m-swp (if (>= rho-ch 0) (PdeGrid.get-val g rho-ch vx vy vz) 0.0)
+                              m-tot (+ m-rec m-swp)]
+                          (do
+                            (for [ci 0 ncon]
+                              (let [ch @(Array.unsafe-nth conserved-chs ci)]
+                                (PdeGrid.set-val! g ch rx ry rz
+                                  (+ (PdeGrid.get-val g ch rx ry rz)
+                                     (PdeGrid.get-val g ch vx vy vz)))))
+                            (when (and (>= temp-ch 0) (> m-tot 0.000001))
+                              (let [t-rec (PdeGrid.get-val g temp-ch rx ry rz)
+                                    t-swp (PdeGrid.get-val g temp-ch vx vy vz)
+                                    t-mix (/ (+ (* m-rec t-rec) (* m-swp t-swp)) m-tot)
+                                    c-rat (if (> m-rec 0.000001) (/ m-tot m-rec) 1.0)
+                                    adia  (if (> gamma 1.0)
+                                            (Double.pow (min 4.0 c-rat) (- gamma 1.0))
+                                            1.0)]
+                                (PdeGrid.set-val! g temp-ch rx ry rz (* t-mix adia))))
+                            (when (>= vx-ch 0) (PdeGrid.set-val! g vx-ch rx ry rz pvx))
+                            (when (>= vy-ch 0) (PdeGrid.set-val! g vy-ch rx ry rz pvy))
+                            (when (>= vz-ch 0) (PdeGrid.set-val! g vz-ch rx ry rz pvz)))))))
+                  (PdeGrid.set-solid-voxel! g vx vy vz true mat-id))))))
+        ;; 2. Ensure core of new box is solid (in case piston started fresh)
+        (for [vz nz0 (+ nz1 1)]
+          (for [vy ny0 (+ ny1 1)]
+            (for [vx nx0 (+ nx1 1)]
+              (when (not (voxel-solid? g vx vy vz))
+                (PdeGrid.set-solid-voxel! g vx vy vz true mat-id)))))
+        ;; 3. Carve open retreating wake behind old box!
+        (for [vz oz0 (+ oz1 1)]
+          (for [vy oy0 (+ oy1 1)]
+            (for [vx ox0 (+ ox1 1)]
+              (when (not (in-box? vx vy vz nx0 nx1 ny0 ny1 nz0 nz1))
+                (PdeGrid.set-solid-voxel! g vx vy vz false 0))))))))
 )

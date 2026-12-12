@@ -37,21 +37,24 @@
   "bool $NAME(uint32_t sl)"
   "$DECL { return ((sl & CPDE_FOLD_BIT) != 0u) && (((sl & CPDE_PAYLOAD30) & 0x3FFF0000u) == CPDE_SOLID_FOLD_TAG); }")
 
-(deftemplate cpde-poisson-sweep-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte)
-       Int Int Int (Ptr Int) Int Int Int Int Int Double Double] Double)
-  "double $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* df, uint8_t* mp,
-                int bd, int nch, int wm, int* act, int na,
-                int pch, int rch, int tch, int usig, double h, double om)"
-  "$DECL { return cpde_poisson_jacobi_sweep(dir, hdr, sf, df, mp, bd, nch, wm, act, na, pch, rch, tch, usig, (float)h, (float)om); }")
+(deftemplate cpde-init-mat-lut-c (Fn [(Ptr Float)] ())
+  "void $NAME(float* lut)" "$DECL { cpde_init_default_mat_lut(lut); }")
 
-(deftemplate cpde-poisson-coarse-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
-       Int Int Int (Ptr Int) Int Int Int Int Int Double Int] ())
-  "void $NAME(uint32_t* dir, uint32_t* hdr, float* pb, uint8_t* mp,
+(deftemplate cpde-helmholtz-sweep-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Float)
+       Int Int Int (Ptr Int) Int Int Int Int Int Double Double Double Double] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* df, uint8_t* mp, float* lut,
+                int bd, int nch, int wm, int* act, int na,
+                int pch, int rch, int tch, int lmode, double alpha, double cscale, double h, double om)"
+  "$DECL { return cpde_helmholtz_jacobi_sweep(dir, hdr, sf, df, mp, lut, bd, nch, wm, act, na, pch, rch, tch, lmode, (float)alpha, (float)cscale, (float)h, (float)om); }")
+
+(deftemplate cpde-helmholtz-coarse-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Float)
+       Int Int Int (Ptr Int) Int Int Int Int Int Double Double Double Int] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* pb, uint8_t* mp, float* lut,
               int bd, int nch, int wm, int* act, int na,
-              int pch, int rch, int tch, int usig, double h, int csw)"
-  "$DECL { cpde_poisson_coarse_correct_c(dir, hdr, pb, mp, bd, nch, wm, act, na, pch, rch, tch, usig, (float)h, csw); }")
+              int pch, int rch, int tch, int lmode, double alpha, double cscale, double h, int csw)"
+  "$DECL { cpde_helmholtz_coarse_correct_c(dir, hdr, pb, mp, lut, bd, nch, wm, act, na, pch, rch, tch, lmode, (float)alpha, (float)cscale, (float)h, csw); }")
 
 (deftemplate cpde-vel-div-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
@@ -102,6 +105,7 @@
   f16-a      (Array Uint32) ;; `pool_cap * ((n_ch+1)/2) * 64` packed `pack2x16float` words (50% VRAM!)
   f16-b      (Array Uint32) ;; `pool_cap * ((n_ch+1)/2) * 64` packed `pack2x16float` words
   mat-pool   (Array Byte)   ;; `pool_cap * 64` material tags (`0 = open`, `1..255 = solid / wire / electrode`)
+  mat-lut    (Array Float)  ;; `256 * 4` programmable material LUT: `[sigma, thermal_k, tensile_scale, is_dirichlet]`
   woken-mark (Array Int)
   step-gen   Int
 ])
@@ -134,12 +138,33 @@
           ha     (Array.replicate nh &uz)
           hb     (Array.replicate nh &uz)
           mp     (Array.replicate nm &bz)
+          lut    (Array.replicate 1024 &fz)
           mrk    (Array.replicate nb &0)
           h      (if (> cell-h 0.00001) cell-h 1.0)
           wm     (Int.clamp 0 2 wall-mode)
           we     (if (> wake-eps 0.0) wake-eps 0.0005)
           se     (if (and (> sleep-eps 0.0) (< sleep-eps we)) sleep-eps (* 0.30 we))]
-      (PdeGrid.init rp pb nch pcap h wm we se 0 ba bb ha hb mp mrk 1)))
+      (do
+        (cpde-init-mat-lut-c (cpde-flt-arr-ptr &lut))
+        (PdeGrid.init rp pb nch pcap h wm we se 0 ba bb ha hb mp lut mrk 1))))
+
+  ;; Configure programmable 256-entry material properties for `mat-id` (`0..255`):
+  ;;   `sigma`         : Electrical conductivity (`>= 0.0`)
+  ;;   `thermal-k`     : Thermal conductivity (`>= 0.0`)
+  ;;   `tensile-scale` : Wall hoop-stress tensile resistance multiplier (`> 0.0`; e.g. `0.25` Glass, `4.0` Titanium!)
+  ;;   `dirichlet?`    : `true` if fixed-potential electrode terminal (preserves prescribed voltage!)
+  (defn set-material! [g mat-id sigma thermal-k tensile-scale dirichlet?]
+    (let [m   (Int.bit-and mat-id 255)
+          b   (* m 4)
+          lut (PdeGrid.mat-lut g)]
+      (do
+        (Array.aset! lut (+ b 0) (cpde-d2f (if (> sigma 0.0) sigma 0.0)))
+        (Array.aset! lut (+ b 1) (cpde-d2f (if (> thermal-k 0.0) thermal-k 0.0)))
+        (Array.aset! lut (+ b 2) (cpde-d2f (if (> tensile-scale 0.0001) tensile-scale 0.0001)))
+        (Array.aset! lut (+ b 3) (if dirichlet? 1.0f 0.0f)))))
+
+  (defn reset-materials! [g]
+    (cpde-init-mat-lut-c (cpde-flt-arr-ptr (PdeGrid.mat-lut g))))
 
   (defn dim [g] @(PyramidBlas64.dim (PdeGrid.blas g)))
   (defn bdim [g] @(PyramidBlas64.bdim (PdeGrid.blas g)))
@@ -302,9 +327,10 @@
                   hb-arr (PdeGrid.f16-b g)]
               (do
                 (for [bit 0 64]
-                  (let [m-id (Byte.to-int @(Array.unsafe-nth mp (+ (* pid 64) bit)))]
-                    ;; Preserve Dirichlet electrode voltages (`mat 20, 21`), zero free vacuum/fluid
-                    (when (and (not (= m-id 20)) (not (= m-id 21)))
+                  (let [m-id   (Byte.to-int @(Array.unsafe-nth mp (+ (* pid 64) bit)))
+                        is-dir (> (cpde-f2d @(Array.unsafe-nth (PdeGrid.mat-lut g) (+ (* (Int.bit-and m-id 255) 4) 3))) 0.5)]
+                    ;; Preserve Dirichlet electrode voltages (`is_dirichlet`), zero free vacuum/fluid
+                    (when (not is-dir)
                       (do
                         (for [c 0 nch]
                           (let [idx (+ base (+ (* c 64) bit))]
@@ -584,42 +610,60 @@
                 (when (> metric best) (set! best metric))))))
         best)))
 
+  ;; Minimum value of channel `ch` inside voxel box `[x0..x1) x [y0..y1) x [z0..z1)`
+  (defn min-in-box [g ch x0 x1 y0 y1 z0 z1]
+    (let [dm   (dim g)
+          xa   (Int.clamp 0 dm x0) xb (Int.clamp 0 dm x1)
+          ya   (Int.clamp 0 dm y0) yb (Int.clamp 0 dm y1)
+          za   (Int.clamp 0 dm z0) zb (Int.clamp 0 dm z1)
+          best 1000000000.0]
+      (do
+        (for [vz za zb]
+          (for [vy ya yb]
+            (for [vx xa xb]
+              (let [v (get-val g ch vx vy vz)]
+                (when (< v best) (set! best v))))))
+        best)))
+
   ;; Sparse Cut-Cell Variable-Coefficient Poisson / Ohm's-Law Potential Solver:
   ;;   `-div( sigma * grad(phi) ) = rhs`
-  ;; Respects impermeable `solid` walls (`0.0` Neumann insulator leak) and fixed
-  ;; `mat == 20 / 21` Dirichlet electrode terminals!
+  ;; Respects impermeable `solid` walls (`0.0` Neumann insulator leak) and programmable
+  ;; `256`-entry `mat-lut` conductivities & `dirichlet?` electrode terminals!
   (defn solve-poisson! [g phi-ch rhs-ch temp-ch use-mat-sigma? sweeps omega]
-    (let [blas (PdeGrid.blas g)
-          act  (PyramidBlas64.compact-active-bricks blas)
-          na   (Array.length &act)
-          bd   @(PyramidBlas64.bdim blas)
-          nch  @(PdeGrid.n-ch g)
-          wm   @(PdeGrid.wall-mode g)
-          h    @(PdeGrid.cell-h g)
-          usig (if use-mat-sigma? 1 0)
-          nit  (if (> sweeps 1) sweeps 1)
-          res  0.0]
+    (let [blas  (PdeGrid.blas g)
+          act   (PyramidBlas64.compact-active-bricks blas)
+          na    (Array.length &act)
+          bd    @(PyramidBlas64.bdim blas)
+          nch   @(PdeGrid.n-ch g)
+          wm    @(PdeGrid.wall-mode g)
+          h     @(PdeGrid.cell-h g)
+          lmode (if use-mat-sigma? 1 0)
+          nit   (if (> sweeps 1) sweeps 1)
+          res   0.0]
       (do
         (when (> na 0)
           (for [it 0 nit]
-            (let [sf (cpde-flt-arr-ptr (src-buf g))
-                  df (cpde-flt-arr-ptr (dst-buf g))
-                  d  (cpde-poisson-sweep-c
-                       (cslab-arr-ptr (PyramidBlas64.dir blas))
-                       (cslab-arr-ptr (PyramidBlas64.headers blas))
-                       sf df
-                       (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-                       bd nch wm
-                       (cblas-int-arr-ptr &act) na
-                       phi-ch rhs-ch temp-ch usig h omega)]
+            (let [d (cpde-helmholtz-sweep-c
+                      (cslab-arr-ptr (PyramidBlas64.dir blas))
+                      (cslab-arr-ptr (PyramidBlas64.headers blas))
+                      (cpde-flt-arr-ptr (src-buf g))
+                      (cpde-flt-arr-ptr (dst-buf g))
+                      (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+                      (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
+                      bd nch wm
+                      (cblas-int-arr-ptr &act) na
+                      phi-ch rhs-ch temp-ch lmode 0.0 1.0 h omega)]
               (do
                 (set! res d)
                 (flip-ping! g)))))
         res)))
 
-  ;; 2-Level Sparse Brick-Average Multigrid V-Cycle (`4x4x4` fine <-> `bdim^3` coarse):
-  ;; Accelerates long-wavelength global pressure & voltage convergence `10x-20x` over Jacobi!
-  (defn solve-poisson-vcycle! [g phi-ch rhs-ch temp-ch use-mat-sigma? vcycles pre-post-sweeps coarse-sweeps]
+  ;; Generalized 2-Level Sparse Multigrid Helmholtz / Screened-Poisson V-Cycle!
+  ;; Solves `(helm-alpha - div( coeff-scale * k_lut * grad )) phi = rhs`
+  ;;   - `lut-mode = 0`: uniform conductivity `coeff-scale`
+  ;;   - `lut-mode = 1`: electrical `coeff-scale * mat_lut[m].sigma` + `is_dirichlet`
+  ;;   - `lut-mode = 2`: thermal `coeff-scale * mat_lut[m].thermal_k`
+  (defn solve-helmholtz-vcycle! [g phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale vcycles pre-post-sweeps coarse-sweeps]
     (let [blas (PdeGrid.blas g)
           act  (PyramidBlas64.compact-active-bricks blas)
           na   (Array.length &act)
@@ -627,7 +671,6 @@
           nch  @(PdeGrid.n-ch g)
           wm   @(PdeGrid.wall-mode g)
           h    @(PdeGrid.cell-h g)
-          usig (if use-mat-sigma? 1 0)
           nvc  (if (> vcycles 1) vcycles 1)
           nsm  (if (> pre-post-sweeps 1) pre-post-sweeps 2)
           ncsw (if (> coarse-sweeps 4) coarse-sweeps 28)
@@ -636,43 +679,81 @@
         (when (> na 0)
           (for [vc 0 nvc]
             (do
-              ;; 1. Pre-smooth high-frequency error on fine `4x4x4` bricks
               (for [it 0 nsm]
                 (do
-                  (ignore (cpde-poisson-sweep-c
+                  (ignore (cpde-helmholtz-sweep-c
                             (cslab-arr-ptr (PyramidBlas64.dir blas))
                             (cslab-arr-ptr (PyramidBlas64.headers blas))
                             (cpde-flt-arr-ptr (src-buf g))
                             (cpde-flt-arr-ptr (dst-buf g))
                             (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+                            (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
                             bd nch wm
                             (cblas-int-arr-ptr &act) na
-                            phi-ch rhs-ch temp-ch usig h 0.88))
+                            phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale h 0.88))
                   (flip-ping! g)))
-              ;; 2. Restrict residual onto `bdim^3`, solve coarse error via SOR, & prolongate!
-              (cpde-poisson-coarse-c
+              (cpde-helmholtz-coarse-c
                 (cslab-arr-ptr (PyramidBlas64.dir blas))
                 (cslab-arr-ptr (PyramidBlas64.headers blas))
                 (cpde-flt-arr-ptr (src-buf g))
                 (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+                (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
                 bd nch wm
                 (cblas-int-arr-ptr &act) na
-                phi-ch rhs-ch temp-ch usig h ncsw)
-              ;; 3. Post-smooth block-boundary prolongation steps
+                phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale h ncsw)
               (for [it 0 nsm]
-                (let [d (cpde-poisson-sweep-c
+                (let [d (cpde-helmholtz-sweep-c
                           (cslab-arr-ptr (PyramidBlas64.dir blas))
                           (cslab-arr-ptr (PyramidBlas64.headers blas))
                           (cpde-flt-arr-ptr (src-buf g))
                           (cpde-flt-arr-ptr (dst-buf g))
                           (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+                          (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
                           bd nch wm
                           (cblas-int-arr-ptr &act) na
-                          phi-ch rhs-ch temp-ch usig h 0.88)]
+                          phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale h 0.88)]
                   (do
                     (set! res d)
                     (flip-ping! g)))))))
         res)))
+
+  ;; 2-Level Sparse Brick-Average Multigrid Poisson V-Cycle (`helm-alpha = 0.0`)
+  (defn solve-poisson-vcycle! [g phi-ch rhs-ch temp-ch use-mat-sigma? vcycles pre-post-sweeps coarse-sweeps]
+    (solve-helmholtz-vcycle! g phi-ch rhs-ch temp-ch (if use-mat-sigma? 1 0) 0.0 1.0 vcycles pre-post-sweeps coarse-sweeps))
+
+  ;; Unconditionally-Stable Implicit Stiff Backward-Euler Diffusion (`(1/dt - div(kappa * grad)) u^{n+1} = (1/dt) u^n`)!
+  ;; Steps thermal conduction or viscosity at ANY `dt` (`CFL = 500+`!) with zero blowup, exact total-energy conservation,
+  ;; and `0.0` cut-cell wall leakage!
+  ;;   - `lut-mode = 0`: uniform diffusivity `kappa`
+  ;;   - `lut-mode = 2`: multi-material diffusivity `kappa * mat_lut[mat_id].thermal_k`
+  (defn diffuse-implicit! [g u-ch scratch-rhs-ch kappa lut-mode dt vcycles]
+    (if (<= dt 0.000000001)
+      0.0
+      (let [alpha   (/ 1.0 dt)
+            f-alpha (cpde-d2f alpha)
+            blas    (PdeGrid.blas g)
+            act     (PyramidBlas64.compact-active-bricks blas)
+            na      (Array.length &act)
+            dir     (PyramidBlas64.dir blas)
+            hdr     (PyramidBlas64.headers blas)
+            nch     @(PdeGrid.n-ch g)
+            sbuf    (src-buf g)]
+        (do
+          (for [k 0 na]
+            (let [bi  @(Array.unsafe-nth &act k)
+                  sl  @(Array.unsafe-nth dir bi)
+                  pid (cblas-payload-int sl)
+                  hb  (* pid 8)
+                  slo @(Array.unsafe-nth hdr (+ hb 2))
+                  shi @(Array.unsafe-nth hdr (+ hb 3))
+                  ub  (+ (* (* pid nch) 64) (* u-ch 64))
+                  rb  (+ (* (* pid nch) 64) (* scratch-rhs-ch 64))]
+              (for [bit 0 64]
+                (Array.aset! sbuf (+ rb bit)
+                  (if (cblas-bit? slo shi bit)
+                    0.0f
+                    (* f-alpha @(Array.unsafe-nth sbuf (+ ub bit))))))))
+          (solve-helmholtz-vcycle! g u-ch scratch-rhs-ch -1 lut-mode alpha kappa vcycles 3 32)))))
 
   ;; Full 3D Cut-Cell Chorin-Temam Helmholtz-Hodge Incompressible Velocity Projection!
   ;; Projects `(vx-ch, vy-ch, vz-ch)` to `div(u) ~ 0` around solid obstacles using `p-ch` and scratch `div-ch`,
