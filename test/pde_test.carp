@@ -2,24 +2,26 @@
 ;; carp-pde / test/pde_test.carp
 ;; `--log-memory` + Live Radeon RX 580 CPU <-> GPU Parity Verification Suite!
 ;;
-;; Compiles THREE completely distinct 3D continuum PDEs at macro-expansion time
-;; via `(defpde ...)` and verifies:
-;;   1. `SpaceAtmos` (7 channels: compressible gas + SS13 Arrhenius Plasma + O2
-;;      deflagration + 1-voxel hull-breach blowdown into 0-byte `P = 0` space):
-;;      - Exact `0.0` leak across a 1-voxel-thick sealed Basalt Geode wall
-;;      - Arrhenius spark ignition (`310 K -> >2,000 K` plasma fireball + O2 burn)
-;;      - 1-voxel pinhole hull breach auto-waking vacuum bricks into a supersonic
-;;        space plume while conserving total mass (`|dM|/M < 1e-5`)!
-;;   2. `ElectroThermal` (3 channels: Ohm's-law Poisson voltage + Gold leads +
-;;      resistive Spark-Plug Filament `I^2*R` Joule heating):
-;;      - `0.0` voltage leak into Basalt insulator
-;;      - Resistive spark-plug bottleneck heats `> 4x` ΔT hotter than Gold leads!
-;;   3. `AcousticWave` (2 channels: 19-point isotropic cut-cell wave + `FOLD_BIT`
-;;      solid wall + LIVE Radeon RX 580 `WGPU.dispatch` execution):
-;;      - All 3 macro-generated WGSL compute shaders compile cleanly on RX 580
-;;      - Live RX 580 `step-gpu!` matches CPU `-O3` C99 `step-cpu!` across 25
-;;        multi-brick substeps to `< 1e-5` (`active_cpu == active_gpu`, `0.0` leak)
-;;      - 100% quiescent vacuum `RingPool` garbage collection (`0` live slots)!
+;; Compiles FIVE distinct 3D continuum PDEs at macro-expansion time via `defpde`
+;; (plus `defpipeline` coupled multi-stage stepping) and verifies:
+;;   1. `SpaceAtmos` (7-ch `:f32`): Sealed 1-voxel Geode (`0.0` leak), SS13
+;;      Arrhenius `Plasma + O2` fire (`> 2,200 K`), & 1-voxel hull breach to space.
+;;   2. `ElectroThermal` (3-ch `:f32`): Variable-sigma Ohm's potential + `I^2*R`
+;;      resistive spark-plug Joule heating (`> 4x` ΔT over Gold leads).
+;;   3. `AcousticWave` (2-ch `:f32`): 19-point isotropic cut-cell wave, `FOLD_BIT`
+;;      solid wall, live RX 580 `WGPU` parity (`< 2e-5`), & `0`-slot vacuum GC.
+;;   4. `MaxwellEM` (6-ch `:storage :f16` `pack2x16float`!) & `MhdVortex`:
+;;      `curl-x/y/z`, `cross-x/y/z`, `dot3`, `len3`, `smoothstep`, exact 50% VRAM
+;;      footprint, & persistent VRAM-resident `PdeGpuSession` multi-substep bursts
+;;      live on the Radeon RX 580!
+;;   5. 2-Level Sparse Multigrid V-Cycle (`solve-poisson-vcycle!`) & 3D Cut-Cell
+;;      Chorin-Temam Incompressible Fluid Projection (`project-incompressible!`).
+;;   6. `PdeCoupling`: Sealed boulder (`|F|=0, |tau|=0`) -> thin-wall hoop-stress
+;;      blowout of ONLY the 1-voxel weak spot -> exact `-X` Newton-3rd-law rocket
+;;      thrust + off-center `+Tz` spin torque!
+;;   7. `PdeMultiscale` (`carp-mlas` FMM): Exact `1/r` & `1/r^2` Coulomb field and
+;;      `Bz = mu_0 * I / (2 * R)` Biot-Savart circular current loop across `0`-byte
+;;      unallocated vacuum gaps!
 ;; =============================================================================
 
 (load "Test.carp")
@@ -69,6 +71,53 @@
     (dt! v acc)
     (dt! u (+ v (* dt acc)))))
 
+;; -----------------------------------------------------------------------------
+;; PDE #4: 3D Half-Precision (`:storage :f16` `pack2x16float` = 50% VRAM!)
+;;         Maxwell Electromagnetic Wave (`dE/dt = c curl B`, `dB/dt = -c curl E`)
+;; -----------------------------------------------------------------------------
+(defpde MaxwellEM
+  [:channels [ex ey ez bx by bz]
+   :params   [c-light damp]
+   :storage  :f16]
+  (let [cxb (curl-x bx by bz)
+        cyb (curl-y bx by bz)
+        czb (curl-z bx by bz)
+        cxe (curl-x ex ey ez)
+        cye (curl-y ex ey ez)
+        cze (curl-z ex ey ez)]
+    (dt! ex (- (* c-light cxb) (* damp ex)))
+    (dt! ey (- (* c-light cyb) (* damp ey)))
+    (dt! ez (- (* c-light czb) (* damp ez)))
+    (dt! bx (- (neg (* c-light cxe)) (* damp bx)))
+    (dt! by (- (neg (* c-light cye)) (* damp by)))
+    (dt! bz (- (neg (* c-light cze)) (* damp bz)))))
+
+;; -----------------------------------------------------------------------------
+;; PDE #5: 3D Vector MHD / Lamb-Levermore Lorentz Swirl + Incompressible Pipeline
+;;         (Exercises `cross-x/y/z`, `dot3`, `len3`, `smoothstep`, `defpipeline`!)
+;; -----------------------------------------------------------------------------
+(defpde MhdAdvect
+  [:channels [vx vy vz bx by bz p divscratch]
+   :params   [nu lorentz-k]]
+  (let [wx   (curl-x vx vy vz)
+        wy   (curl-y vx vy vz)
+        wz   (curl-z vx vy vz)
+        jx   (curl-x bx by bz)
+        jy   (curl-y bx by bz)
+        jz   (curl-z bx by bz)
+        spd  (len3 vx vy vz)
+        gate (smoothstep 0.0 2.0 (+ spd (dot3 bx by bz bx by bz)))
+        fx   (* (* lorentz-k gate) (cross-x jx jy jz bx by bz))
+        fy   (* (* lorentz-k gate) (cross-y jx jy jz bx by bz))
+        fz   (* (* lorentz-k gate) (cross-z jx jy jz bx by bz))]
+    (dt! vx (+ (- (* nu (laplacian vx)) (advect vx vx vy vz)) (+ fx (* 0.0 wx))))
+    (dt! vy (+ (- (* nu (laplacian vy)) (advect vy vx vy vz)) (+ fy (* 0.0 wy))))
+    (dt! vz (+ (- (* nu (laplacian vz)) (advect vz vx vy vz)) (+ fz (* 0.0 wz))))))
+
+(defpipeline IncompMhdPipeline [g params dt]
+  (MhdAdvect.step-cpu! g params dt 1)
+  (PdeGrid.project-incompressible! g 0 1 2 6 7 dt 6))
+
 (defn assert-wgsl-compiles [ctx state wgsl label]
   (match (WGPU.create-pipeline ctx wgsl "cs_main")
     (Result.Error e)
@@ -95,6 +144,19 @@
                 amp (* 2.5 (Double.exp (* -0.35 r2)))]
             (when (> amp 0.002)
               (PdeGrid.set-val! g 0 vx vy vz amp))))))))
+
+(defn seed-maxwell-dipole! [g]
+  ;; Seed a vertical `+Ez` Gaussian dipole antenna pulse at `(16, 16, 16)`
+  (for [vz 8 24]
+    (for [vy 8 24]
+      (for [vx 8 24]
+        (let [dx (- (+ (Double.from-int vx) 0.5) 16.5)
+              dy (- (+ (Double.from-int vy) 0.5) 16.5)
+              dz (- (+ (Double.from-int vz) 0.5) 16.5)
+              r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+              ez (* 2.0 (Double.exp (* -0.32 r2)))]
+          (when (> ez 0.0005)
+            (PdeGrid.set-val! g 2 vx vy vz ez)))))))
 
 (defn main []
   (let [state (Test.State.init 0 0)]
@@ -187,15 +249,7 @@
       (let [egrid   (PdeGrid.new (ElectroThermal.channel-count) 32 512 1.0 1 0.0005 0.0001)
             eparams [0.025 2.60]]
         (do
-          ;; Insulating Basalt wall block above wire (`z = 18..20`) to verify 0.0 leak
           (PdeGrid.fill-solid-box! &egrid 8 22 14 18 18 20 1)
-
-          ;; Build wire along X `[8..22]` at `(y=16, z=16)`:
-          ;;   x = 8       : `mat 20` (+120 V Anode terminal)
-          ;;   x = 9..13   : `mat 7`  (Gold lead, sigma = 1.0)
-          ;;   x = 14..16  : `mat 5`  (Resistive Spark-Plug Filament, sigma = 0.18!)
-          ;;   x = 17..21  : `mat 7`  (Gold return lead, sigma = 1.0)
-          ;;   x = 22      : `mat 21` (0 V Ground terminal)
           (PdeGrid.set-medium-tag! &egrid 8 16 16 20)
           (PdeGrid.set-val! &egrid 0 8 16 16 120.0)
           (PdeGrid.set-val! &egrid 1 8 16 16 300.0)
@@ -215,8 +269,7 @@
           (PdeGrid.set-val! &egrid 0 22 16 16 0.0)
           (PdeGrid.set-val! &egrid 1 22 16 16 300.0)
 
-          ;; Solve steady-state variable-conductivity Ohm's potential `-div(sigma * grad(volt)) = 0`!
-          (let [res (PdeGrid.solve-poisson! &egrid 0 -1 1 true 220 0.92)
+          (let [res     (PdeGrid.solve-poisson! &egrid 0 -1 1 true 220 0.92)
                 v-anode (PdeGrid.get-val &egrid 0 8 16 16)
                 v-gold1 (PdeGrid.get-val &egrid 0 11 16 16)
                 v-mid   (PdeGrid.get-val &egrid 0 15 16 16)
@@ -234,7 +287,6 @@
               (set! state (Test.assert-true &state (= 0.0 v-air)
                             "Zero electrical potential leakage into surrounding non-ionized air (exact 0.0)"))
 
-              ;; Step `ElectroThermal` for 40 steps -> verify `I^2 * R` heats resistive filament > 4x more than Gold leads!
               (ElectroThermal.step-cpu! &egrid &eparams 0.05 40)
               (let [dt-fil  (- (PdeGrid.get-val &egrid 1 15 16 16) 300.0)
                     dt-gold (- (PdeGrid.get-val &egrid 1 11 16 16) 300.0)]
@@ -245,7 +297,8 @@
                                 "I^2*R Joule heating concentrates > 4x higher ΔT in resistive filament than Gold leads"))))))))
 
       ;; =======================================================================
-      ;; 3. `AcousticWave`: Live Radeon RX 580 CPU <-> GPU Parity & Vacuum GC!
+      ;; 3 & 4. Live Radeon RX 580 Parity: `:f32` Wave/Atmos + `:storage :f16`
+      ;;        `pack2x16float` MaxwellEM Persistent VRAM-Resident Bursts!
       ;; =======================================================================
       (match (WGPU.create-context)
         (Result.Error e)
@@ -253,17 +306,23 @@
             (IO.println &(String.concat &[@"WGPU context error: " e]))
             (set! state (Test.assert-true &state false "WGPU context creation on Radeon RX 580")))
         (Result.Success ctx)
-          (let [wgsl-atmos (SpaceAtmos.wgsl)
-                wgsl-elec  (ElectroThermal.wgsl)
-                wgsl-wave  (AcousticWave.wgsl)]
+          (let [wgsl-atmos   (SpaceAtmos.wgsl)
+                wgsl-elec    (ElectroThermal.wgsl)
+                wgsl-wave    (AcousticWave.wgsl)
+                wgsl-maxwell (MaxwellEM.wgsl)
+                wgsl-mhd     (MhdAdvect.wgsl)]
             (do
-              ;; 3A. Verify ALL 3 macro-generated WGSL shaders compile cleanly on Radeon RX 580!
+              ;; 3A. Verify ALL 5 macro-generated WGSL shaders compile cleanly on Radeon RX 580!
               (set! state (assert-wgsl-compiles ctx &state &wgsl-atmos
                             "RX 580 compiles macro-generated 7-channel SpaceAtmos WGSL compute shader"))
               (set! state (assert-wgsl-compiles ctx &state &wgsl-elec
                             "RX 580 compiles macro-generated ElectroThermal WGSL compute shader"))
               (set! state (assert-wgsl-compiles ctx &state &wgsl-wave
                             "RX 580 compiles macro-generated 19-point AcousticWave WGSL compute shader"))
+              (set! state (assert-wgsl-compiles ctx &state &wgsl-maxwell
+                            "RX 580 compiles macro-generated 6-channel :storage :f16 pack2x16float MaxwellEM WGSL shader"))
+              (set! state (assert-wgsl-compiles ctx &state &wgsl-mhd
+                            "RX 580 compiles macro-generated 8-channel curl/cross/dot3/len3/smoothstep MhdAdvect WGSL shader"))
 
               ;; 3B. Run 25 multi-brick dynamic-dilation substeps on BOTH CPU (-O3 C99) AND LIVE RX 580 GPU!
               (let [g-cpu   (PdeGrid.new 2 64 2048 1.0 1 0.0006 0.00015)
@@ -288,7 +347,6 @@
                                     (= 0.0 (PdeGrid.max-in-box &g-gpu 0 36 64 0 64 0 64 true))
                                     "FOLD_BIT solid wall blocks 100% of wave leakage on live RX 580 GPU (exact 0.0!)"))
 
-                      ;; Compare every voxel in `[8..28) x [20..44) x [20..44)` between CPU and RX 580 GPU!
                       (let [max-diff 0.0
                             peak-cpu (PdeGrid.max-in-box &g-cpu 0 0 28 0 64 0 64 true)]
                         (do
@@ -338,7 +396,6 @@
                           (PdeGrid.set-val! &a-gpu 2 vx vy vz 1.0)
                           (PdeGrid.set-val! &a-cpu 3 vx vy vz 1200.0)
                           (PdeGrid.set-val! &a-gpu 3 vx vy vz 1200.0)))))
-                  ;; Carve 1-voxel hull breach on both CPU and RX 580 GPU!
                   (PdeGrid.set-solid-voxel! &a-cpu 17 14 14 false 0)
                   (PdeGrid.set-solid-voxel! &a-gpu 17 14 14 false 0)
                   (SpaceAtmos.step-cpu! &a-cpu &aparams 0.03 15)
@@ -354,7 +411,277 @@
                       (set! state (Test.assert-true &state (< (Double.abs (- m-c m-g)) 0.001)
                                     "7-channel SpaceAtmos CPU C99 and RX 580 GPU match total conserved mass (< 1e-3)!"))))))
 
+              ;; 4. FREAKY-OUTTY UPGRADE #1 & #2: `:storage :f16` `MaxwellEM` + Persistent VRAM `PdeGpuSession`!
+              (let [m-cpu   (PdeGrid.new 6 32 512 1.0 2 0.002 0.0005)
+                    m-gpu   (PdeGrid.new 6 32 512 1.0 2 0.002 0.0005)
+                    mparams [0.85 0.01]]
+                (do
+                  (set! state (Test.assert-true &state (MaxwellEM.f16?)
+                                "defpde :storage :f16 marks MaxwellEM as half-precision pack2x16float"))
+                  (set! state (Test.assert-true &state (not (SpaceAtmos.f16?))
+                                "defpde defaults to full :f32 precision when :storage is omitted"))
+                  (seed-maxwell-dipole! &m-cpu)
+                  (seed-maxwell-dipole! &m-gpu)
+
+                  ;; Step 16 substeps on CPU `:f16` C99
+                  (MaxwellEM.step-cpu! &m-cpu &mparams 0.08 16)
+
+                  ;; Execute persistent VRAM-resident `PdeGpuSession` on Radeon RX 580 (`2 x 8`-step zero-readback bursts!)
+                  (match (PdeGpuSession.create ctx &wgsl-maxwell &m-gpu 2 true)
+                    (Result.Error e)
+                      (do
+                        (IO.println &(String.concat &[@"MaxwellEM session error: " e]))
+                        (set! state (Test.assert-true &state false "Create MaxwellEM :f16 PdeGpuSession")))
+                    (Result.Success sess-f16)
+                      (let [vram-f16 (PdeGpuSession.vram-field-bytes &sess-f16)
+                            ;; Equivalent 6-channel `:f32` ping+pong bytes = `pool_cap * 6 * 64 * 4 * 2`
+                            vram-f32 (* (* (* @(PdeGrid.pool-cap &m-gpu) 6) 64) 8)]
+                        (do
+                          (set! state (Test.assert-equal &state vram-f32 (* 2 vram-f16)
+                                        ":storage :f16 pack2x16float cuts persistent RX 580 VRAM footprint by exact 50%!"))
+                          (PdeGpuSession.upload-fields! ctx &sess-f16 &m-gpu)
+                          ;; 16 VRAM-resident substeps (`0` PCIe field transfers across all 16 substeps,
+                          ;; plus dynamic per-substep `AwakeBrick64` frontier dilation!)
+                          (PdeGpuSession.step-resident-adaptive! ctx &sess-f16 &m-gpu &mparams 0.08 16)
+                          (PdeGpuSession.download-fields! ctx &sess-f16 &m-gpu)
+                          (PdeGpuSession.destroy! &sess-f16)
+
+                          (set! state (Test.assert-equal &state
+                                        (PdeGrid.active-brick-count &m-cpu)
+                                        (PdeGrid.active-brick-count &m-gpu)
+                                        "VRAM-resident :f16 PdeGpuSession matches CPU AwakeBrick64 frontier dilation"))
+
+                          (let [bx-ring  (PdeGrid.max-in-box &m-gpu 3 8 24 8 24 8 24 true)
+                                by-ring  (PdeGrid.max-in-box &m-gpu 4 8 24 8 24 8 24 true)
+                                max-em-d 0.0]
+                            (do
+                              (for [ch 0 6]
+                                (for [vz 10 22]
+                                  (for [vy 10 22]
+                                    (for [vx 10 22]
+                                      (let [vc (PdeGrid.get-val &m-cpu ch vx vy vz)
+                                            vg (PdeGrid.get-val &m-gpu ch vx vy vz)
+                                            df (Double.abs (- vc vg))]
+                                        (when (> df max-em-d) (set! max-em-d df)))))))
+                              (set! state (Test.assert-true &state (and (> bx-ring 0.10) (> by-ring 0.10))
+                                            "3D curl-x/y/z Faraday induction generates azimuthal (Bx, By) magnetic vortex ring from Ez dipole"))
+                              ;; WGSL `pack2x16float` permits RTZ vs IEEE RNE (`<= 1 binary16 ULP` ~ `2^-10` per step -> `<= 0.008` over 16 steps on peak `2.0`)
+                              (set! state (Test.assert-true &state (< max-em-d 0.01)
+                                            "CPU binary16 C99 and RX 580 VRAM-resident pack2x16float match within <= 8 f16 ULPs across 16 steps!")))))))
+
+                  ;; 4B. Also verify pure zero-readback `step-resident-burst!` (8 consecutive GPU passes, 0 host syncs!)
+                  (let [b-cpu (PdeGrid.new 6 16 128 1.0 0 0.0001 0.00001)
+                        b-gpu (PdeGrid.new 6 16 128 1.0 0 0.0001 0.00001)]
+                    (do
+                      (for [vz 0 16]
+                        (for [vy 0 16]
+                          (for [vx 0 16]
+                            (let [dx (- (+ (Double.from-int vx) 0.5) 8.0)
+                                  dy (- (+ (Double.from-int vy) 0.5) 8.0)
+                                  dz (- (+ (Double.from-int vz) 0.5) 8.0)
+                                  v  (+ 0.01 (* 1.5 (Double.exp (* -0.25 (+ (* dx dx) (+ (* dy dy) (* dz dz)))))))]
+                              (do
+                                (PdeGrid.set-val! &b-cpu 2 vx vy vz v)
+                                (PdeGrid.set-val! &b-gpu 2 vx vy vz v))))))
+                      (MaxwellEM.step-cpu! &b-cpu &mparams 0.08 8)
+                      (match (PdeGpuSession.create ctx &wgsl-maxwell &b-gpu 2 true)
+                        (Result.Error _)
+                          (set! state (Test.assert-true &state false "Create burst PdeGpuSession"))
+                        (Result.Success sess-b)
+                          (do
+                            (PdeGpuSession.upload-fields! ctx &sess-b &b-gpu)
+                            (PdeGpuSession.step-resident-burst! ctx &sess-b &b-gpu &mparams 0.08 8)
+                            (PdeGpuSession.download-fields! ctx &sess-b &b-gpu)
+                            (PdeGpuSession.destroy! &sess-b)
+                            (let [burst-d 0.0]
+                              (do
+                                (for [ch 0 6]
+                                  (for [vz 4 12]
+                                    (for [vy 4 12]
+                                      (for [vx 4 12]
+                                        (let [df (Double.abs (- (PdeGrid.get-val &b-cpu ch vx vy vz)
+                                                                (PdeGrid.get-val &b-gpu ch vx vy vz)))]
+                                          (when (> df burst-d) (set! burst-d df)))))))
+                                (set! state (Test.assert-true &state (< burst-d 0.006)
+                                              "Zero-readback 8-substep RX 580 VRAM burst matches CPU binary16 within f16 precision!"))))))))))
+
               (WGPU.free-context ctx))))
+
+      ;; =======================================================================
+      ;; 5. FREAKY-OUTTY UPGRADE #3: 2-Level Sparse Multigrid V-Cycle &
+      ;;    3D Cut-Cell Chorin-Temam Incompressible Fluid Projection (`defpipeline`)!
+      ;; =======================================================================
+      (let [mg-jac (PdeGrid.new 2 32 512 1.0 2 0.0005 0.0001)
+            mg-vc  (PdeGrid.new 2 32 512 1.0 2 0.0005 0.0001)]
+        (do
+          ;; Smooth long-wavelength positive source cloud across `[8..24)^3`
+          (for [vz 8 24]
+            (for [vy 8 24]
+              (for [vx 8 24]
+                (do
+                  (PdeGrid.set-val! &mg-jac 1 vx vy vz 1.0)
+                  (PdeGrid.set-val! &mg-vc  1 vx vy vz 1.0)))))
+          ;; Equal fine-grid sweep budget: `6` V-cycles * `(2 pre + 2 post)` = `24` fine sweeps vs `24` plain Jacobi sweeps!
+          (ignore (PdeGrid.solve-poisson! &mg-jac 0 1 -1 false 24 0.88))
+          (ignore (PdeGrid.solve-poisson-vcycle! &mg-vc 0 1 -1 false 6 2 28))
+          (let [phi-jac (PdeGrid.get-val &mg-jac 0 16 16 16)
+                phi-vc  (PdeGrid.get-val &mg-vc  0 16 16 16)]
+            (set! state (Test.assert-true &state (> phi-vc (* 1.65 phi-jac))
+                          "2-level sparse Multigrid V-cycle accelerates global long-wavelength Poisson potential > 1.65x over equal-budget Jacobi")))))
+
+      ;; 5B. Chorin-Temam Helmholtz-Hodge Cut-Cell Incompressible Projection + `IncompMhdPipeline`!
+      (let [mhd-g  (PdeGrid.new 8 32 512 1.0 1 0.0005 0.0001)
+            mhd-p  [0.02 0.35]]
+        (do
+          ;; Solid cut-cell pillar inside the flow `[18..20] x [14..18] x [14..18]`
+          (PdeGrid.fill-solid-box! &mhd-g 18 20 14 18 14 18 1)
+          ;; Strongly divergent radial expansion velocity + twisted magnetic field `(Bx, By, Bz)`
+          (for [vz 8 24]
+            (for [vy 8 24]
+              (for [vx 8 24]
+                (let [dx (- (+ (Double.from-int vx) 0.5) 15.5)
+                      dy (- (+ (Double.from-int vy) 0.5) 16.0)
+                      dz (- (+ (Double.from-int vz) 0.5) 16.0)
+                      r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                      w  (Double.exp (* -0.09 r2))]
+                  (do
+                    (PdeGrid.set-val! &mhd-g 0 vx vy vz (* (* 0.85 dx) w))
+                    (PdeGrid.set-val! &mhd-g 1 vx vy vz (* (* 0.85 dy) w))
+                    (PdeGrid.set-val! &mhd-g 2 vx vy vz (* (* 0.85 dz) w))
+                    (PdeGrid.set-val! &mhd-g 3 vx vy vz (* (* -0.4 dy) w))
+                    (PdeGrid.set-val! &mhd-g 4 vx vy vz (* (*  0.4 dx) w))
+                    (PdeGrid.set-val! &mhd-g 5 vx vy vz (*  0.5 w)))))))
+          ;; Measure pre-projection `max |div u|` vs full `IncompMhdPipeline.step!`
+          (let [div-before  (PdeGrid.max-divergence &mhd-g 0 1 2)
+                div-after   (IncompMhdPipeline.step! &mhd-g &mhd-p 0.05)
+                solid-vel   (PdeGrid.max-in-box &mhd-g 0 18 21 14 19 14 19 true)
+                flow-speed  (PdeGrid.max-in-box &mhd-g 0 8 24 8 24 8 24 true)]
+            (do
+              (set! state (Test.assert-true &state (> div-before 1.2)
+                            "Initial radial 3D velocity field has strong non-zero divergence (> 1.2)"))
+              (set! state (Test.assert-true &state (< div-after (* 0.12 div-before))
+                            "Chorin-Temam cut-cell V-cycle projection collapses velocity divergence by > 8x around solid pillar"))
+              (set! state (Test.assert-true &state (= 0.0 solid-vel)
+                            "Projected incompressible flow maintains exact 0.0 velocity inside solid cut-cell obstacle"))
+              (set! state (Test.assert-true &state (> flow-speed 0.08)
+                            "Projected divergence-free MHD swirl preserves solenoidal kinetic energy around obstacle"))))))
+
+      ;; =======================================================================
+      ;; 6. FREAKY-OUTTY UPGRADE #4: Self-Rupturing Fart-Rocket Boulder (`PdeCoupling`)!
+      ;; =======================================================================
+      (let [rock (PdeGrid.new 1 32 512 1.0 2 0.001 0.0002)
+            com  (Vector3.init 16.5 16.5 16.5)]
+        (do
+          ;; Solid rock `[10..22]^3` (`13^3`) with hollow interior `[13..19]^3` -> 3-voxel-thick walls everywhere!
+          (PdeGrid.fill-solid-box! &rock 10 22 10 22 10 22 1)
+          (for [vz 13 20]
+            (for [vy 13 20]
+              (for [vx 13 20]
+                (do
+                  (PdeGrid.set-solid-voxel! &rock vx vy vz false 0)
+                  (PdeGrid.set-val! &rock 0 vx vy vz 90.0))))) ;; P = 90.0 gauge pressure!
+
+          ;; Carve outer rock at `(21, 18, 16)` and `(22, 18, 16)` so ONLY `(20, 18, 16)` is 1 voxel thick
+          ;; (`sigma_weak = 90 / 1 = 90 > 45`, whereas all 3-voxel walls have `sigma = 90 / 3 = 30 < 45`!)
+          (PdeGrid.set-solid-voxel! &rock 21 18 16 false 0)
+          (PdeGrid.set-solid-voxel! &rock 22 18 16 false 0)
+
+          ;; 6A. While 100% SEALED, net force and net torque MUST vanish (`0.0` Münchhausen self-force!)
+          (let [w-sealed (PdeCoupling.integrate-wall-wrench &rock 0 -1 0.0 10 22 10 22 10 22 &com)
+                f0       (Vector3.mag (PdeWrench.force &w-sealed))
+                t0       (Vector3.mag (PdeWrench.torque &w-sealed))]
+            (do
+              (set! state (Test.assert-true &state (< f0 0.0000001)
+                            "Sealed pressurized boulder exerts exact 0.0 net self-force on itself"))
+              (set! state (Test.assert-true &state (< t0 0.0000001)
+                            "Sealed pressurized boulder exerts exact 0.0 net self-torque on itself"))))
+
+          ;; 6B. Scan & automatically blow out thin walls exceeding `tensile-limit = 45.0`!
+          (let [breaches (PdeCoupling.rupture-thin-walls! &rock 0 -1 0.0 45.0 6 10 22 10 22 10 22 8)]
+            (do
+              (set! state (Test.assert-equal &state 1 (Array.length &breaches)
+                            "Hoop-stress scanner blows out ONLY the 1-voxel weak spot while 3-voxel rock bulkheads hold!"))
+              (when (= (Array.length &breaches) 1)
+                (let [b0 (Array.unsafe-nth &breaches 0)]
+                  (set! state (Test.assert-true &state
+                                (and (= @(Vector3.x b0) 20) (and (= @(Vector3.y b0) 18) (= @(Vector3.z b0) 16)))
+                                "Thin-wall BLEVE blowout pinpoints exact weak voxel (20, 18, 16)"))))
+
+              ;; 6C. Immediately re-integrate rigid-body wrench: `+X` blowout at `y = 18.5 > com_y = 16.5`
+              ;;     produces `-X` rocket thrust (`Fx = -90.0`) AND positive `+Z` spin torque (`Tz = +180.0`)!
+              (let [w-breach (PdeCoupling.integrate-wall-wrench &rock 0 -1 0.0 10 22 10 22 10 22 &com)
+                    fb       (PdeWrench.force &w-breach)
+                    tb       (PdeWrench.torque &w-breach)]
+                (do
+                  (set! state (Test.assert-true &state (< (Double.abs (- @(Vector3.x fb) -90.0)) 0.01)
+                                "Breached +X rock wall immediately delivers exact -90.0 Newton-3rd-law -X rocket thrust!"))
+                  (set! state (Test.assert-true &state (and (< (Double.abs @(Vector3.y fb)) 0.0001)
+                                                            (< (Double.abs @(Vector3.z fb)) 0.0001))
+                                "Transverse pressure forces cancel cleanly across symmetric Y/Z walls"))
+                  (set! state (Test.assert-true &state (> @(Vector3.z tb) 170.0)
+                                "Off-center hull breach generates +Z rigid-body spin torque (r x F = +180.0)!"))))))))
+
+      ;; =======================================================================
+      ;; 7. FREAKY-OUTTY UPGRADE #5: Open-Space `1/r` Coulomb & Biot-Savart
+      ;;    Magnetic Current Loop across `0`-Byte Unallocated Vacuum (`PdeMultiscale`)!
+      ;; =======================================================================
+      ;; 7A. Two islands separated by `40` voxels of `0`-byte unallocated vacuum in a `64^3` universe!
+      (let [qgrid (PdeGrid.new 5 64 512 1.0 2 0.001 0.0002)]
+        (do
+          ;; Island A: `+100.0` point charge at `(10, 32, 32)`
+          (PdeGrid.set-val! &qgrid 0 10 32 32 100.0)
+          ;; Island B: Wake distant sensor brick at `(50, 32, 32)` (`r = 40.0` across `0`-byte empty vacuum!)
+          (PdeGrid.wake-brick-at! &qgrid 12 8 8 1)
+          (set! state (Test.assert-true &state (< (PdeGrid.active-brick-count &qgrid) 20)
+                        "Source + distant sensor wake < 20 of 4,096 bricks (99.5% 0-byte vacuum gap!)"))
+
+          (let [nsrc   (PdeMultiscale.solve-open-poisson-fmm! &qgrid 0 1 2 3 4 1.0 0.35)
+                phi-50 (PdeGrid.get-val &qgrid 1 50 32 32) ;; exact = 100 / 40 = 2.5000
+                ex-50  (PdeGrid.get-val &qgrid 2 50 32 32) ;; exact = 100 / 1600 = +0.0625
+                ey-50  (PdeGrid.get-val &qgrid 3 50 32 32)]
+            (do
+              (set! state (Test.assert-equal &state 1 nsrc
+                            "PdeMultiscale extracts exact non-zero charge monopole source"))
+              (set! state (Test.assert-true &state (< (Double.abs (- phi-50 2.5)) 0.01)
+                            "Open-space 1/r FMM bridges 0-byte vacuum to match analytical Phi = Q/r = 2.50 within < 0.4%"))
+              (set! state (Test.assert-true &state (< (Double.abs (- ex-50 0.0625)) 0.001)
+                            "Open-space FMM electric field matches analytical Ex = Q/r^2 = +0.0625 across vacuum"))
+              (set! state (Test.assert-true &state (< (Double.abs ey-50) 0.0001)
+                            "Transverse Ey vanishes along axial charge-sensor line"))))))
+
+      ;; 7B. 3D Circular Current Loop (`R = 10`, `I = 10`) -> Biot-Savart `Bz(center) = mu_0 * I / (2 * R) = +0.50`!
+      (let [bgrid (PdeGrid.new 6 64 1024 1.0 2 0.001 0.0002)
+            nseg  128
+            rad   10.0
+            curr  10.0
+            two-pi 6.283185307179586
+            dl    (/ (* two-pi rad) (Double.from-int nseg))]
+        (do
+          (for [s 0 nseg]
+            (let [ang (* two-pi (/ (Double.from-int s) (Double.from-int nseg)))
+                  px  (+ 32.0 (* rad (Double.cos ang)))
+                  py  (+ 32.0 (* rad (Double.sin ang)))
+                  vx  (Double.round (Double.floor px))
+                  vy  (Double.round (Double.floor py))
+                  ;; Counter-clockwise tangent `(-sin theta, +cos theta)` carrying `I * dl`!
+                  djx (* (* curr dl) (- 0.0 (Double.sin ang)))
+                  djy (* (* curr dl) (Double.cos ang))]
+              (do
+                (PdeGrid.set-val! &bgrid 0 vx vy 32 (+ (PdeGrid.get-val &bgrid 0 vx vy 32) djx))
+                (PdeGrid.set-val! &bgrid 1 vx vy 32 (+ (PdeGrid.get-val &bgrid 1 vx vy 32) djy)))))
+          ;; Wake isolated sensor brick right at the center of the current loop `(32, 32, 32)`!
+          (PdeGrid.wake-brick-at! &bgrid 8 8 8 1)
+          (let [ncurr (PdeMultiscale.solve-curl-inv-fmm! &bgrid 0 1 2 3 4 5 1.0 0.25)
+                bx-c  (PdeGrid.get-val &bgrid 3 32 32 32)
+                by-c  (PdeGrid.get-val &bgrid 4 32 32 32)
+                bz-c  (PdeGrid.get-val &bgrid 5 32 32 32)] ;; Analytical `mu_0 * I / (2 * R) = 1 * 10 / 20 = +0.50`!
+            (do
+              (set! state (Test.assert-true &state (> ncurr 30)
+                            "Circular 3D current ring wakes sparse voxel wire loop"))
+              (set! state (Test.assert-true &state (< (Double.abs (- bz-c 0.50)) 0.035)
+                            "Biot-Savart curl-inv FMM matches analytical Bz = mu_0*I/(2*R) = +0.50 at loop center across vacuum!"))
+              (set! state (Test.assert-true &state (and (< (Double.abs bx-c) 0.02) (< (Double.abs by-c) 0.02))
+                            "In-plane Bx, By cancel symmetrically at circular current loop center"))))))
 
       (IO.println &(String.concat &[
         @"Passed: " (Int.str @(Test.State.passed &state))

@@ -2,12 +2,22 @@
 ;; carp-pde / carp-pde.carp
 ;; Declarative Compile-Time Multi-Scale Sparse 3D PDE Compiler (`defpde`)
 ;;
-;; Compiles a single Carp s-expression PDE law into:
-;;   1. Allocation-free `-O3` C99 `6x6x6`-apron sparse `4x4x4` `AwakeBrick64` +
-;;      `FOLD_BIT` cut-cell CPU solver (`Solver.step-cpu!`).
-;;   2. Dawn/Tint-strict `@workgroup_size(4, 4, 4)` `6x6x6` `var<workgroup>` LDS
-;;      WGSL compute shader (`Solver.wgsl`), runnable live on WebGPU (`pde_wgpu.carp`).
+;;   - `pde_grid.carp`       : Sparse `4x4x4` `AwakeBrick64` + `FOLD_BIT` cut-cell
+;;                             grid, `:f16` `pack2x16float` codec, 2-level Multigrid
+;;                             V-cycle, & Chorin-Temam incompressible projection.
+;;   - `pde_compiler.carp`   : Dual-target `(defpde ...)` & `(defpipeline ...)`
+;;                             macro compiler (`-O3` C99 + `@workgroup_size(4,4,4)`
+;;                             Dawn/Tint-strict `:f32`/`:f16` WGSL compute shaders).
+;;   - `pde_coupling.carp`   : 3D cut-cell rigid-body pressure force/torque wrench
+;;                             integrator & thin-wall hoop-stress BLEVE rock rupture.
+;;   - `pde_multiscale.carp` : Open-space `1/r` Poisson (gravity / electrostatics)
+;;                             & Biot-Savart `curl-inv` (`div x B = mu_0 J`) FMM
+;;                             solvers across `0`-byte vacuum gaps (`carp-mlas`).
+;;   - `pde_wgpu.carp`       : Persistent VRAM-resident `PdeGpuSession` WebGPU
+;;                             compute engine (load explicitly when using `WGPU`).
 ;; =============================================================================
 
 (load "pde_grid.carp")
 (load "pde_compiler.carp")
+(load "pde_coupling.carp")
+(load "pde_multiscale.carp")

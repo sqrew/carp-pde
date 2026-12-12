@@ -1,0 +1,237 @@
+;; =============================================================================
+;; carp-pde / pde_multiscale.carp
+;; Open-Space `1/r` Poisson (Gravity / Electrostatics) & Biot-Savart `curl-inv`
+;; (`div x B = mu_0 * J`, `div x u = omega`) Fast Multipole Bridge (`carp-mlas`)!
+;;
+;; Bridges disconnected `4x4x4` `AwakeBrick64` PDE islands separated by arbitrary
+;; `0`-byte unallocated outer space in `O(N log N)` / `O(N)` without EVER
+;; allocating vacuum stencil bricks between them!
+;; =============================================================================
+
+(load-once "../carp-mlas/carp-mlas.carp")
+(load-once "pde_grid.carp")
+
+(use Double)
+(use Vector3)
+
+;; Allocation-free `-O3` C99 evaluation of stackless `MlasTree` (`cbmlas_eval_barnes_hut2`)
+;; across all open voxels of active `4x4x4` `PdeGrid` bricks!
+;;   `mode == 0` => Electrostatics / `1/r` Open-Space Poisson (`phi_elec` + `Ex, Ey, Ez`)
+;;   `mode == 1` => Biot-Savart `curl-inv` (`vel_induced = (1/4pi) sum (mu x r) / r^3`)
+(deftemplate cpde-eval-mlas-grid-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       Int Int (Ptr Int) Int
+       (Ptr Double) (Ptr Int) Int
+       Double Double Double Double
+       Int Int Int Int Int] ())
+  "void $NAME(uint32_t* dir, uint32_t* headers, float* buf_f,
+              int bdim, int n_ch, int* active_bricks, int n_active,
+              double* nodes_m24, int* nodes_meta4, int n_nodes,
+              double cell_h, double theta, double coupling, double eps_soft,
+              int mode, int out_phi_ch, int out_fx_ch, int out_fy_ch, int out_fz_ch)"
+  "$DECL {
+      const int bd2 = bdim * bdim;
+      double out_f[24];
+      for (int a = 0; a < n_active; a++) {
+          int bi = active_bricks[a];
+          uint32_t sl = dir[bi];
+          if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+          uint32_t pid = sl & CPDE_PAYLOAD30;
+          const uint32_t* hdr8 = &headers[(size_t)pid * 8u];
+          int bz = bi / bd2, rem = bi - bz * bd2;
+          int by = rem / bdim, bx = rem - by * bdim;
+          size_t sbase = (size_t)pid * (size_t)n_ch * 64u;
+
+          for (int lz = 0; lz < 4; lz++) {
+              double wz = ((double)(bz * 4 + lz) + 0.5) * cell_h;
+              for (int ly = 0; ly < 4; ly++) {
+                  double wy = ((double)(by * 4 + ly) + 0.5) * cell_h;
+                  for (int lx = 0; lx < 4; lx++) {
+                      int bit = cpde_local_bit(lx, ly, lz);
+                      if (cpde_hdr_bit(hdr8, 2, bit)) {
+                          if (out_phi_ch >= 0) buf_f[sbase + (size_t)out_phi_ch * 64u + (size_t)bit] = 0.0f;
+                          if (out_fx_ch  >= 0) buf_f[sbase + (size_t)out_fx_ch  * 64u + (size_t)bit] = 0.0f;
+                          if (out_fy_ch  >= 0) buf_f[sbase + (size_t)out_fy_ch  * 64u + (size_t)bit] = 0.0f;
+                          if (out_fz_ch  >= 0) buf_f[sbase + (size_t)out_fz_ch  * 64u + (size_t)bit] = 0.0f;
+                          continue;
+                      }
+                      double wx = ((double)(bx * 4 + lx) + 0.5) * cell_h;
+                      memset(out_f, 0, sizeof(out_f));
+                      if (n_nodes > 0) {
+                          cbmlas_eval_barnes_hut2(nodes_m24, nodes_meta4, n_nodes,
+                                                  wx, wy, wz, theta,
+                                                  0.0, (mode == 0) ? coupling : 1.0, eps_soft,
+                                                  -1, -1, 0, out_f);
+                      }
+                      if (mode == 0) {
+                          if (out_phi_ch >= 0) buf_f[sbase + (size_t)out_phi_ch * 64u + (size_t)bit] = (float)out_f[4];
+                          if (out_fx_ch  >= 0) buf_f[sbase + (size_t)out_fx_ch  * 64u + (size_t)bit] = (float)out_f[5];
+                          if (out_fy_ch  >= 0) buf_f[sbase + (size_t)out_fy_ch  * 64u + (size_t)bit] = (float)out_f[6];
+                          if (out_fz_ch  >= 0) buf_f[sbase + (size_t)out_fz_ch  * 64u + (size_t)bit] = (float)out_f[7];
+                      } else {
+                          if (out_fx_ch  >= 0) buf_f[sbase + (size_t)out_fx_ch  * 64u + (size_t)bit] = (float)(coupling * out_f[11]);
+                          if (out_fy_ch  >= 0) buf_f[sbase + (size_t)out_fy_ch  * 64u + (size_t)bit] = (float)(coupling * out_f[12]);
+                          if (out_fz_ch  >= 0) buf_f[sbase + (size_t)out_fz_ch  * 64u + (size_t)bit] = (float)(coupling * out_f[13]);
+                      }
+                  }
+              }
+          }
+      }
+  }")
+
+(defmodule PdeMultiscale
+  ;; Extract non-zero signed scalar monopole `MlasMoment`s (`q = rho_q * h^3`) from channel `src-ch`
+  (defn extract-scalar-moments [g src-ch src-eps]
+    (let [blas    (PdeGrid.blas g)
+          act     (PyramidBlas64.compact-active-bricks blas)
+          na      (Array.length &act)
+          dir     (PyramidBlas64.dir blas)
+          hdr     (PyramidBlas64.headers blas)
+          bd      @(PyramidBlas64.bdim blas)
+          bd2     (* bd bd)
+          nch     @(PdeGrid.n-ch g)
+          h       @(PdeGrid.cell-h g)
+          vol     (* (* h h) h)
+          hext    (* 0.5 h)
+          sbuf    (PdeGrid.src-buf g)
+          eps     (if (> src-eps 0.0) src-eps 0.0000001)
+          moments (the (Array MlasMoment) [])]
+      (do
+        (for [k 0 na]
+          (let [bi  @(Array.unsafe-nth &act k)
+                sl  @(Array.unsafe-nth dir bi)
+                pid (cblas-payload-int sl)
+                hb  (* pid 8)
+                slo @(Array.unsafe-nth hdr (+ hb 2))
+                shi @(Array.unsafe-nth hdr (+ hb 3))
+                bz  (/ bi bd2)
+                rem (- bi (* bz bd2))
+                by  (/ rem bd)
+                bx  (- rem (* by bd))
+                cb  (+ (* (* pid nch) 64) (* src-ch 64))]
+            (for [lz 0 4]
+              (for [ly 0 4]
+                (for [lx 0 4]
+                  (let [bit (PyramidBlas64.local-bit lx ly lz)]
+                    (when (not (cblas-bit? slo shi bit))
+                      (let [rho (cpde-f2d @(Array.unsafe-nth sbuf (+ cb bit)))]
+                        (when (> (Double.abs rho) eps)
+                          (let [wx  (* (+ (Double.from-int (+ (* bx 4) lx)) 0.5) h)
+                                wy  (* (+ (Double.from-int (+ (* by 4) ly)) 0.5) h)
+                                wz  (* (+ (Double.from-int (+ (* bz 4) lz)) 0.5) h)
+                                pos (Vector3.init wx wy wz)
+                                q   (* rho vol)]
+                            (Array.push-back! &moments
+                              (MlasMoment.point-source &pos hext (Double.abs q) q 0.0 0.0 -1))))))))))))
+        moments)))
+
+  ;; Extract non-zero 3D axial Biot-Savart current / vorticity dipole `MlasMoment`s (`mu = J * h^3`)
+  (defn extract-vector-moments [g jx-ch jy-ch jz-ch src-eps]
+    (let [blas    (PdeGrid.blas g)
+          act     (PyramidBlas64.compact-active-bricks blas)
+          na      (Array.length &act)
+          dir     (PyramidBlas64.dir blas)
+          hdr     (PyramidBlas64.headers blas)
+          bd      @(PyramidBlas64.bdim blas)
+          bd2     (* bd bd)
+          nch     @(PdeGrid.n-ch g)
+          h       @(PdeGrid.cell-h g)
+          vol     (* (* h h) h)
+          hext    (* 0.5 h)
+          sbuf    (PdeGrid.src-buf g)
+          eps2    (let [e (if (> src-eps 0.0) src-eps 0.0000001)] (* e e))
+          zvec    (Vector3.init 0.0 0.0 0.0)
+          moments (the (Array MlasMoment) [])]
+      (do
+        (for [k 0 na]
+          (let [bi  @(Array.unsafe-nth &act k)
+                sl  @(Array.unsafe-nth dir bi)
+                pid (cblas-payload-int sl)
+                hb  (* pid 8)
+                slo @(Array.unsafe-nth hdr (+ hb 2))
+                shi @(Array.unsafe-nth hdr (+ hb 3))
+                bz  (/ bi bd2)
+                rem (- bi (* bz bd2))
+                by  (/ rem bd)
+                bx  (- rem (* by bd))
+                sb  (* (* pid nch) 64)]
+            (for [lz 0 4]
+              (for [ly 0 4]
+                (for [lx 0 4]
+                  (let [bit (PyramidBlas64.local-bit lx ly lz)]
+                    (when (not (cblas-bit? slo shi bit))
+                      (let [jx (cpde-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jx-ch 64) bit))))
+                            jy (cpde-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jy-ch 64) bit))))
+                            jz (cpde-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jz-ch 64) bit))))
+                            j2 (+ (* jx jx) (+ (* jy jy) (* jz jz)))]
+                        (when (> j2 eps2)
+                          (let [wx   (* (+ (Double.from-int (+ (* bx 4) lx)) 0.5) h)
+                                wy   (* (+ (Double.from-int (+ (* by 4) ly)) 0.5) h)
+                                wz   (* (+ (Double.from-int (+ (* bz 4) lz)) 0.5) h)
+                                pos  (Vector3.init wx wy wz)
+                                mvec (Vector3.init (* jx vol) (* jy vol) (* jz vol))
+                                base (MlasMoment.point-source &pos hext (* (Double.sqrt j2) vol) 0.0 0.0 0.0 -1)]
+                            (Array.push-back! &moments
+                              (MlasMoment.with-dipoles &base &zvec &mvec))))))))))))
+        moments)))
+
+  ;; Open-Space `1/r` Poisson Solver across Disconnected `AwakeBrick64` Islands!
+  ;; Solves:
+  ;;   `Phi(x) = coupling * int rho(x') / |x - x'| d^3x'`       -> `out-phi-ch` (pass `-1` to skip)
+  ;;   `F(x)   = -grad Phi(x) = coupling * int rho(x') (x - x') / |x - x'|^3 d^3x'` -> `(out-fx-ch, out-fy-ch, out-fz-ch)`
+  ;;   - For Coulomb electrostatics (`E = -grad Phi_e`), pass `coupling = k_e > 0`.
+  ;;   - For Newtonian self-gravity (`g = -G int rho (x - x') / r^3`), pass `coupling = -G < 0`!
+  ;; Bridges arbitrary `0`-byte unallocated vacuum gaps between active brick islands!
+  (defn solve-open-poisson-fmm! [g src-ch out-phi-ch out-fx-ch out-fy-ch out-fz-ch coupling theta]
+    (let [moments (extract-scalar-moments g src-ch 0.0000001)
+          tree    (MlasTree.new)
+          nn      (MlasTree.build! &tree &moments 10)
+          blas    (PdeGrid.blas g)
+          act     (PyramidBlas64.compact-active-bricks blas)
+          na      (Array.length &act)
+          h       @(PdeGrid.cell-h g)]
+      (do
+        (when (> na 0)
+          (cpde-eval-mlas-grid-c
+            (cslab-arr-ptr (PyramidBlas64.dir blas))
+            (cslab-arr-ptr (PyramidBlas64.headers blas))
+            (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+            @(PyramidBlas64.bdim blas)
+            @(PdeGrid.n-ch g)
+            (cblas-int-arr-ptr &act) na
+            (cblas-dbl-arr-ptr (MlasTree.nodes-m24 &tree))
+            (cblas-int-arr-ptr (MlasTree.nodes-meta4 &tree))
+            nn
+            h (if (>= theta 0.0) theta 0.45) coupling (* 0.55 h)
+            0 out-phi-ch out-fx-ch out-fy-ch out-fz-ch))
+        (Array.length &moments))))
+
+  ;; Open-Space 3D Biot-Savart `curl-inv` Solver (`div x B = coupling * J`, `div x u = omega`)!
+  ;; Evaluates:
+  ;;   `B(x) = (coupling / (4 * pi)) * int (J(x') x (x - x')) / |x - x'|^3 d^3x'`
+  ;; across all active open cells of `g` (even across `0`-byte vacuum gaps!), writing into
+  ;; `(out-bx-ch, out-by-ch, out-bz-ch)` and returning the number of active current/vorticity elements.
+  (defn solve-curl-inv-fmm! [g jx-ch jy-ch jz-ch out-bx-ch out-by-ch out-bz-ch coupling theta]
+    (let [moments (extract-vector-moments g jx-ch jy-ch jz-ch 0.0000001)
+          tree    (MlasTree.new)
+          nn      (MlasTree.build! &tree &moments 10)
+          blas    (PdeGrid.blas g)
+          act     (PyramidBlas64.compact-active-bricks blas)
+          na      (Array.length &act)
+          h       @(PdeGrid.cell-h g)]
+      (do
+        (when (> na 0)
+          (cpde-eval-mlas-grid-c
+            (cslab-arr-ptr (PyramidBlas64.dir blas))
+            (cslab-arr-ptr (PyramidBlas64.headers blas))
+            (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+            @(PyramidBlas64.bdim blas)
+            @(PdeGrid.n-ch g)
+            (cblas-int-arr-ptr &act) na
+            (cblas-dbl-arr-ptr (MlasTree.nodes-m24 &tree))
+            (cblas-int-arr-ptr (MlasTree.nodes-meta4 &tree))
+            nn
+            h (if (>= theta 0.0) theta 0.45) coupling (* 0.55 h)
+            1 -1 out-bx-ch out-by-ch out-bz-ch))
+        (Array.length &moments))))
+)
