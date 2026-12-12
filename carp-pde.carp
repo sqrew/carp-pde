@@ -1,0 +1,13 @@
+;; =============================================================================
+;; carp-pde / carp-pde.carp
+;; Declarative Compile-Time Multi-Scale Sparse 3D PDE Compiler (`defpde`)
+;;
+;; Compiles a single Carp s-expression PDE law into:
+;;   1. Allocation-free `-O3` C99 `6x6x6`-apron sparse `4x4x4` `AwakeBrick64` +
+;;      `FOLD_BIT` cut-cell CPU solver (`Solver.step-cpu!`).
+;;   2. Dawn/Tint-strict `@workgroup_size(4, 4, 4)` `6x6x6` `var<workgroup>` LDS
+;;      WGSL compute shader (`Solver.wgsl`), runnable live on WebGPU (`pde_wgpu.carp`).
+;; =============================================================================
+
+(load "pde_grid.carp")
+(load "pde_compiler.carp")

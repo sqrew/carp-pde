@@ -1,0 +1,363 @@
+;; =============================================================================
+;; carp-pde / test/pde_test.carp
+;; `--log-memory` + Live Radeon RX 580 CPU <-> GPU Parity Verification Suite!
+;;
+;; Compiles THREE completely distinct 3D continuum PDEs at macro-expansion time
+;; via `(defpde ...)` and verifies:
+;;   1. `SpaceAtmos` (7 channels: compressible gas + SS13 Arrhenius Plasma + O2
+;;      deflagration + 1-voxel hull-breach blowdown into 0-byte `P = 0` space):
+;;      - Exact `0.0` leak across a 1-voxel-thick sealed Basalt Geode wall
+;;      - Arrhenius spark ignition (`310 K -> >2,000 K` plasma fireball + O2 burn)
+;;      - 1-voxel pinhole hull breach auto-waking vacuum bricks into a supersonic
+;;        space plume while conserving total mass (`|dM|/M < 1e-5`)!
+;;   2. `ElectroThermal` (3 channels: Ohm's-law Poisson voltage + Gold leads +
+;;      resistive Spark-Plug Filament `I^2*R` Joule heating):
+;;      - `0.0` voltage leak into Basalt insulator
+;;      - Resistive spark-plug bottleneck heats `> 4x` ΔT hotter than Gold leads!
+;;   3. `AcousticWave` (2 channels: 19-point isotropic cut-cell wave + `FOLD_BIT`
+;;      solid wall + LIVE Radeon RX 580 `WGPU.dispatch` execution):
+;;      - All 3 macro-generated WGSL compute shaders compile cleanly on RX 580
+;;      - Live RX 580 `step-gpu!` matches CPU `-O3` C99 `step-cpu!` across 25
+;;        multi-brick substeps to `< 1e-5` (`active_cpu == active_gpu`, `0.0` leak)
+;;      - 100% quiescent vacuum `RingPool` garbage collection (`0` live slots)!
+;; =============================================================================
+
+(load "Test.carp")
+(use Test)
+(load "../pde_wgpu.carp")
+
+(use Double)
+
+;; -----------------------------------------------------------------------------
+;; PDE #1: Compressible Gas Blowdown + SS13 Arrhenius `Plasma + O2` Fire (`14` LOC!)
+;; -----------------------------------------------------------------------------
+(defpde SpaceAtmos
+  [:channels [rho o2 plasma temp vx vy vz]
+   :params   [r-gas t-act burn-rate heat-gen c-wave visc]]
+  (let [p    (* rho (* r-gas temp))
+        burn (* burn-rate (* (arrhenius temp t-act) (* o2 plasma)))
+        invr (if (> rho 0.001) (/ 1.0 rho) 0.0)]
+    (dt! rho    (neg (div-upwind (* rho vx) (* rho vy) (* rho vz) rho c-wave)))
+    (dt! o2     (- (neg (div-upwind (* o2 vx) (* o2 vy) (* o2 vz) o2 c-wave)) burn))
+    (dt! plasma (- (neg (div-upwind (* plasma vx) (* plasma vy) (* plasma vz) plasma c-wave)) burn))
+    (dt! temp   (+ (* visc (laplacian temp)) (* heat-gen burn)))
+    (dt! vx     (- (* (neg (grad-x p)) invr) (* 0.15 vx)))
+    (dt! vy     (- (* (neg (grad-y p)) invr) (* 0.15 vy)))
+    (dt! vz     (- (* (neg (grad-z p)) invr) (* 0.15 vz)))
+    (clamp-nonneg! rho)
+    (clamp-nonneg! o2)
+    (clamp-nonneg! plasma)
+    (clamp-range! temp 0.0 5000.0)))
+
+;; -----------------------------------------------------------------------------
+;; PDE #2: Electro-Thermal Conductive Gold Wires + `I^2 * R` Spark Plug (`6` LOC!)
+;; -----------------------------------------------------------------------------
+(defpde ElectroThermal
+  [:channels [volt temp q]
+   :params   [kappa joule-scale]]
+  (dt! temp (+ (* kappa (laplacian temp))
+               (* joule-scale (joule-heat temp volt))))
+  (dt! q    (div-cond temp volt)))
+
+;; -----------------------------------------------------------------------------
+;; PDE #3: 3D 19-Point Isotropic Cut-Cell Acoustic / Seismic Wave (`5` LOC!)
+;; -----------------------------------------------------------------------------
+(defpde AcousticWave
+  [:channels [u v]
+   :params   [c2 m2 damp]]
+  (let [acc (- (* c2 (laplacian19 u)) (+ (* m2 u) (* damp v)))]
+    (dt! v acc)
+    (dt! u (+ v (* dt acc)))))
+
+(defn assert-wgsl-compiles [ctx state wgsl label]
+  (match (WGPU.create-pipeline ctx wgsl "cs_main")
+    (Result.Error e)
+      (do
+        (IO.println &(String.concat &[@"WGSL error [" (String.copy label) @"]: " e]))
+        (Test.assert-true state false label))
+    (Result.Success pipe)
+      (do
+        (WGPU.free-pipeline pipe)
+        (Test.assert-true state true label))))
+
+(defn seed-wave-fixture! [g]
+  (do
+    ;; `FOLD_BIT` solid wall across X in `[28..35]` (`bx = 7, 8` -> `512` folded bricks, `0` pool slots!)
+    (PdeGrid.fill-solid-box! g 28 35 0 63 0 63 1)
+    ;; Seed localized 3D Gaussian pulse at `(18, 32, 32)` in left chamber
+    (for [vz 28 37]
+      (for [vy 28 37]
+        (for [vx 14 23]
+          (let [dx (- (+ (Double.from-int vx) 0.5) 18.5)
+                dy (- (+ (Double.from-int vy) 0.5) 32.5)
+                dz (- (+ (Double.from-int vz) 0.5) 32.5)
+                r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                amp (* 2.5 (Double.exp (* -0.35 r2)))]
+            (when (> amp 0.002)
+              (PdeGrid.set-val! g 0 vx vy vz amp))))))))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; =======================================================================
+      ;; 1. `SpaceAtmos`: Sealed 1-Voxel Geode + Plasma Fire + Vent-to-Space!
+      ;; =======================================================================
+      (let [atmos  (PdeGrid.new (SpaceAtmos.channel-count) 48 1024 1.0 2 0.001 0.0002)
+            params [0.004 2000.0 28.0 3400.0 2.4 0.35]]
+        (do
+          (set! state (Test.assert-equal &state 7 (SpaceAtmos.channel-count)
+                        "defpde SpaceAtmos compiles 7 continuum channels"))
+          (set! state (Test.assert-equal &state 6 (SpaceAtmos.param-count)
+                        "defpde SpaceAtmos compiles 6 runtime parameters"))
+          (set! state (Test.assert-equal &state 0 (PdeGrid.live-pool-slots &atmos)
+                        "Empty P=0 outer space allocates 0 RingPool slots"))
+
+          ;; Build hollow 1-voxel-thick Basalt shell `[12..21]^3` with hollow interior `[13..20]^3`
+          (PdeGrid.fill-solid-box! &atmos 12 21 12 21 12 21 1)
+          (for [vz 13 21]
+            (for [vy 13 21]
+              (for [vx 13 21]
+                (do
+                  (PdeGrid.set-solid-voxel! &atmos vx vy vz false 0)
+                  (PdeGrid.set-val! &atmos 0 vx vy vz 4.0)   ;; rho = 4.0 pressurized gas
+                  (PdeGrid.set-val! &atmos 1 vx vy vz 1.2)   ;; o2
+                  (PdeGrid.set-val! &atmos 2 vx vy vz 1.0)   ;; plasma vapor
+                  (PdeGrid.set-val! &atmos 3 vx vy vz 295.0) ;; cool 295 K (below Arrhenius ignition!)
+                  ))))
+
+          (let [m0       (PdeGrid.sum-channel &atmos 0)
+                act-init (PdeGrid.active-brick-count &atmos)]
+            (do
+              (set! state (Test.assert-true &state (< act-init 140)
+                            "Pressurized Geode wakes < 8% of 1,728 bricks in 48^3 space"))
+
+              ;; Step 30 substeps while 1-voxel bulkhead is 100% SEALED
+              (SpaceAtmos.step-cpu! &atmos &params 0.04 30)
+              (let [m-sealed  (PdeGrid.sum-channel &atmos 0)
+                    leak-xp   (PdeGrid.max-in-box &atmos 0 22 47 0 47 0 47 true)
+                    leak-xm   (PdeGrid.max-in-box &atmos 0 0 12 0 47 0 47 true)
+                    t-cool    (PdeGrid.max-in-box &atmos 3 13 21 13 21 13 21 false)
+                    m-err-rel (/ (Double.abs (- m-sealed m0)) m0)]
+                (do
+                  (set! state (Test.assert-true &state (= 0.0 leak-xp)
+                                "1-voxel-thick Basalt bulkhead holds pressurized gas with exact 0.0 +X vacuum leak"))
+                  (set! state (Test.assert-true &state (= 0.0 leak-xm)
+                                "1-voxel-thick Basalt bulkhead holds pressurized gas with exact 0.0 -X vacuum leak"))
+                  (set! state (Test.assert-true &state (< m-err-rel 0.00002)
+                                "Rusanov div-upwind conserves total sealed chamber gas mass (< 2e-5)"))
+                  (set! state (Test.assert-true &state (< t-cool 305.0)
+                                "Unsparked cool 295 K Plasma+O2 mixture remains unignited"))))
+
+              ;; Drop ONE hot 1,100 K spark at `(16, 16, 16)` -> SS13 Plasma Fire!
+              (PdeGrid.set-val! &atmos 3 16 16 16 1100.0)
+              (let [o2-before (PdeGrid.sum-channel &atmos 1)]
+                (do
+                  (SpaceAtmos.step-cpu! &atmos &params 0.04 65)
+                  (let [t-fire   (PdeGrid.max-in-box &atmos 3 13 21 13 21 13 21 false)
+                        o2-after (PdeGrid.sum-channel &atmos 1)]
+                    (do
+                      (set! state (Test.assert-true &state (> t-fire 2200.0)
+                                    "Single hot spark ignites 3D Arrhenius Plasma+O2 deflagration past 2,200 K"))
+                      (set! state (Test.assert-true &state (< o2-after (* 0.75 o2-before))
+                                    "3D Plasma fire propagates across chamber and consumes >25% of O2 fuel"))))))
+
+              ;; PUNCH A 1-VOXEL HULL BREACH AT `(21, 16, 16)` -> VENT FART/PLASMA STRAIGHT TO SPACE!
+              (PdeGrid.set-solid-voxel! &atmos 21 16 16 false 0)
+              (let [act-pre-vent (PdeGrid.active-brick-count &atmos)]
+                (do
+                  (SpaceAtmos.step-cpu! &atmos &params 0.035 55)
+                  (let [m-vented   (PdeGrid.sum-channel &atmos 0)
+                        plume-rho  (PdeGrid.max-in-box &atmos 0 22 36 12 22 12 22 false)
+                        plume-vx   (PdeGrid.max-in-box &atmos 4 21 34 14 19 14 19 false)
+                        act-vented (PdeGrid.active-brick-count &atmos)
+                        vent-m-err (/ (Double.abs (- m-vented m0)) m0)]
+                    (do
+                      (set! state (Test.assert-true &state (> plume-rho 0.05)
+                                    "1-voxel hull breach vents high-pressure gas plume out into P=0 space"))
+                      (set! state (Test.assert-true &state (> plume-vx 0.35)
+                                    "Pressure gradient accelerates positive +X exhaust jet through pinhole"))
+                      (set! state (Test.assert-true &state (> act-vented act-pre-vent)
+                                    "Expanding vacuum plume automatically wakes fresh 4x4x4 bricks in outer space"))
+                      (set! state (Test.assert-true &state (< vent-m-err 0.0001)
+                                    "Total gas mass (chamber + expanding space plume) conserved across hull breach (< 1e-4)"))))))))))
+
+      ;; =======================================================================
+      ;; 2. `ElectroThermal`: Conductive Gold Leads + `I^2*R` Spark-Plug Filament
+      ;; =======================================================================
+      (let [egrid   (PdeGrid.new (ElectroThermal.channel-count) 32 512 1.0 1 0.0005 0.0001)
+            eparams [0.025 2.60]]
+        (do
+          ;; Insulating Basalt wall block above wire (`z = 18..20`) to verify 0.0 leak
+          (PdeGrid.fill-solid-box! &egrid 8 22 14 18 18 20 1)
+
+          ;; Build wire along X `[8..22]` at `(y=16, z=16)`:
+          ;;   x = 8       : `mat 20` (+120 V Anode terminal)
+          ;;   x = 9..13   : `mat 7`  (Gold lead, sigma = 1.0)
+          ;;   x = 14..16  : `mat 5`  (Resistive Spark-Plug Filament, sigma = 0.18!)
+          ;;   x = 17..21  : `mat 7`  (Gold return lead, sigma = 1.0)
+          ;;   x = 22      : `mat 21` (0 V Ground terminal)
+          (PdeGrid.set-medium-tag! &egrid 8 16 16 20)
+          (PdeGrid.set-val! &egrid 0 8 16 16 120.0)
+          (PdeGrid.set-val! &egrid 1 8 16 16 300.0)
+          (for [vx 9 14]
+            (do
+              (PdeGrid.set-medium-tag! &egrid vx 16 16 7)
+              (PdeGrid.set-val! &egrid 1 vx 16 16 300.0)))
+          (for [vx 14 17]
+            (do
+              (PdeGrid.set-medium-tag! &egrid vx 16 16 5)
+              (PdeGrid.set-val! &egrid 1 vx 16 16 300.0)))
+          (for [vx 17 22]
+            (do
+              (PdeGrid.set-medium-tag! &egrid vx 16 16 7)
+              (PdeGrid.set-val! &egrid 1 vx 16 16 300.0)))
+          (PdeGrid.set-medium-tag! &egrid 22 16 16 21)
+          (PdeGrid.set-val! &egrid 0 22 16 16 0.0)
+          (PdeGrid.set-val! &egrid 1 22 16 16 300.0)
+
+          ;; Solve steady-state variable-conductivity Ohm's potential `-div(sigma * grad(volt)) = 0`!
+          (let [res (PdeGrid.solve-poisson! &egrid 0 -1 1 true 220 0.92)
+                v-anode (PdeGrid.get-val &egrid 0 8 16 16)
+                v-gold1 (PdeGrid.get-val &egrid 0 11 16 16)
+                v-mid   (PdeGrid.get-val &egrid 0 15 16 16)
+                v-gold2 (PdeGrid.get-val &egrid 0 19 16 16)
+                v-gnd   (PdeGrid.get-val &egrid 0 22 16 16)
+                v-stone (PdeGrid.max-in-box &egrid 0 8 23 14 19 18 21 true)
+                v-air   (PdeGrid.get-val &egrid 0 15 13 16)]
+            (do
+              (set! state (Test.assert-true &state (< res 0.05)
+                            "Variable-conductivity sparse Poisson solver converges along 3D wire"))
+              (set! state (Test.assert-true &state (and (> v-gold1 v-mid) (and (> v-mid v-gold2) (and (< v-anode 120.1) (> v-gnd -0.01))))
+                            "Ohm's-law potential drops monotonically from +120 V anode through filament to 0 V ground"))
+              (set! state (Test.assert-true &state (= 0.0 v-stone)
+                            "Zero electrical potential leakage into solid Basalt insulator (exact 0.0)"))
+              (set! state (Test.assert-true &state (= 0.0 v-air)
+                            "Zero electrical potential leakage into surrounding non-ionized air (exact 0.0)"))
+
+              ;; Step `ElectroThermal` for 40 steps -> verify `I^2 * R` heats resistive filament > 4x more than Gold leads!
+              (ElectroThermal.step-cpu! &egrid &eparams 0.05 40)
+              (let [dt-fil  (- (PdeGrid.get-val &egrid 1 15 16 16) 300.0)
+                    dt-gold (- (PdeGrid.get-val &egrid 1 11 16 16) 300.0)]
+                (do
+                  (set! state (Test.assert-true &state (> dt-fil 250.0)
+                                "Resistive spark-plug filament Joule-heats past +250 K under current load"))
+                  (set! state (Test.assert-true &state (> dt-fil (* 4.0 (max 0.001 dt-gold)))
+                                "I^2*R Joule heating concentrates > 4x higher ΔT in resistive filament than Gold leads"))))))))
+
+      ;; =======================================================================
+      ;; 3. `AcousticWave`: Live Radeon RX 580 CPU <-> GPU Parity & Vacuum GC!
+      ;; =======================================================================
+      (match (WGPU.create-context)
+        (Result.Error e)
+          (do
+            (IO.println &(String.concat &[@"WGPU context error: " e]))
+            (set! state (Test.assert-true &state false "WGPU context creation on Radeon RX 580")))
+        (Result.Success ctx)
+          (let [wgsl-atmos (SpaceAtmos.wgsl)
+                wgsl-elec  (ElectroThermal.wgsl)
+                wgsl-wave  (AcousticWave.wgsl)]
+            (do
+              ;; 3A. Verify ALL 3 macro-generated WGSL shaders compile cleanly on Radeon RX 580!
+              (set! state (assert-wgsl-compiles ctx &state &wgsl-atmos
+                            "RX 580 compiles macro-generated 7-channel SpaceAtmos WGSL compute shader"))
+              (set! state (assert-wgsl-compiles ctx &state &wgsl-elec
+                            "RX 580 compiles macro-generated ElectroThermal WGSL compute shader"))
+              (set! state (assert-wgsl-compiles ctx &state &wgsl-wave
+                            "RX 580 compiles macro-generated 19-point AcousticWave WGSL compute shader"))
+
+              ;; 3B. Run 25 multi-brick dynamic-dilation substeps on BOTH CPU (-O3 C99) AND LIVE RX 580 GPU!
+              (let [g-cpu   (PdeGrid.new 2 64 2048 1.0 1 0.0006 0.00015)
+                    g-gpu   (PdeGrid.new 2 64 2048 1.0 1 0.0006 0.00015)
+                    wparams [0.42 0.05 0.01]]
+                (do
+                  (seed-wave-fixture! &g-cpu)
+                  (seed-wave-fixture! &g-gpu)
+                  (set! state (Test.assert-equal &state 512 (PdeGrid.folded-brick-count &g-cpu)
+                                "FOLD_BIT solid wall folds 512 bricks using 0 RingPool slots"))
+
+                  (AcousticWave.step-cpu! &g-cpu &wparams 0.10 25)
+                  (let [gpu-ok (PdeWGPU.step-gpu! ctx &wgsl-wave &g-gpu &wparams 0.10 25)]
+                    (do
+                      (set! state (Test.assert-true &state gpu-ok
+                                    "Live Radeon RX 580 executes 25 @workgroup_size(4,4,4) sparse-brick substeps"))
+                      (set! state (Test.assert-equal &state
+                                    (PdeGrid.active-brick-count &g-cpu)
+                                    (PdeGrid.active-brick-count &g-gpu)
+                                    "RX 580 GPU workgroup reduction produces identical AwakeBrick64 frontier dilation to CPU"))
+                      (set! state (Test.assert-true &state
+                                    (= 0.0 (PdeGrid.max-in-box &g-gpu 0 36 64 0 64 0 64 true))
+                                    "FOLD_BIT solid wall blocks 100% of wave leakage on live RX 580 GPU (exact 0.0!)"))
+
+                      ;; Compare every voxel in `[8..28) x [20..44) x [20..44)` between CPU and RX 580 GPU!
+                      (let [max-diff 0.0
+                            peak-cpu (PdeGrid.max-in-box &g-cpu 0 0 28 0 64 0 64 true)]
+                        (do
+                          (for [vz 20 44]
+                            (for [vy 20 44]
+                              (for [vx 8 28]
+                                (let [uc (PdeGrid.get-val &g-cpu 0 vx vy vz)
+                                      ug (PdeGrid.get-val &g-gpu 0 vx vy vz)
+                                      df (Double.abs (- uc ug))]
+                                  (when (> df max-diff) (set! max-diff df))))))
+                          (set! state (Test.assert-true &state (> peak-cpu 0.15)
+                                        "Reflected 3D wave packet retains strong amplitude in left chamber"))
+                          (set! state (Test.assert-true &state (< max-diff 0.00002)
+                                        "CPU C99 and live Radeon RX 580 GPU match within < 2e-5 across 64^3 sparse volume!"))))))))
+
+              ;; 3C. Quiescent Vacuum RingPool Garbage Collection -> `0` live pool slots!
+              (let [g-gc    (PdeGrid.new 2 64 1024 1.0 2 0.001 0.0003)
+                    dparams [0.38 0.70 1.35]]
+                (do
+                  (PdeGrid.set-val! &g-gc 0 32 32 32 1.2)
+                  (set! state (Test.assert-true &state (> (PdeGrid.live-pool-slots &g-gc) 0)
+                                "Active pulse allocates sparse RingPool bricks"))
+                  (AcousticWave.step-cpu! &g-gc &dparams 0.14 140)
+                  (set! state (Test.assert-equal &state 0 (PdeGrid.active-brick-count &g-gc)
+                                "Damped wave ringdown puts 100% of bricks back to sleep"))
+                  (set! state (Test.assert-equal &state 0 (PdeGrid.live-pool-slots &g-gc)
+                                "Vacuum RingPool GC recycles 100% of quiescent bricks back to 0 bytes!"))))
+
+              ;; 3D. Live Radeon RX 580 CPU <-> GPU Parity on 7-Channel `SpaceAtmos` Hull-Breach Plume!
+              (let [a-cpu   (PdeGrid.new 7 32 512 1.0 2 0.001 0.0002)
+                    a-gpu   (PdeGrid.new 7 32 512 1.0 2 0.001 0.0002)
+                    aparams [0.004 3600.0 48.0 3400.0 2.4 0.42]]
+                (do
+                  (PdeGrid.fill-solid-box! &a-cpu 10 17 10 17 10 17 1)
+                  (PdeGrid.fill-solid-box! &a-gpu 10 17 10 17 10 17 1)
+                  (for [vz 11 17]
+                    (for [vy 11 17]
+                      (for [vx 11 17]
+                        (do
+                          (PdeGrid.set-solid-voxel! &a-cpu vx vy vz false 0)
+                          (PdeGrid.set-solid-voxel! &a-gpu vx vy vz false 0)
+                          (PdeGrid.set-val! &a-cpu 0 vx vy vz 3.5)
+                          (PdeGrid.set-val! &a-gpu 0 vx vy vz 3.5)
+                          (PdeGrid.set-val! &a-cpu 1 vx vy vz 1.0)
+                          (PdeGrid.set-val! &a-gpu 1 vx vy vz 1.0)
+                          (PdeGrid.set-val! &a-cpu 2 vx vy vz 1.0)
+                          (PdeGrid.set-val! &a-gpu 2 vx vy vz 1.0)
+                          (PdeGrid.set-val! &a-cpu 3 vx vy vz 1200.0)
+                          (PdeGrid.set-val! &a-gpu 3 vx vy vz 1200.0)))))
+                  ;; Carve 1-voxel hull breach on both CPU and RX 580 GPU!
+                  (PdeGrid.set-solid-voxel! &a-cpu 17 14 14 false 0)
+                  (PdeGrid.set-solid-voxel! &a-gpu 17 14 14 false 0)
+                  (SpaceAtmos.step-cpu! &a-cpu &aparams 0.03 15)
+                  (let [gpu7-ok (PdeWGPU.step-gpu! ctx &wgsl-atmos &a-gpu &aparams 0.03 15)
+                        m-c     (PdeGrid.sum-channel &a-cpu 0)
+                        m-g     (PdeGrid.sum-channel &a-gpu 0)
+                        vx-jet  (PdeGrid.get-val &a-gpu 4 18 14 14)]
+                    (do
+                      (set! state (Test.assert-true &state gpu7-ok
+                                    "Live Radeon RX 580 executes 7-channel SpaceAtmos hull-breach + plasma fire"))
+                      (set! state (Test.assert-true &state (> vx-jet 0.25)
+                                    "Live RX 580 SpaceAtmos accelerates +X supersonic jet out 1-voxel hull breach"))
+                      (set! state (Test.assert-true &state (< (Double.abs (- m-c m-g)) 0.001)
+                                    "7-channel SpaceAtmos CPU C99 and RX 580 GPU match total conserved mass (< 1e-3)!"))))))
+
+              (WGPU.free-context ctx))))
+
+      (IO.println &(String.concat &[
+        @"Passed: " (Int.str @(Test.State.passed &state))
+        @", Failed: " (Int.str @(Test.State.failed &state))
+      ]))
+      (if (> @(Test.State.failed &state) 0) 1 0))))

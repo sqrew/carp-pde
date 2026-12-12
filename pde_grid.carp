@@ -1,0 +1,526 @@
+;; =============================================================================
+;; carp-pde / pde_grid.carp
+;; Sparse `4x4x4` (`AwakeBrick64` + `FOLD_BIT` Cut-Cell) Multi-Channel Runtime
+;;
+;; Key Properties:
+;;   - `P = 0` outer space / quiescent regions consume `0` RingPool slots!
+;;   - 100%-solid `4x4x4` walls fold inline into `FOLD_BIT` (`0` RingPool slots!).
+;;   - Ping-pong float storage (`buf-a <-> buf-b` across ONLY active `pid` slots)
+;;     guarantees 100% order-independence and exact conservative face-flux
+;;     antisymmetry across brick borders on both CPU C99 and 64-thread WebGPU.
+;;   - Automatic 18-neighbor frontier halo dilation (`wake-eps`) & quiescent
+;;     vacuum brick garbage collection (`sleep-eps`).
+;; =============================================================================
+
+(load-once "../carp-blas/carp-blas.carp")
+(relative-include "pde_runtime.h")
+
+(use Double)
+
+(deftemplate cpde-flt-arr-ptr (Fn [(Ref (Array Float))] (Ptr Float))
+  "float* $NAME(Array* a)" "$DECL { return (float*)a->data; }")
+
+(deftemplate cpde-d2f (Fn [Double] Float)
+  "float $NAME(double x)" "$DECL { return (float)x; }")
+
+(deftemplate cpde-f2d (Fn [Float] Double)
+  "double $NAME(float x)" "$DECL { return (double)x; }")
+
+(deftemplate cpde-u8-arr-ptr (Fn [(Ref (Array Byte))] (Ptr Byte))
+  "uint8_t* $NAME(Array* a)" "$DECL { return (uint8_t*)a->data; }")
+
+(deftemplate cpde-solid-fold-payload (Fn [Int] Uint32)
+  "uint32_t $NAME(int mat_id)"
+  "$DECL { return CPDE_SOLID_FOLD_TAG | ((uint32_t)mat_id & 0xFFu); }")
+
+(deftemplate cpde-is-solid-fold (Fn [Uint32] Bool)
+  "bool $NAME(uint32_t sl)"
+  "$DECL { return ((sl & CPDE_FOLD_BIT) != 0u) && (((sl & CPDE_PAYLOAD30) & 0x3FFF0000u) == CPDE_SOLID_FOLD_TAG); }")
+
+(deftemplate cpde-poisson-sweep-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte)
+       Int Int Int (Ptr Int) Int Int Int Int Int Double Double] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* df, uint8_t* mp,
+                int bd, int nch, int wm, int* act, int na,
+                int pch, int rch, int tch, int usig, double h, double om)"
+  "$DECL { return cpde_poisson_jacobi_sweep(dir, hdr, sf, df, mp, bd, nch, wm, act, na, pch, rch, tch, usig, (float)h, (float)om); }")
+
+(deftype PdeGrid [
+  pool       RingPool
+  blas       PyramidBlas64
+  n-ch       Int
+  pool-cap   Int
+  cell-h     Double
+  wall-mode  Int           ;; `0` = periodic, `1` = closed impermeable box, `2` = open `P = 0` vacuum!
+  wake-eps   Double
+  sleep-eps  Double
+  ping       Int           ;; `0` => active state in `buf-a`; `1` => active state in `buf-b`
+  buf-a      (Array Float) ;; `pool_cap * n_ch * 64` floats
+  buf-b      (Array Float) ;; `pool_cap * n_ch * 64` floats
+  mat-pool   (Array Byte)  ;; `pool_cap * 64` material tags (`0 = open`, `1..255 = solid / wire / electrode`)
+  woken-mark (Array Int)
+  step-gen   Int
+])
+
+(defmodule PdeGrid
+  (defn- u32-z [] (Uint32.from-long 0l))
+  (defn- u32-f [] (Uint32.from-long 4294967295l))
+  (defn- byte-z [] (Byte.from-int 0))
+
+  ;; Create a sparse `4x4x4` `PdeGrid` with `n-channels` (`1..8`), voxel resolution
+  ;; `requested-dim` (rounded to multiple of 16), `max-bricks` pool capacity, `cell-h`,
+  ;; and `wall-mode` (`0 = periodic`, `1 = closed box`, `2 = open vacuum`).
+  (defn new [n-channels requested-dim max-bricks cell-h wall-mode wake-eps sleep-eps]
+    (let [nch  (Int.clamp 1 8 n-channels)
+          cap0 (if (> max-bricks 16) max-bricks 16)
+          rp   (RingPool.new (* 64 nch) cap0)
+          pcap @(RingPool.cap-pow2 &rp)
+          pb   (PyramidBlas64.new &rp requested-dim nch)
+          bd   @(PyramidBlas64.bdim &pb)
+          nb   (* (* bd bd) bd)
+          nf   (* (* pcap nch) 64)
+          nm   (* pcap 64)
+          fz   0.0f
+          bz   (byte-z)
+          ba   (Array.replicate nf &fz)
+          bb   (Array.replicate nf &fz)
+          mp   (Array.replicate nm &bz)
+          mrk  (Array.replicate nb &0)
+          h    (if (> cell-h 0.00001) cell-h 1.0)
+          wm   (Int.clamp 0 2 wall-mode)
+          we   (if (> wake-eps 0.0) wake-eps 0.0005)
+          se   (if (and (> sleep-eps 0.0) (< sleep-eps we)) sleep-eps (* 0.30 we))]
+      (PdeGrid.init rp pb nch pcap h wm we se 0 ba bb mp mrk 1)))
+
+  (defn dim [g] @(PyramidBlas64.dim (PdeGrid.blas g)))
+  (defn bdim [g] @(PyramidBlas64.bdim (PdeGrid.blas g)))
+
+  (defn active-brick-count [g]
+    (PyramidBlas64.awake-brick-count (PdeGrid.blas g)))
+
+  (defn folded-brick-count [g]
+    (PyramidBlas64.folded-brick-count (PdeGrid.blas g)))
+
+  (defn live-pool-slots [g]
+    (RingPool.live-count (PdeGrid.pool g)))
+
+  (defn src-buf [g]
+    (if (= @(PdeGrid.ping g) 0) (PdeGrid.buf-a g) (PdeGrid.buf-b g)))
+
+  (defn dst-buf [g]
+    (if (= @(PdeGrid.ping g) 0) (PdeGrid.buf-b g) (PdeGrid.buf-a g)))
+
+  (defn flip-ping! [g]
+    (PdeGrid.set-ping! g (if (= @(PdeGrid.ping g) 0) 1 0)))
+
+  (defn- zero-slot! [g pid]
+    (let [nch  @(PdeGrid.n-ch g)
+          base (* (* pid nch) 64)
+          cnt  (* nch 64)
+          mbase (* pid 64)
+          ba   (PdeGrid.buf-a g)
+          bb   (PdeGrid.buf-b g)
+          mp   (PdeGrid.mat-pool g)
+          bz   (byte-z)]
+      (do
+        (for [k 0 cnt]
+          (do
+            (Array.aset! ba (+ base k) 0.0f)
+            (Array.aset! bb (+ base k) 0.0f)))
+        (for [m 0 64]
+          (Array.aset! mp (+ mbase m) bz)))))
+
+  (defn clear! [g]
+    (let [nb  (Array.length (PdeGrid.woken-mark g))
+          nf  (Array.length (PdeGrid.buf-a g))
+          nm  (Array.length (PdeGrid.mat-pool g))
+          bz  (byte-z)]
+      (do
+        (PyramidBlas64.clear! (PdeGrid.blas g) (PdeGrid.pool g))
+        (for [i 0 nb] (Array.aset! (PdeGrid.woken-mark g) i 0))
+        (for [i 0 nf]
+          (do
+            (Array.aset! (PdeGrid.buf-a g) i 0.0f)
+            (Array.aset! (PdeGrid.buf-b g) i 0.0f)))
+        (for [i 0 nm] (Array.aset! (PdeGrid.mat-pool g) i bz))
+        (PdeGrid.set-ping! g 0)
+        (PdeGrid.set-step-gen! g 1))))
+
+  ;; Wake brick `(bx, by, bz)` if in-bounds (or wrapped in periodic mode) and not a 100%-solid `FOLD_BIT` brick!
+  (defn wake-brick-at! [g bx-raw by-raw bz-raw stamp-gen]
+    (let [blas (PdeGrid.blas g)
+          bd   @(PyramidBlas64.bdim blas)
+          wm   @(PdeGrid.wall-mode g)]
+      (when (or (= wm 0)
+                (and (>= bx-raw 0) (and (< bx-raw bd)
+                (and (>= by-raw 0) (and (< by-raw bd)
+                (and (>= bz-raw 0) (< bz-raw bd)))))))
+        (let [bx (if (= wm 0) (Int.mod (+ (Int.mod bx-raw bd) bd) bd) bx-raw)
+              by (if (= wm 0) (Int.mod (+ (Int.mod by-raw bd) bd) bd) by-raw)
+              bz (if (= wm 0) (Int.mod (+ (Int.mod bz-raw bd) bd) bd) bz-raw)
+              bi (PyramidBlas64.brick-index blas bx by bz)
+              sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+              was-empty (Uint32.= sl (u32-z))]
+          (when (not (cpde-is-solid-fold sl))
+            (let [pid (PyramidBlas64.ensure-unfolded-brick! blas (PdeGrid.pool g) bx by bz false)]
+              (when (> pid 0)
+                (do
+                  (when was-empty (zero-slot! g pid))
+                  (let [hb  (* pid 8)
+                        hdr (PyramidBlas64.headers blas)
+                        slo @(Array.unsafe-nth hdr (+ hb 2))
+                        shi @(Array.unsafe-nth hdr (+ hb 3))
+                        ff  (u32-f)]
+                    (when (not (and (Uint32.= slo ff) (Uint32.= shi ff)))
+                      (do
+                        (Array.aset! hdr (+ hb 4) (Uint32.bit-not slo))
+                        (Array.aset! hdr (+ hb 5) (Uint32.bit-not shi))
+                        (Array.aset! (PdeGrid.woken-mark g) bi stamp-gen))))))))))))
+
+  ;; Sleep or free a quiescent brick `bi` (`0` bytes in vacuum when free of obstacles & media tags!)
+  (defn sleep-or-free-brick! [g bi]
+    (let [blas (PdeGrid.blas g)
+          bd   @(PyramidBlas64.bdim blas)
+          bd2  (* bd bd)
+          bz   (/ bi bd2)
+          rem  (- bi (* bz bd2))
+          by   (/ rem bd)
+          bx   (- rem (* by bd))
+          sl   @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+          z    (u32-z)]
+      (when (and (not (Uint32.= sl z)) (not (cblas-fold? sl)))
+        (let [pid (cblas-payload-int sl)
+              hb  (* pid 8)
+              hdr (PyramidBlas64.headers blas)
+              slo @(Array.unsafe-nth hdr (+ hb 2))
+              shi @(Array.unsafe-nth hdr (+ hb 3))
+              mp  (PdeGrid.mat-pool g)
+              has-mat (let [any-m false]
+                        (do
+                          (for [b 0 64]
+                            (when (not (= (Byte.to-int @(Array.unsafe-nth mp (+ (* pid 64) b))) 0))
+                              (set! any-m true)))
+                          any-m))]
+          (if (and (Uint32.= slo z) (and (Uint32.= shi z) (not has-mat)))
+            (do
+              (zero-slot! g pid)
+              (Array.aset! hdr (+ hb 0) z)
+              (Array.aset! hdr (+ hb 1) z)
+              (Array.aset! hdr (+ hb 4) z)
+              (Array.aset! hdr (+ hb 5) z)
+              (ignore (PyramidBlas64.try-fold-or-free-brick! blas (PdeGrid.pool g) bx by bz)))
+            (let [nch  @(PdeGrid.n-ch g)
+                  base (* (* pid nch) 64)
+                  ba   (PdeGrid.buf-a g)
+                  bb   (PdeGrid.buf-b g)]
+              (do
+                (for [bit 0 64]
+                  (let [m-id (Byte.to-int @(Array.unsafe-nth mp (+ (* pid 64) bit)))]
+                    ;; Preserve Dirichlet electrode voltages (`mat 20, 21`), zero free vacuum/fluid
+                    (when (and (not (= m-id 20)) (not (= m-id 21)))
+                      (for [c 0 nch]
+                        (let [idx (+ base (+ (* c 64) bit))]
+                          (do
+                            (Array.aset! ba idx 0.0f)
+                            (Array.aset! bb idx 0.0f)))))))
+                (Array.aset! hdr (+ hb 0) slo)
+                (Array.aset! hdr (+ hb 1) shi)
+                (Array.aset! hdr (+ hb 4) z)
+                (Array.aset! hdr (+ hb 5) z))))))))
+
+  ;; Apply post-substep frontier halo dilation & quiescent vacuum brick GC!
+  (defn apply-lifecycle! [g act dil peaks]
+    (let [blas (PdeGrid.blas g)
+          bd   @(PyramidBlas64.bdim blas)
+          bd2  (* bd bd)
+          na   (Array.length act)
+          seps @(PdeGrid.sleep-eps g)
+          gen  (+ @(PdeGrid.step-gen g) 1)]
+      (do
+        (PdeGrid.set-step-gen! g gen)
+        ;; 1. Dilate 18 face+edge frontier neighbors where border `|u| > wake_eps`
+        (for [k 0 na]
+          (let [dm27 @(Array.unsafe-nth dil k)]
+            (when (not (= dm27 0))
+              (let [bi  @(Array.unsafe-nth act k)
+                    bz  (/ bi bd2)
+                    rem (- bi (* bz bd2))
+                    by  (/ rem bd)
+                    bx  (- rem (* by bd))]
+                (do
+                  (Array.aset! (PdeGrid.woken-mark g) bi gen)
+                  (for [dz -1 2]
+                    (for [dy -1 2]
+                      (for [dx -1 2]
+                        (let [bit (+ (* (+ dz 1) 9) (+ (* (+ dy 1) 3) (+ dx 1)))]
+                          (when (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 bit)) 0))
+                            (wake-brick-at! g (+ bx dx) (+ by dy) (+ bz dz) gen)))))))))))
+        ;; 2. Put quiescent bricks (`peak <= sleep_eps` and not freshly woken) back to sleep / free `0` bytes!
+        (for [k 0 na]
+          (let [bi @(Array.unsafe-nth act k)
+                pk @(Array.unsafe-nth peaks k)]
+            (when (and (<= pk seps)
+                       (< @(Array.unsafe-nth (PdeGrid.woken-mark g) bi) (- gen 1)))
+              (sleep-or-free-brick! g bi)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Voxel & Geometry Authoring (`Solid` Bulkheads, `Carve` Breaches, Conductors, Fields)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Set a single voxel `(vx, vy, vz)` as an impermeable solid wall (`mat-id = 1..255`),
+  ;; or carve it open (`is-solid = false`, `mat-id = 0`) -- e.g., punching a 1-voxel hull breach!
+  (defn set-solid-voxel! [g vx vy vz is-solid mat-id]
+    (let [blas (PdeGrid.blas g)
+          dm   @(PyramidBlas64.dim blas)]
+      (when (and (>= vx 0) (and (< vx dm) (and (>= vy 0) (and (< vy dm) (and (>= vz 0) (< vz dm))))))
+        (let [bx (/ vx 4) by (/ vy 4) bz (/ vz 4)
+              bi (PyramidBlas64.brick-index blas bx by bz)
+              sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+              was-empty (Uint32.= sl (u32-z))
+              was-sfold (cpde-is-solid-fold sl)
+              fold-mat  (if was-sfold (Int.bit-and (cblas-payload-int sl) 255) 1)]
+          (if (and is-solid (and was-sfold (= fold-mat mat-id)))
+            () ;; Already folded solid with identical material!
+            (let [pid (PyramidBlas64.ensure-unfolded-brick! blas (PdeGrid.pool g) bx by bz false)]
+              (when (> pid 0)
+                (let [hb  (* pid 8)
+                      hdr (PyramidBlas64.headers blas)
+                      mp  (PdeGrid.mat-pool g)
+                      ff  (u32-f)
+                      z   (u32-z)]
+                  (do
+                    (when was-empty (zero-slot! g pid))
+                    ;; If we just unfolded a 100%-solid FOLD_BIT brick (e.g. carving a 1-voxel pinhole!),
+                    ;; initialize all 64 voxels in this brick to solid `fold-mat` first!
+                    (when was-sfold
+                      (do
+                        (zero-slot! g pid)
+                        (Array.aset! hdr (+ hb 0) ff)
+                        (Array.aset! hdr (+ hb 1) ff)
+                        (Array.aset! hdr (+ hb 2) ff)
+                        (Array.aset! hdr (+ hb 3) ff)
+                        (Array.aset! hdr (+ hb 4) z)
+                        (Array.aset! hdr (+ hb 5) z)
+                        (let [fb (Byte.from-int fold-mat)]
+                          (for [b 0 64] (Array.aset! mp (+ (* pid 64) b) fb)))))
+
+                    (let [bit (PyramidBlas64.local-bit (Int.bit-and vx 3) (Int.bit-and vy 3) (Int.bit-and vz 3))
+                          olo @(Array.unsafe-nth hdr (+ hb 0))
+                          ohi @(Array.unsafe-nth hdr (+ hb 1))
+                          slo @(Array.unsafe-nth hdr (+ hb 2))
+                          shi @(Array.unsafe-nth hdr (+ hb 3))
+                          alo @(Array.unsafe-nth hdr (+ hb 4))
+                          ahi @(Array.unsafe-nth hdr (+ hb 5))]
+                      (if is-solid
+                        (do
+                          (Array.aset! mp (+ (* pid 64) bit) (Byte.from-int (Int.bit-and mat-id 255)))
+                          (Array.aset! hdr (+ hb 0) (cblas-set-lo olo bit))
+                          (Array.aset! hdr (+ hb 1) (cblas-set-hi ohi bit))
+                          (Array.aset! hdr (+ hb 2) (cblas-set-lo slo bit))
+                          (Array.aset! hdr (+ hb 3) (cblas-set-hi shi bit))
+                          (Array.aset! hdr (+ hb 4) (cblas-clr-lo alo bit))
+                          (Array.aset! hdr (+ hb 5) (cblas-clr-hi ahi bit)))
+                        (let [gen @(PdeGrid.step-gen g)]
+                          (do
+                            (Array.aset! mp (+ (* pid 64) bit) (byte-z))
+                            (Array.aset! hdr (+ hb 2) (cblas-clr-lo slo bit))
+                            (Array.aset! hdr (+ hb 3) (cblas-clr-hi shi bit))
+                            ;; Waking carved breach + immediate 6-face neighbor bricks so pressurized gas vents immediately!
+                            (wake-brick-at! g bx by bz gen)
+                            (wake-brick-at! g (- bx 1) by bz gen)
+                            (wake-brick-at! g (+ bx 1) by bz gen)
+                            (wake-brick-at! g bx (- by 1) bz gen)
+                            (wake-brick-at! g bx (+ by 1) bz gen)
+                            (wake-brick-at! g bx by (- bz 1) gen)
+                            (wake-brick-at! g bx by (+ bz 1) gen))))))))))))))
+
+  ;; Stamp an axis-aligned solid box `[x0..x1] x [y0..y1] x [z0..z1]` (inclusive voxel indices).
+  ;; Entirely solid `4x4x4` interior bricks fold inline into `FOLD_BIT` (`0` RingPool slots!).
+  (defn fill-solid-box! [g x0 x1 y0 y1 z0 z1 mat-id]
+    (let [blas (PdeGrid.blas g)
+          bd   @(PyramidBlas64.bdim blas)
+          spay (cpde-solid-fold-payload mat-id)]
+      (for [bz 0 bd]
+        (for [by 0 bd]
+          (for [bx 0 bd]
+            (let [vx0 (* bx 4) vx3 (+ vx0 3)
+                  vy0 (* by 4) vy3 (+ vy0 3)
+                  vz0 (* bz 4) vz3 (+ vz0 3)]
+              (when (and (<= vx0 x1) (and (>= vx3 x0)
+                    (and (<= vy0 y1) (and (>= vy3 y0)
+                    (and (<= vz0 z1) (>= vz3 z0))))))
+                (if (and (>= vx0 x0) (and (<= vx3 x1)
+                    (and (>= vy0 y0) (and (<= vy3 y1)
+                    (and (>= vz0 z0) (<= vz3 z1))))))
+                  (PyramidBlas64.set-folded-brick! blas (PdeGrid.pool g) bx by bz spay)
+                  (for [lz 0 4]
+                    (for [ly 0 4]
+                      (for [lx 0 4]
+                        (let [vx (+ vx0 lx) vy (+ vy0 ly) vz (+ vz0 lz)]
+                          (when (and (>= vx x0) (and (<= vx x1)
+                                (and (>= vy y0) (and (<= vy y1)
+                                (and (>= vz z0) (<= vz z1))))))
+                            (set-solid-voxel! g vx vy vz true mat-id))))))))))))))
+
+  ;; Tag a permeable/conductive medium voxel (`solid = false`, `mat-id = 7` Gold wire,
+  ;; `mat-id = 5` resistive spark filament, or `mat-id = 20/21` fixed-voltage electrode!)
+  ;; and wake its brick + 6 neighbors.
+  (defn set-medium-tag! [g vx vy vz mat-id]
+    (let [blas (PdeGrid.blas g)
+          dm   @(PyramidBlas64.dim blas)]
+      (when (and (>= vx 0) (and (< vx dm) (and (>= vy 0) (and (< vy dm) (and (>= vz 0) (< vz dm))))))
+        (let [bx  (/ vx 4) by (/ vy 4) bz (/ vz 4)
+              gen @(PdeGrid.step-gen g)]
+          (do
+            (wake-brick-at! g bx by bz gen)
+            (let [bi (PyramidBlas64.brick-index blas bx by bz)
+                  sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+              (when (and (not (Uint32.= sl (u32-z))) (not (cblas-fold? sl)))
+                (let [pid (cblas-payload-int sl)
+                      bit (PyramidBlas64.local-bit (Int.bit-and vx 3) (Int.bit-and vy 3) (Int.bit-and vz 3))]
+                  (Array.aset! (PdeGrid.mat-pool g) (+ (* pid 64) bit)
+                               (Byte.from-int (Int.bit-and mat-id 255)))))))))))
+
+  ;; Write `val` into channel `ch` at voxel `(vx, vy, vz)` (waking its brick + 6 face neighbors!)
+  (defn set-val! [g ch vx vy vz val]
+    (let [blas (PdeGrid.blas g)
+          dm   @(PyramidBlas64.dim blas)
+          nch  @(PdeGrid.n-ch g)]
+      (when (and (>= ch 0) (and (< ch nch)
+            (and (>= vx 0) (and (< vx dm)
+            (and (>= vy 0) (and (< vy dm)
+            (and (>= vz 0) (< vz dm))))))))
+        (let [bx  (/ vx 4) by (/ vy 4) bz (/ vz 4)
+              gen @(PdeGrid.step-gen g)]
+          (do
+            (for [dz -1 2]
+              (for [dy -1 2]
+                (for [dx -1 2]
+                  (let [man (+ (Int.abs dx) (+ (Int.abs dy) (Int.abs dz)))]
+                    (when (<= man 1)
+                      (wake-brick-at! g (+ bx dx) (+ by dy) (+ bz dz) gen))))))
+            (let [bi (PyramidBlas64.brick-index blas bx by bz)
+                  sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+              (when (and (not (Uint32.= sl (u32-z))) (not (cblas-fold? sl)))
+                (let [pid (cblas-payload-int sl)
+                      bit (PyramidBlas64.local-bit (Int.bit-and vx 3) (Int.bit-and vy 3) (Int.bit-and vz 3))
+                      hb  (* pid 8)
+                      hdr (PyramidBlas64.headers blas)
+                      slo @(Array.unsafe-nth hdr (+ hb 2))
+                      shi @(Array.unsafe-nth hdr (+ hb 3))]
+                  (when (not (cblas-bit? slo shi bit))
+                    (let [idx (+ (* (* pid nch) 64) (+ (* ch 64) bit))
+                          fv  (cpde-d2f val)
+                          olo @(Array.unsafe-nth hdr (+ hb 0))
+                          ohi @(Array.unsafe-nth hdr (+ hb 1))]
+                      (do
+                        (Array.aset! (src-buf g) idx fv)
+                        (Array.aset! (dst-buf g) idx fv)
+                        (Array.aset! hdr (+ hb 0) (cblas-set-lo olo bit))
+                        (Array.aset! hdr (+ hb 1) (cblas-set-hi ohi bit)))))))))))))
+
+  ;; Read channel `ch` at voxel `(vx, vy, vz)` (`0.0` in unallocated `P = 0` vacuum or solid walls!)
+  (defn get-val [g ch vx vy vz]
+    (let [blas (PdeGrid.blas g)
+          dm   @(PyramidBlas64.dim blas)
+          nch  @(PdeGrid.n-ch g)]
+      (if (or (< ch 0) (or (>= ch nch)
+          (or (< vx 0) (or (>= vx dm)
+          (or (< vy 0) (or (>= vy dm)
+          (or (< vz 0) (>= vz dm))))))))
+        0.0
+        (let [bx (/ vx 4) by (/ vy 4) bz (/ vz 4)
+              bi (PyramidBlas64.brick-index blas bx by bz)
+              sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+          (if (Uint32.= sl (u32-z))
+            0.0
+            (if (cblas-fold? sl)
+              (if (cpde-is-solid-fold sl)
+                0.0
+                (if (= ch 0)
+                  (* (Double.from-int (Int.bit-and (cblas-payload-int sl) 65535)) (/ 1.0 256.0))
+                  0.0))
+              (let [pid (cblas-payload-int sl)
+                    bit (PyramidBlas64.local-bit (Int.bit-and vx 3) (Int.bit-and vy 3) (Int.bit-and vz 3))
+                    hb  (* pid 8)
+                    hdr (PyramidBlas64.headers blas)
+                    slo @(Array.unsafe-nth hdr (+ hb 2))
+                    shi @(Array.unsafe-nth hdr (+ hb 3))]
+                (if (cblas-bit? slo shi bit)
+                  0.0
+                  (cpde-f2d @(Array.unsafe-nth (src-buf g)
+                               (+ (* (* pid nch) 64) (+ (* ch 64) bit))))))))))))
+
+  ;; Integrate total conserved sum of channel `ch` across all open cells in active/unfolded bricks!
+  (defn sum-channel [g ch]
+    (let [blas (PdeGrid.blas g)
+          dir  (PyramidBlas64.dir blas)
+          hdr  (PyramidBlas64.headers blas)
+          nb   (Array.length dir)
+          nch  @(PdeGrid.n-ch g)
+          sbuf (src-buf g)
+          z    (u32-z)
+          tot  0.0]
+      (do
+        (for [bi 0 nb]
+          (let [sl @(Array.unsafe-nth dir bi)]
+            (when (and (not (Uint32.= sl z)) (not (cblas-fold? sl)))
+              (let [pid  (cblas-payload-int sl)
+                    hb   (* pid 8)
+                    slo  @(Array.unsafe-nth hdr (+ hb 2))
+                    shi  @(Array.unsafe-nth hdr (+ hb 3))
+                    base (+ (* (* pid nch) 64) (* ch 64))]
+                (for [bit 0 64]
+                  (when (not (cblas-bit? slo shi bit))
+                    (set! tot (+ tot (cpde-f2d @(Array.unsafe-nth sbuf (+ base bit)))))))))))
+        tot)))
+
+  ;; Maximum value (or maximum `|val|` if `abs? == true`) of channel `ch` inside voxel box `[x0..x1) x [y0..y1) x [z0..z1)`
+  (defn max-in-box [g ch x0 x1 y0 y1 z0 z1 abs?]
+    (let [dm  (dim g)
+          xa  (Int.clamp 0 dm x0) xb (Int.clamp 0 dm x1)
+          ya  (Int.clamp 0 dm y0) yb (Int.clamp 0 dm y1)
+          za  (Int.clamp 0 dm z0) zb (Int.clamp 0 dm z1)
+          best 0.0]
+      (do
+        (for [vz za zb]
+          (for [vy ya yb]
+            (for [vx xa xb]
+              (let [v  (get-val g ch vx vy vz)
+                     metric (if abs? (Double.abs v) v)]
+                (when (> metric best) (set! best metric))))))
+        best)))
+
+  ;; Sparse Cut-Cell Variable-Coefficient Poisson / Ohm's-Law Potential Solver:
+  ;;   `-div( sigma * grad(phi) ) = rhs`
+  ;; Respects impermeable `solid` walls (`0.0` Neumann insulator leak) and fixed
+  ;; `mat == 20 / 21` Dirichlet electrode terminals!
+  (defn solve-poisson! [g phi-ch rhs-ch temp-ch use-mat-sigma? sweeps omega]
+    (let [blas (PdeGrid.blas g)
+          act  (PyramidBlas64.compact-active-bricks blas)
+          na   (Array.length &act)
+          bd   @(PyramidBlas64.bdim blas)
+          nch  @(PdeGrid.n-ch g)
+          wm   @(PdeGrid.wall-mode g)
+          h    @(PdeGrid.cell-h g)
+          usig (if use-mat-sigma? 1 0)
+          nit  (if (> sweeps 1) sweeps 1)
+          res  0.0]
+      (do
+        (when (> na 0)
+          (for [it 0 nit]
+            (let [sf (cpde-flt-arr-ptr (src-buf g))
+                  df (cpde-flt-arr-ptr (dst-buf g))
+                  d  (cpde-poisson-sweep-c
+                       (cslab-arr-ptr (PyramidBlas64.dir blas))
+                       (cslab-arr-ptr (PyramidBlas64.headers blas))
+                       sf df
+                       (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+                       bd nch wm
+                       (cblas-int-arr-ptr &act) na
+                       phi-ch rhs-ch temp-ch usig h omega)]
+              (do
+                (set! res d)
+                (flip-ping! g)))))
+        res)))
+)

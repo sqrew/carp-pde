@@ -1,0 +1,152 @@
+;; =============================================================================
+;; carp-pde / pde_wgpu.carp
+;; Live WebGPU (`WGPU.carp`) Compute Execution Bridge for `(defpde ...)` Shaders
+;;
+;; Compiles `(Solver.wgsl)` onto the live GPU (e.g. Radeon RX 580 Vulkan/Dawn),
+;; packs `PdeGrid`'s sparse `dir + headers + mat_pool + active_bricks` navigation
+;; buffer, dispatches `1` `@workgroup_size(4, 4, 4)` workgroup per awake brick,
+;; reads back updated channels + 27-bit frontier dilation masks + brick peaks,
+;; and applies identical `AwakeBrick64` frontier dilation & vacuum GC!
+;; =============================================================================
+
+(load-once "WGPU.carp")
+(load-once "carp-pde.carp")
+
+(deftemplate cpde-bitcast-u32-to-f32 (Fn [Uint32] Float)
+  "float $NAME(uint32_t u)"
+  "$DECL { float f; memcpy(&f, &u, sizeof(float)); return f; }")
+
+(deftemplate cpde-bitcast-f32-to-int (Fn [Float] Int)
+  "int $NAME(float f)"
+  "$DECL { uint32_t u; memcpy(&u, &f, sizeof(uint32_t)); return (int)u; }")
+
+(defmodule PdeWGPU
+  (defn- pack-nav-floats [g act]
+    (let [blas   (PdeGrid.blas g)
+          dir    (PyramidBlas64.dir blas)
+          hdr    (PyramidBlas64.headers blas)
+          mp     (PdeGrid.mat-pool g)
+          ndir   (Array.length dir)
+          nhdr   (Array.length hdr)
+          pcap   @(PdeGrid.pool-cap g)
+          nmat-w (* pcap 16)
+          na     (Array.length act)
+          ntot   (+ ndir (+ nhdr (+ nmat-w na)))
+          out    (Array.replicate ntot &0.0f)]
+      (do
+        ;; 1. Brick directory `dir[0 .. bdim^3)`
+        (for [i 0 ndir]
+          (Array.aset! &out i (cpde-bitcast-u32-to-f32 @(Array.unsafe-nth dir i))))
+        ;; 2. Brick headers `headers[0 .. pool_cap * 8)`
+        (for [i 0 nhdr]
+          (Array.aset! &out (+ ndir i) (cpde-bitcast-u32-to-f32 @(Array.unsafe-nth hdr i))))
+        ;; 3. Packed 4-bytes-per-u32 `mat_pool` (`pool_cap * 16` words)
+        (let [moff (+ ndir nhdr)]
+          (for [w 0 nmat-w]
+            (let [b0  (Byte.to-int @(Array.unsafe-nth mp (* w 4)))
+                  b1  (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 1)))
+                  b2  (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 2)))
+                  b3  (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 3)))
+                  lo  (Int.bit-or b0 (Int.bit-shift-left b1 8))
+                  mid (Int.bit-or lo (Int.bit-shift-left b2 16))
+                  u32w (Uint32.bit-or (Uint32.from-long (Long.from-int mid))
+                                      (Uint32.bit-shift-left (Uint32.from-long (Long.from-int b3))
+                                                             (Uint32.from-long 24l)))]
+              (Array.aset! &out (+ moff w) (cpde-bitcast-u32-to-f32 u32w)))))
+        ;; 4. Active brick indices `act[0 .. na)`
+        (let [aoff (+ ndir (+ nhdr nmat-w))]
+          (for [k 0 na]
+            (let [bi @(Array.unsafe-nth act k)]
+              (Array.aset! &out (+ aoff k)
+                           (cpde-bitcast-u32-to-f32 (Uint32.from-long (Long.from-int bi)))))))
+        out)))
+
+  (defn- pack-cfg-floats [g params-arr dt na]
+    (let [np   (Array.length params-arr)
+          ncfg (+ 8 np)
+          cfg  (Array.replicate ncfg &0.0f)]
+      (do
+        (Array.aset! &cfg 0 (cpde-d2f (Double.from-int (PdeGrid.bdim g))))
+        (Array.aset! &cfg 1 (cpde-d2f (Double.from-int @(PdeGrid.wall-mode g))))
+        (Array.aset! &cfg 2 (cpde-d2f @(PdeGrid.cell-h g)))
+        (Array.aset! &cfg 3 (cpde-d2f dt))
+        (Array.aset! &cfg 4 (cpde-d2f @(PdeGrid.wake-eps g)))
+        (Array.aset! &cfg 5 (cpde-d2f (Double.from-int na)))
+        (Array.aset! &cfg 6 (cpde-d2f (Double.from-int @(PdeGrid.pool-cap g))))
+        (Array.aset! &cfg 7 0.0f)
+        (for [p 0 np]
+          (Array.aset! &cfg (+ 8 p) (cpde-d2f @(Array.unsafe-nth params-arr p))))
+        cfg)))
+
+  ;; Execute `substeps` of a `(defpde ...)`-generated WGSL compute shader LIVE on WebGPU!
+  ;; Returns `true` on clean GPU execution, `false` on any driver/pipeline error.
+  (defn step-gpu! [ctx wgsl-src g params-arr dt substeps]
+    (match (WGPU.create-pipeline ctx wgsl-src "cs_main")
+      (Result.Error e)
+        (do
+          (IO.println &(String.concat &[@"PdeWGPU pipeline error: " e]))
+          false)
+      (Result.Success pipe)
+        (let [steps (if (> substeps 1) substeps 1)
+              ok    true]
+          (do
+            (for [s 0 steps]
+              (when ok
+                (let [act (PyramidBlas64.compact-active-bricks (PdeGrid.blas g))
+                      na  (Array.length &act)]
+                  (when (> na 0)
+                    (let [cfg-f (pack-cfg-floats g params-arr dt na)
+                          nav-f (pack-nav-floats g &act)
+                          nf    (Array.length (PdeGrid.src-buf g))
+                          nmeta (* na 2)]
+                      (match (WGPU.create-buffer ctx (Array.length &cfg-f))
+                        (Result.Error _) (set! ok false)
+                        (Result.Success b-cfg)
+                          (match (WGPU.create-buffer ctx (Array.length &nav-f))
+                            (Result.Error _) (do (WGPU.free-buffer b-cfg) (set! ok false))
+                            (Result.Success b-nav)
+                              (match (WGPU.create-buffer ctx nf)
+                                (Result.Error _) (do (WGPU.free-buffer b-nav) (WGPU.free-buffer b-cfg) (set! ok false))
+                                (Result.Success b-src)
+                                  (match (WGPU.create-buffer ctx nf)
+                                    (Result.Error _) (do (WGPU.free-buffer b-src) (WGPU.free-buffer b-nav) (WGPU.free-buffer b-cfg) (set! ok false))
+                                    (Result.Success b-dst)
+                                      (match (WGPU.create-buffer ctx nmeta)
+                                        (Result.Error _) (do (WGPU.free-buffer b-dst) (WGPU.free-buffer b-src) (WGPU.free-buffer b-nav) (WGPU.free-buffer b-cfg) (set! ok false))
+                                        (Result.Success b-meta)
+                                          (do
+                                            (WGPU.write-floats ctx b-cfg &cfg-f)
+                                            (WGPU.write-floats ctx b-nav &nav-f)
+                                            (WGPU.write-floats ctx b-src (PdeGrid.src-buf g))
+                                            (WGPU.write-floats ctx b-dst (PdeGrid.dst-buf g))
+                                            (let [bufs [b-cfg b-nav b-src b-dst b-meta]]
+                                              (match (WGPU.create-bind-group ctx pipe &bufs)
+                                                (Result.Error _) (set! ok false)
+                                                (Result.Success bg)
+                                                  (do
+                                                    (WGPU.dispatch ctx pipe bg na)
+                                                    (let [gpu-dst  (WGPU.read-floats ctx b-dst nf)
+                                                          gpu-meta (WGPU.read-floats ctx b-meta nmeta)
+                                                          dbuf     (PdeGrid.dst-buf g)
+                                                          dil      (Array.replicate na &0)
+                                                          peaks    (Array.replicate na &0.0)]
+                                                      (do
+                                                        (for [i 0 nf]
+                                                          (Array.aset! dbuf i @(Array.unsafe-nth &gpu-dst i)))
+                                                        (for [k 0 na]
+                                                          (do
+                                                            (Array.aset! &dil k
+                                                              (cpde-bitcast-f32-to-int @(Array.unsafe-nth &gpu-meta (* k 2))))
+                                                            (Array.aset! &peaks k
+                                                              (cpde-f2d @(Array.unsafe-nth &gpu-meta (+ (* k 2) 1))))))
+                                                        (PdeGrid.flip-ping! g)
+                                                        (PdeGrid.apply-lifecycle! g &act &dil &peaks)))
+                                                    (WGPU.free-bind-group bg))))
+                                            (WGPU.free-buffer b-meta)
+                                            (WGPU.free-buffer b-dst)
+                                            (WGPU.free-buffer b-src)
+                                            (WGPU.free-buffer b-nav)
+                                            (WGPU.free-buffer b-cfg))))))))))))
+            (WGPU.free-pipeline pipe)
+            ok))))
+)
