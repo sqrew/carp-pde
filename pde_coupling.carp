@@ -15,13 +15,24 @@
 ;;      Imparts moving/rotating rigid-body wall velocity `v_lin + omega x (r - com)`,
 ;;      adiabatic `P dV` compression heating, and 100%-mass-conserving swept-cell
 ;;      piston compression + wake opening!
+;;   4. `PdeCoupling.sync-from-voxel-blas!` & `PdeCoupling.writeback-to-voxel-blas!`:
+;;      Optional 32-bit `BlasVoxel` (`mat_id | sdf_q8 | temp_q7 | damage_q5`) matter-codec
+;;      unpacking and Stefan phase-change melting writeback (keeping `PdeGrid` unit-blind).
 ;; =============================================================================
 
 (load-once "../carp-math/transform.carp")
 (load-once "pde_grid.carp")
+(relative-include "pde_coupling.h")
 
 (use Double)
 (use Vector3)
+
+(deftemplate cpde-writeback-voxel-pool-c
+  (Fn [(Ptr Uint32) (Ptr Float) Int Int Int Int (Ptr Float) Double Double
+       (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int] Int)
+  "int $NAME(uint32_t* pdir, float* pbuf, int nch, int tch, int sch, int dch, float* tmlut, double mrate, double dt,
+             uint32_t* vdir, uint32_t* vhdr, uint32_t* vpool, int bd)"
+  "$DECL { return cpde_writeback_voxel_pool_c(pdir, pbuf, nch, tch, sch, dch, tmlut, mrate, dt, vdir, vhdr, vpool, bd); }")
 
 (deftemplate cpde-is-solid-global-c
   (Fn [(Ptr Uint32) (Ptr Uint32) Int Int Int Int Int] Bool)
@@ -73,8 +84,8 @@
   (defn voxel-solid? [g vx vy vz]
     (let [blas (PdeGrid.blas g)]
       (cpde-is-solid-global-c
-        (cslab-arr-ptr (PyramidBlas64.dir blas))
-        (cslab-arr-ptr (PyramidBlas64.headers blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
         @(PyramidBlas64.bdim blas)
         @(PdeGrid.wall-mode g)
         vx vy vz)))
@@ -90,17 +101,17 @@
           out6 (Array.replicate 6 &0.0)]
       (do
         (cpde-wall-wrench-c
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf g))
-          (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
+          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
           @(PyramidBlas64.bdim blas)
           @(PdeGrid.n-ch g)
           @(PdeGrid.wall-mode g)
           p-or-rho-ch temp-ch r-gas @(PdeGrid.cell-h g)
           x0 x1 y0 y1 z0 z1
           cx cy cz
-          (cblas-dbl-arr-ptr &out6))
+          (cinterop-f64-arr-ptr &out6))
         (PdeWrench.init
           (Vector3.init @(Array.unsafe-nth &out6 0)
                         @(Array.unsafe-nth &out6 1)
@@ -116,18 +127,18 @@
           xyz-buf (Array.replicate (* mcap 3) &0)
           blas    (PdeGrid.blas g)
           n-found (cpde-scan-ruptures-lut-c
-                    (cslab-arr-ptr (PyramidBlas64.dir blas))
-                    (cslab-arr-ptr (PyramidBlas64.headers blas))
-                    (cpde-flt-arr-ptr (PdeGrid.src-buf g))
-                    (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
-                    (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-                    (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
+                    (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                    (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                    (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
+                    (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                    (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                    (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
                     @(PyramidBlas64.bdim blas)
                     @(PdeGrid.n-ch g)
                     @(PdeGrid.wall-mode g)
                     p-or-rho-ch temp-ch r-gas tensile-limit max-thickness
                     x0 x1 y0 y1 z0 z1
-                    (cblas-int-arr-ptr &xyz-buf)
+                    (cinterop-i32-arr-ptr &xyz-buf)
                     mcap)
           breaches (the (Array (Vector3 Int)) [])]
       (do
@@ -168,9 +179,9 @@
                 (when (cpde-is-state-fold sl)
                   (PdeGrid.wake-brick-at! g bx by bz gen))))))
         (cpde-inject-moving-wall-c
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
           bd
           @(PdeGrid.n-ch g)
           @(PdeGrid.wall-mode g)
@@ -250,4 +261,151 @@
             (for [vx ox0 (+ ox1 1)]
               (when (not (in-box? vx vy vz nx0 nx1 ny0 ny1 nz0 nz1))
                 (PdeGrid.set-solid-voxel! g vx vy vz false 0))))))))
+
+  ;; Unpack a 32-bit `PyramidBlas64` `BlasVoxel` volume (`mat_id | sdf_q8 | temp_q7 | damage_q5`) into `PdeGrid`!
+  ;;   - `solid-as-wall? = true` : Conjugate mode (`:solid-channels [temp volt sdf]`), where `sdf <= 0` cells
+  ;;                               are `solid = 1` tagged with `mat_id`, exterior `+sdf_q8 > 0` narrowband air-halo
+  ;;                               cells stay `mat = 0` (`0` air-gap current leak!), and cold solid bricks stay `FOLD_BIT`!
+  ;;   - `solid-as-wall? = false`: Elastodynamic mode, where `sdf <= 0` solid matter is the open PDE domain (`solid = 0`)!
+  (defn sync-from-voxel-blas! [g vox-blas vox-pool temp-ch sdf-ch dmg-ch solid-as-wall? wake?]
+    (let [bd   (min (PdeGrid.bdim g) @(PyramidBlas64.bdim vox-blas))
+          vdir (PyramidBlas64.dir vox-blas)
+          vhdr (PyramidBlas64.headers vox-blas)
+          blas (PdeGrid.blas g)
+          phdr (PyramidBlas64.headers blas)
+          mp   (PdeGrid.mat-pool g)
+          nch  @(PdeGrid.n-ch g)
+          ba   (PdeGrid.buf-a g)
+          bb   (PdeGrid.buf-b g)
+          uz   (Uint32.from-long 0l)
+          ff   (Uint32.from-long 4294967295l)
+          gen  (+ @(PdeGrid.step-gen g) 1)]
+      (do
+        (PdeGrid.set-step-gen! g gen)
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (let [vbi (PyramidBlas64.brick-index vox-blas bx by bz)
+                    vsl @(Array.unsafe-nth vdir vbi)]
+                (if (Uint32.= vsl uz)
+                  (when (not solid-as-wall?)
+                    (PyramidBlas64.set-folded-brick! blas (PdeGrid.pool g) bx by bz (cpde-solid-fold-payload 1)))
+                  (if (cblas-fold? vsl)
+                    (let [raw  (cblas-payload30 vsl)
+                          mat  (Int.bit-and (cinterop-u2i raw) 255)
+                          sq   (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 8) 255)
+                          tq   (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 16) 127)
+                          in-s (<= sq 128)]
+                      (if (and solid-as-wall? (and in-s (= tq 0)))
+                        (PyramidBlas64.set-folded-brick! blas (PdeGrid.pool g) bx by bz (cpde-solid-fold-payload (max 1 mat)))
+                        (let [pid (PyramidBlas64.ensure-unfolded-brick! blas (PdeGrid.pool g) bx by bz false)]
+                          (when (> pid 0)
+                            (let [tk  (cinterop-d2f (if (= tq 0) 295.0 (+ 300.0 (* 20.0 (Double.from-int tq)))))
+                                  sdf (cinterop-d2f (* (- (Double.from-int sq) 128.0) 0.0125))
+                                  dq  (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 23) 31)
+                                  dmg (cinterop-d2f (/ (Double.from-int dq) 31.0))
+                                  sol (if solid-as-wall? in-s (not in-s))
+                                  sm  (if sol ff uz)
+                                  am  (if wake? ff uz)
+                                  hb  (* pid 8)
+                                  fb  (* (* pid nch) 64)
+                                  mb  (Byte.from-int (if in-s (max 1 mat) 0))]
+                              (do
+                                (PdeGrid.zero-slot! g pid)
+                                (for [bit 0 64]
+                                  (do
+                                    (Array.aset! mp (+ (* pid 64) bit) mb)
+                                    (when (and (>= temp-ch 0) (< temp-ch nch))
+                                      (let [idx (+ fb (+ (* temp-ch 64) bit))]
+                                        (do (Array.aset! ba idx tk) (Array.aset! bb idx tk))))
+                                    (when (and (>= sdf-ch 0) (< sdf-ch nch))
+                                      (let [idx (+ fb (+ (* sdf-ch 64) bit))]
+                                        (do (Array.aset! ba idx sdf) (Array.aset! bb idx sdf))))
+                                    (when (and (>= dmg-ch 0) (< dmg-ch nch))
+                                      (let [idx (+ fb (+ (* dmg-ch 64) bit))]
+                                        (do (Array.aset! ba idx dmg) (Array.aset! bb idx dmg))))))
+                                (Array.aset! phdr (+ hb 0) ff)
+                                (Array.aset! phdr (+ hb 1) ff)
+                                (Array.aset! phdr (+ hb 2) sm)
+                                (Array.aset! phdr (+ hb 3) sm)
+                                (Array.aset! phdr (+ hb 4) am)
+                                (Array.aset! phdr (+ hb 5) am)
+                                (PdeGrid.sync-slot-f16-both! g pid)
+                                (PdeGrid.queue-unfolded-slot! g pid)))))))
+                    (let [vpid (cblas-payload-int vsl)
+                          vhb  (* vpid 8)
+                          volo @(Array.unsafe-nth vhdr (+ vhb 0))
+                          vohi @(Array.unsafe-nth vhdr (+ vhb 1))
+                          pid  (PyramidBlas64.ensure-unfolded-brick! blas (PdeGrid.pool g) bx by bz false)]
+                      (when (> pid 0)
+                        (let [hb  (* pid 8)
+                              fb  (* (* pid nch) 64)
+                              slo uz
+                              shi uz]
+                          (do
+                            (PdeGrid.zero-slot! g pid)
+                            (for [bit 0 64]
+                              (let [occ? (cblas-bit? volo vohi bit)
+                                    raw  (if occ? (RingPool.read-word vox-pool vpid bit) uz)
+                                    mat  (if occ? (Int.bit-and (cinterop-u2i raw) 255) 0)
+                                    sq   (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 8) 255) 255)
+                                    tq   (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 16) 127) 0)
+                                    dq   (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 23) 31) 0)
+                                    in-s (and occ? (<= sq 128))
+                                    sol? (if solid-as-wall? in-s (not in-s))
+                                    mtag (if (if solid-as-wall? in-s occ?) mat 0)
+                                    tk   (cinterop-d2f (if (= tq 0) 295.0 (+ 300.0 (* 20.0 (Double.from-int tq)))))
+                                    sdf  (cinterop-d2f (if occ? (* (- (Double.from-int sq) 128.0) 0.0125) 1.50))
+                                    dmg  (cinterop-d2f (/ (Double.from-int dq) 31.0))]
+                                (do
+                                  (when sol?
+                                    (if (< bit 32)
+                                      (set! slo (cblas-set-lo slo bit))
+                                      (set! shi (cblas-set-hi shi bit))))
+                                  (Array.aset! mp (+ (* pid 64) bit) (Byte.from-int mtag))
+                                  (when (and (>= temp-ch 0) (< temp-ch nch))
+                                    (let [idx (+ fb (+ (* temp-ch 64) bit))]
+                                      (do (Array.aset! ba idx tk) (Array.aset! bb idx tk))))
+                                  (when (and (>= sdf-ch 0) (< sdf-ch nch))
+                                    (let [idx (+ fb (+ (* sdf-ch 64) bit))]
+                                      (do (Array.aset! ba idx sdf) (Array.aset! bb idx sdf))))
+                                  (when (and (>= dmg-ch 0) (< dmg-ch nch))
+                                    (let [idx (+ fb (+ (* dmg-ch 64) bit))]
+                                      (do (Array.aset! ba idx dmg) (Array.aset! bb idx dmg)))))))
+                            (Array.aset! phdr (+ hb 0) ff)
+                            (Array.aset! phdr (+ hb 1) ff)
+                            (Array.aset! phdr (+ hb 2) slo)
+                            (Array.aset! phdr (+ hb 3) shi)
+                            (Array.aset! phdr (+ hb 4) (if wake? ff uz))
+                            (Array.aset! phdr (+ hb 5) (if wake? ff uz))
+                            (PdeGrid.sync-slot-f16-both! g pid)
+                            (PdeGrid.queue-unfolded-slot! g pid))))))))))))))
+
+  ;; Write `PdeGrid` channels (`temp-ch -> temp_q7`, `sdf-ch -> sdf_q8`, `dmg-ch -> damage_q5`) + optional
+  ;; Stefan phase-change melting (`T > tmelt_lut[mat]`, `melt-rate > 0`) back into `vox-blas` + `vox-pool`!
+  ;; Returns total count of modified / melted voxels.
+  (defn writeback-to-voxel-blas! [g vox-blas vox-pool temp-ch sdf-ch dmg-ch tmelt-lut melt-rate dt]
+    (let [bd     (min (PdeGrid.bdim g) @(PyramidBlas64.bdim vox-blas))
+          blas   (PdeGrid.blas g)
+          has-tm (>= (Array.length tmelt-lut) 256)
+          dummy  [0.0f]
+          tm-ptr (if has-tm (cinterop-f32-arr-ptr tmelt-lut) (cinterop-f32-arr-ptr &dummy))
+          er     (if has-tm melt-rate 0.0)
+          mod-c  (cpde-writeback-voxel-pool-c
+                   (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                   (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
+                   @(PdeGrid.n-ch g)
+                   temp-ch sdf-ch dmg-ch
+                   tm-ptr er dt
+                   (cinterop-u32-arr-ptr (PyramidBlas64.dir vox-blas))
+                   (cinterop-u32-arr-ptr (PyramidBlas64.headers vox-blas))
+                   (cinterop-u32-arr-ptr (RingPool.words vox-pool))
+                   bd)]
+      (do
+        (when (> mod-c 0)
+          (for [bz 0 bd]
+            (for [by 0 bd]
+              (for [bx 0 bd]
+                (ignore (PyramidBlas64.try-fold-or-free-brick! vox-blas vox-pool bx by bz))))))
+        mod-c)))
 )

@@ -107,14 +107,14 @@
           (+ (cpde-pow2 ci) rest))))))
 
 ;; Automatically detect whether any statement/expression uses `±2`-halo operators
-;; (`div-muscl`, `advect2`, or 4th-order `biharmonic`), promoting `6x6x6` -> `8x8x8`!
+;; (`div-muscl`, `div-vof`, `advect2`, or 4th-order `biharmonic`), promoting `6x6x6` -> `8x8x8`!
 (hidden cpde-tree-needs-halo2?)
 (defndynamic cpde-tree-needs-halo2? [form]
   (if (list? form)
     (if (empty? form)
       false
       (let [hd (car form)]
-        (if (or (= hd 'div-muscl) (or (= hd 'advect2) (= hd 'biharmonic)))
+        (if (or (= hd 'div-muscl) (or (= hd 'div-vof) (or (= hd 'advect2) (= hd 'biharmonic))))
           true
           (or (cpde-tree-needs-halo2? hd)
               (cpde-tree-needs-halo2? (cdr form))))))
@@ -234,6 +234,25 @@
       (Dynamic.String.concat [
         "(cpde_wgsl_muscl_face(" (str q-ci) "u, " im-v ", _ic, " ip-v ", " ipp-v ", " vc ", " vp ", " cc ", " cp ")"
         " - cpde_wgsl_muscl_face(" (str q-ci) "u, " imm-v ", " im-v ", _ic, " ip-v ", " vm ", " vc ", " cm ", " cc "))"
+      ]))))
+
+;; 3D Conservative Olsson-Kreiss / OpenFOAM Interface-Compressing VOF 1-axis face flux pair `(F_{i+1/2} - F_{i-1/2})`!
+(hidden cpde-emit-vof-axis)
+(defndynamic cpde-emit-vof-axis [v-expr q-ci c-expr axis-idx sxm-s sym-s szm-s im-v ip-v chans params locals target]
+  (let [vm (cpde-emit-expr v-expr chans params locals im-v  target)
+        vc (cpde-emit-expr v-expr chans params locals "_ic" target)
+        vp (cpde-emit-expr v-expr chans params locals ip-v  target)
+        cm (cpde-emit-expr c-expr chans params locals im-v  target)
+        cc (cpde-emit-expr c-expr chans params locals "_ic" target)
+        cp (cpde-emit-expr c-expr chans params locals ip-v  target)]
+    (if (= target 'c)
+      (Dynamic.String.concat [
+        "(cpde_vof_face_flux(_ap_u[" (str q-ci) "], _ap_sol, _adim, _sx, _sy, _sz, " (str axis-idx) ", " vc ", " vp ", " cc ", " cp ")"
+        " - cpde_vof_face_flux(_ap_u[" (str q-ci) "], _ap_sol, _adim, " sxm-s ", " sym-s ", " szm-s ", " (str axis-idx) ", " vm ", " vc ", " cm ", " cc "))"
+      ])
+      (Dynamic.String.concat [
+        "(cpde_wgsl_vof_face(" (str q-ci) "u, _sx, _sy, _sz, " (str axis-idx) "u, " vc ", " vp ", " cc ", " cp ")"
+        " - cpde_wgsl_vof_face(" (str q-ci) "u, " sxm-s ", " sym-s ", " szm-s ", " (str axis-idx) "u, " vm ", " vc ", " cm ", " cc "))"
       ]))))
 
 ;; Conservative central cut-cell 1-axis face flux pair `(F_plus - F_minus)`
@@ -383,7 +402,16 @@
             (= hd 'arrhenius)
               (cpde-call2 "cpde_arrhenius" "cpde_arrhenius" (car args) (cadr args) chans params locals ai target)
 
-            ;; Programmable 256-Material LUT Lookups (`mat-sigma`, `mat-kappa`, `mat-tensile`)!
+            ;; Programmable 256-Material LUT Lookups (`(mat-prop 0..2)`, `mat-sigma`, `mat-kappa`, `mat-tensile`)!
+            (= hd 'mat-prop)
+              (let [pidx (car args)
+                    m-s  (cpde-mat-read-int ai target)]
+                (if (not (or (= pidx 0) (or (= pidx 1) (= pidx 2))))
+                  (macro-error "defpde (mat-prop idx) requires integer property index 0, 1, or 2")
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_lut_prop(mat_lut, " m-s ", " (str pidx) ")"])
+                    (Dynamic.String.concat ["cpde_lut_prop(" m-s ", " (str pidx) "u)"]))))
+
             (= hd 'mat-sigma)
               (let [t-s (cpde-emit-expr (car args) chans params locals ai target)
                     m-s (cpde-mat-read-int ai target)]
@@ -548,6 +576,22 @@
                     az    (cpde-emit-muscl-axis vz-e q-ci c-exp "_izmm" "_izm" "_izp" "_izpp" chans params locals target)]
                 (Dynamic.String.concat ["((" ax " + " ay " + " az ") * _inv_h)"]))
 
+            ;; Sharp Free-Surface Volume-of-Fluid Interface-Compression Divergence `(div-vof vx vy vz alpha c-sharp)`!
+            (= hd 'div-vof)
+              (let [vx-e  (car args)
+                    vy-e  (cadr args)
+                    vz-e  (caddr args)
+                    q-sym (cadddr args)
+                    c-exp (car (cdddr (cdr args)))
+                    q-ci  (cpde-require-chan q-sym chans "div-vof")
+                    sxm   (if (= target 'c) "(_sx - 1)" "(_sx - 1u)")
+                    sym   (if (= target 'c) "(_sy - 1)" "(_sy - 1u)")
+                    szm   (if (= target 'c) "(_sz - 1)" "(_sz - 1u)")
+                    ax    (cpde-emit-vof-axis vx-e q-ci c-exp 0 sxm   "_sy" "_sz" "_ixm" "_ixp" chans params locals target)
+                    ay    (cpde-emit-vof-axis vy-e q-ci c-exp 1 "_sx" sym   "_sz" "_iym" "_iyp" chans params locals target)
+                    az    (cpde-emit-vof-axis vz-e q-ci c-exp 2 "_sx" "_sy" szm   "_izm" "_izp" chans params locals target)]
+                (Dynamic.String.concat ["((" ax " + " ay " + " az ") * _inv_h)"]))
+
             (= hd 'div-cond)
               (let [t-ci (cpde-require-chan (car args)  chans "div-cond")
                     p-ci (cpde-require-chan (cadr args) chans "div-cond")]
@@ -587,6 +631,14 @@
                 (if (= target 'c)
                   (Dynamic.String.concat ["cpde_op_redist_sdf_d(_ap_u[" (str d-ci) "], _ap_u[" (str d0-ci) "], _ap_sol, _adim, _sx, _sy, _sz, _cell_h, _inv_h, ((_solid_mask & (1 << " (str d-ci) ")) != 0))"])
                   (Dynamic.String.concat ["cpde_wgsl_redist_sdf(" (str d-ci) "u, " (str d0-ci) "u, _sx, _sy, _sz, _cell_h, _inv_h, ((CPDE_SOLID_MASK >> " (str d-ci) "u) & 1u) != 0u)"])))
+
+            ;; Inhomogeneous 3D Cut-Cell Godunov Quadratic Eikonal Update `(eikonal-solve phi cost-expr)`!
+            (= hd 'eikonal-solve)
+              (let [u-ci   (cpde-require-chan (car args) chans "eikonal-solve")
+                    cost-s (cpde-emit-expr (cadr args) chans params locals ai target)]
+                (if (= target 'c)
+                  (Dynamic.String.concat ["cpde_op_eikonal_solve_d(_ap_u[" (str u-ci) "], _ap_sol, _ap_mat, mat_lut, _adim, _sx, _sy, _sz, _cell_h, " cost-s ", ((_solid_mask & (1 << " (str u-ci) ")) != 0))"])
+                  (Dynamic.String.concat ["cpde_wgsl_eikonal_solve(" (str u-ci) "u, _sx, _sy, _sz, _cell_h, " cost-s ", ((CPDE_SOLID_MASK >> " (str u-ci) "u) & 1u) != 0u)"])))
 
             (macro-error (Dynamic.String.concat ["defpde unsupported operator: " (str hd) " in expr: " (str expr)])))))
 
@@ -638,7 +690,7 @@
         (= hd 'clamp-nonneg!)
           (let [ci (cpde-require-chan (car args) chans "clamp-nonneg!")]
             (if (= target 'c)
-              (Dynamic.String.concat ["                    if (_out_" (str ci) " < 0.0f) _out_" (str ci) " = 0.0f;\n"])
+              (Dynamic.String.concat ["                    if (!(_out_" (str ci) " >= 0.0f)) _out_" (str ci) " = 0.0f;\n"])
               (Dynamic.String.concat ["        _out_" (str ci) " = max(0.0, _out_" (str ci) ");\n"])))
 
         (= hd 'clamp-range!)
@@ -648,6 +700,12 @@
             (if (= target 'c)
               (Dynamic.String.concat ["                    _out_" (str ci) " = cpde_clamp(_out_" (str ci) ", " lo ", " hi ");\n"])
               (Dynamic.String.concat ["        _out_" (str ci) " = clamp(_out_" (str ci) ", " lo ", " hi ");\n"])))
+
+        (= hd 'cfl-speed!)
+          (let [spd (cpde-emit-expr (car args) chans params locals "_ic" target)]
+            (if (= target 'c)
+              (Dynamic.String.concat ["                    { float _cfl_v = (" spd "); if (_cfl_v > _cell_cfl) _cell_cfl = _cfl_v; }\n"])
+              (Dynamic.String.concat ["        { let _cfl_v: f32 = (" spd "); _cell_cfl = max(_cell_cfl, _cfl_v); }\n"])))
 
         (= hd 'let)
           (let [bvec   (cpde-to-list (car args))
@@ -799,10 +857,10 @@
                 "")]
       (Dynamic.String.concat [
         "                    { float _f0 = _out_" (str c0) ", _f1 = " v1s ";\n"
-        "                      if (_rk_blend > 0.0f) { float _o0, _o1; cpde_unpack2x16(dst_h[_sbase + " (str (* pr 64)) "u + (size_t)_bit], &_o0, &_o1); _f0 = (1.0f - _rk_blend) * _o0 + _rk_blend * _f0; _f1 = (1.0f - _rk_blend) * _o1 + _rk_blend * _f1; }\n"
-        "                      uint32_t _pkw = cpde_pack2x16(_f0, _f1);\n"
+        "                      if (_rk_blend > 0.0f) { float _o0, _o1; cinterop_unpack2x16(dst_h[_sbase + " (str (* pr 64)) "u + (size_t)_bit], &_o0, &_o1); _f0 = (1.0f - _rk_blend) * _o0 + _rk_blend * _f0; _f1 = (1.0f - _rk_blend) * _o1 + _rk_blend * _f1; }\n"
+        "                      uint32_t _pkw = cinterop_pack2x16(_f0, _f1);\n"
         "                      dst_h[_sbase + " (str (* pr 64)) "u + (size_t)_bit] = _pkw;\n"
-        "                      float _q0, _q1; cpde_unpack2x16(_pkw, &_q0, &_q1);\n"
+        "                      float _q0, _q1; cinterop_unpack2x16(_pkw, &_q0, &_q1);\n"
         "                      float _m0 = cpde_eq_metric_c(_q0, " (str c0) ", _ic, _ap_u, _ap_sol, solid_amb, _ixp, _ixm, _iyp, _iym, _izp, _izm, _feps);\n"
         "                      if (_m0 > _cell_pk) _cell_pk = _m0; " pk1 "}\n"
         (cpde-c-out-store-f16 n-ch n-pairs (+ pr 1))
@@ -870,7 +928,7 @@
                   (Dynamic.String.concat ["        cpde_load_apron_f16_conj(dir, headers, src_h, mat_pool, fold_pal, solid_amb, _solid_mask, bdim, " (str n-ch) ", wall_mode, _bx, _by, _bz, " (str adim) ", " (str halo) ", _ap_u, _ap_sol, _ap_mat);\n"])
                   (Dynamic.String.concat ["        cpde_load_apron_conj(dir, headers, src_f, mat_pool, fold_pal, solid_amb, _solid_mask, bdim, " (str n-ch) ", wall_mode, _bx, _by, _bz, " (str adim) ", " (str halo) ", _ap_u, _ap_sol, _ap_mat);\n"]))
         sol-skip (if (= solid-mask 0)
-                   (Dynamic.String.concat ["                    if (_ap_sol[_ic]) {\n" zero-c "                        continue;\n                    }\n"])
+                   (Dynamic.String.concat ["                    if (_ap_sol[_ic]) {\n                        if (_rk_blend >= 0.0f) {\n" zero-c "                        }\n                        continue;\n                    }\n"])
                    "")
         h2-idx  (if halo2?
                   "                    int _ixpp = cpde_apron_idx_d(_adim, _sx + 2, _sy, _sz), _ixmm = cpde_apron_idx_d(_adim, _sx - 2, _sy, _sz);\n                    int _iypp = cpde_apron_idx_d(_adim, _sx, _sy + 2, _sz), _iymm = cpde_apron_idx_d(_adim, _sx, _sy - 2, _sz);\n                    int _izpp = cpde_apron_idx_d(_adim, _sx, _sy, _sz + 2), _izmm = cpde_apron_idx_d(_adim, _sx, _sy, _sz - 2);\n                    (void)_ixpp; (void)_ixmm; (void)_iypp; (void)_iymm; (void)_izpp; (void)_izmm;\n"
@@ -893,13 +951,14 @@
       "    (void)params; (void)mat_lut; (void)fold_pal; (void)solid_amb; (void)_solid_mask;\n"
       p-code
       "    const int _bd2 = bdim * bdim;\n"
+      "    double  _gmax_cfl = 0.0;\n"
       "    float   _ap_u[CPDE_MAX_CH][CPDE_APRON8_VOX];\n"
       "    uint8_t _ap_sol[CPDE_APRON8_VOX];\n"
       "    uint8_t _ap_mat[CPDE_APRON8_VOX];\n"
       "    for (int _a = 0; _a < n_active; _a++) {\n"
       "        int _bi = active_bricks[_a];\n"
       "        uint32_t _sl = dir[_bi];\n"
-      "        if (_sl == 0u || (_sl & CPDE_FOLD_BIT) != 0u) { out_dil[_a] = 0; out_peaks[_a] = 0.0; continue; }\n"
+      "        if (_sl == 0u || (_sl & CPDE_FOLD_BIT) != 0u) { if (_rk_blend >= 0.0f && out_dil) out_dil[_a] = 0; if (_rk_blend >= 0.0f && out_peaks) out_peaks[_a] = 0.0; continue; }\n"
       "        uint32_t _pid = _sl & CPDE_PAYLOAD30;\n"
       "        int _bz = _bi / _bd2, _rem = _bi - _bz * _bd2;\n"
       "        int _by = _rem / bdim, _bx = _rem - _by * bdim;\n"
@@ -922,10 +981,14 @@
       "                    (void)_ixp; (void)_ixm; (void)_iyp; (void)_iym; (void)_izp; (void)_izm;\n"
       h2-idx
       init-c
+      "                    float _cell_cfl = 0.0f;\n"
       body-c
       mask-c
+      "                    if ((double)_cell_cfl > _gmax_cfl) _gmax_cfl = (double)_cell_cfl;\n"
       "                    float _cell_pk = 0.0f;\n"
+      "                    if (_rk_blend >= 0.0f) {\n"
       stor-c
+      "                    }\n"
       "                    if (_cell_pk > _bpeak) _bpeak = _cell_pk;\n"
       "                    if (_cell_pk > _weps) {\n"
       dil-ox
@@ -939,9 +1002,10 @@
       "                }\n"
       "            }\n"
       "        }\n"
-      "        out_dil[_a]   = _dil_mask;\n"
-      "        out_peaks[_a] = (double)_bpeak;\n"
+      "        if (_rk_blend >= 0.0f && out_dil)   out_dil[_a]   = _dil_mask;\n"
+      "        if (_rk_blend >= 0.0f && out_peaks) out_peaks[_a] = (double)_bpeak;\n"
       "    }\n"
+      "    if (out_max_cfl) *out_max_cfl = _gmax_cfl;\n"
       "}"
     ])))
 
@@ -984,10 +1048,14 @@
                    "            let _izp = cpde_apron_idx(_sx, _sy, _sz + 1u); let _izm = cpde_apron_idx(_sx, _sy, _sz - 1u);\n"
                    h2-idx
                    init-w
+                   "            var _cell_cfl: f32 = 0.0;\n"
                    body-w
                    mask-w
+                   "            my_cfl = _cell_cfl;\n"
                    "            var _cell_pk: f32 = 0.0;\n"
+                   "            if (_rk_blend >= 0.0) {\n"
                    stor-w
+                   "            }\n"
                    "            my_peak = _cell_pk;\n"
                    "            if (_cell_pk > _weps) {\n"
                    dil-ox
@@ -1000,7 +1068,7 @@
                    "            }\n"
                  ])
         upd-w    (if (= solid-mask 0)
-                   (Dynamic.String.concat ["        if (smem_sol[_ic] != 0u) {\n" zero-w "        } else {\n" upd-core "        }\n"])
+                   (Dynamic.String.concat ["        if (smem_sol[_ic] != 0u) {\n            if (_rk_blend >= 0.0) {\n" zero-w "            }\n        } else {\n" upd-core "        }\n"])
                    (Dynamic.String.concat ["        {\n" upd-core "        }\n"]))]
     (Dynamic.String.concat [
       "// =============================================================================\n"
@@ -1008,6 +1076,7 @@
       "// Channels (" (str n-ch) "): " (str chans) " | Storage: " (if is-f16 "f16 (pack2x16float)" "f32")
       " | Apron: " (str adim) "x" (str adim) "x" (str adim) " | SolidMask: " (str solid-mask) "\n"
       "// =============================================================================\n\n"
+      (cblas-common-bitmask-wgsl-lit)
       "const CPDE_N_CH: u32           = " (str n-ch) "u;\n"
       "const CPDE_ADIM: u32           = " (str adim) "u;\n"
       "const CPDE_AVOX: u32           = " (str avox) "u;\n"
@@ -1017,8 +1086,6 @@
       "const CPDE_PAL_OFF: u32        = " (str pal-off) "u;\n"
       "const CPDE_AMB_OFF: u32        = " (str amb-off) "u;\n"
       "const CPDE_EXT_OFF: u32        = " (str ext-off) "u;\n"
-      "const CPDE_FOLD_BIT: u32       = 0x80000000u;\n"
-      "const CPDE_PAYLOAD30: u32      = 0x3FFFFFFFu;\n"
       "const CPDE_SOLID_FOLD_TAG: u32 = 0x3FFF0000u;\n"
       "const CPDE_STATE_FOLD_TAG: u32 = 0x3FFE0000u;\n\n"
       "@group(0) @binding(0) var<storage, read> cpde_cfg: array<f32>;\n"
@@ -1050,13 +1117,20 @@
       "    let mag = min(abs(cen), m2);\n"
       "    return select(-mag, mag, cen >= 0.0);\n"
       "}\n\n"
-      "fn cpde_lut_sigma(mat_id: i32, temp_k: f32) -> f32 {\n"
+      "fn cpde_lut_prop(mat_id: i32, prop_idx: u32) -> f32 {\n"
+      "    return cpde_cfg[CPDE_LUT_OFF + u32(mat_id & 255) * 4u + (prop_idx & 3u)];\n"
+      "}\n\n"
+      "fn cpde_lut_sigma(mat_id: i32, field_v: f32) -> f32 {\n"
       "    let m = u32(mat_id & 255);\n"
       "    let s0 = cpde_cfg[CPDE_LUT_OFF + m * 4u + 0u];\n"
       "    if (s0 > 0.0) { return s0; }\n"
-      "    if (m == 0u && temp_k > 1400.0) {\n"
-      "        let u = min(1.0, (temp_k - 1400.0) * (1.0 / 2000.0));\n"
-      "        return 0.75 * u * u;\n"
+      "    let ion_pk = cpde_cfg[CPDE_EXT_OFF + 4u];\n"
+      "    if (m == 0u && ion_pk > 0.0) {\n"
+      "        let ion_th = cpde_cfg[CPDE_EXT_OFF + 2u];\n"
+      "        if (field_v > ion_th) {\n"
+      "            let u = min(1.0, (field_v - ion_th) * cpde_cfg[CPDE_EXT_OFF + 3u]);\n"
+      "            return ion_pk * u * u;\n"
+      "        }\n"
       "    }\n"
       "    return 0.0;\n"
       "}\n\n"
@@ -1349,6 +1423,86 @@
       "    let s = select(-1.0, 1.0, d0c >= 0.0);\n"
       "    return s * (1.0 - g);\n"
       "}\n\n"
+      "fn cpde_wgsl_vof_clamped(b: u32, idx: u32, fallback: f32) -> f32 {\n"
+      "    return select(clamp(smem_u[b + idx], 0.0, 1.0), fallback, smem_sol[idx] != 0u);\n"
+      "}\n\n"
+      "fn cpde_wgsl_vof_face(ch: u32, sxL: u32, syL: u32, szL: u32, axis: u32, vL: f32, vR: f32, cL: f32, cR: f32) -> f32 {\n"
+      "    let dx = select(0u, 1u, axis == 0u);\n"
+      "    let dy = select(0u, 1u, axis == 1u);\n"
+      "    let dz = select(0u, 1u, axis == 2u);\n"
+      "    let sxR = sxL + dx; let syR = syL + dy; let szR = szL + dz;\n"
+      "    let iL  = cpde_apron_idx(sxL, syL, szL);\n"
+      "    let iR  = cpde_apron_idx(sxR, syR, szR);\n"
+      "    if (smem_sol[iL] != 0u || smem_sol[iR] != 0u) { return 0.0; }\n"
+      "    let b   = ch * CPDE_AVOX;\n"
+      "    let iL0 = cpde_apron_idx(sxL - dx, syL - dy, szL - dz);\n"
+      "    let iR1 = cpde_apron_idx(sxR + dx, syR + dy, szR + dz);\n"
+      "    let aL  = clamp(smem_u[b + iL], 0.0, 1.0);\n"
+      "    let aR  = clamp(smem_u[b + iR], 0.0, 1.0);\n"
+      "    let vf  = 0.5 * (vL + vR);\n"
+      "    var a_adv: f32 = 0.0;\n"
+      "    if (vf >= 0.0) {\n"
+      "        let sL = select(cpde_mc_lim(aL - clamp(smem_u[b + iL0], 0.0, 1.0), aR - aL), 0.0, smem_sol[iL0] != 0u);\n"
+      "        a_adv  = clamp(aL + 0.5 * sL, 0.0, 1.0);\n"
+      "    } else {\n"
+      "        let sR = select(cpde_mc_lim(aR - aL, clamp(smem_u[b + iR1], 0.0, 1.0) - aR), 0.0, smem_sol[iR1] != 0u);\n"
+      "        a_adv  = clamp(aR - 0.5 * sR, 0.0, 1.0);\n"
+      "    }\n"
+      "    let f_adv = vf * a_adv;\n"
+      "    let cf    = max(0.0, 0.5 * (cL + cR));\n"
+      "    let vabs  = abs(vf);\n"
+      "    if (cf <= 1.0e-12 || vabs <= 1.0e-12) { return f_adv; }\n"
+      "    let t1x = select(1u, 0u, axis == 0u); let t1y = select(0u, 1u, axis == 0u); let t1z = 0u;\n"
+      "    let t2x = 0u; let t2y = select(0u, 1u, axis == 2u); let t2z = select(1u, 0u, axis == 2u);\n"
+      "    let aLp1 = cpde_wgsl_vof_clamped(b, cpde_apron_idx(sxL + t1x, syL + t1y, szL + t1z), aL);\n"
+      "    let aLm1 = cpde_wgsl_vof_clamped(b, cpde_apron_idx(sxL - t1x, syL - t1y, szL - t1z), aL);\n"
+      "    let aRp1 = cpde_wgsl_vof_clamped(b, cpde_apron_idx(sxR + t1x, syR + t1y, szR + t1z), aR);\n"
+      "    let aRm1 = cpde_wgsl_vof_clamped(b, cpde_apron_idx(sxR - t1x, syR - t1y, szR - t1z), aR);\n"
+      "    let aLp2 = cpde_wgsl_vof_clamped(b, cpde_apron_idx(sxL + t2x, syL + t2y, szL + t2z), aL);\n"
+      "    let aLm2 = cpde_wgsl_vof_clamped(b, cpde_apron_idx(sxL - t2x, syL - t2y, szL - t2z), aL);\n"
+      "    let aRp2 = cpde_wgsl_vof_clamped(b, cpde_apron_idx(sxR + t2x, syR + t2y, szR + t2z), aR);\n"
+      "    let aRm2 = cpde_wgsl_vof_clamped(b, cpde_apron_idx(sxR - t2x, syR - t2y, szR - t2z), aR);\n"
+      "    let gd   = aR - aL;\n"
+      "    let gt1  = 0.25 * ((aLp1 - aLm1) + (aRp1 - aRm1));\n"
+      "    let gt2  = 0.25 * ((aLp2 - aLm2) + (aRp2 - aRm2));\n"
+      "    let nd   = gd / sqrt(gd * gd + gt1 * gt1 + gt2 * gt2 + 1.0e-10);\n"
+      "    let da   = select(aR * (1.0 - aL), aL * (1.0 - aR), nd >= 0.0);\n"
+      "    return f_adv + (cf * vabs * da) * nd;\n"
+      "}\n\n"
+      "fn cpde_wgsl_eikonal_solve(ch: u32, sx: u32, sy: u32, sz: u32, cell_h: f32, cost_val: f32, allow_sol: bool) -> f32 {\n"
+      "    let ic = cpde_apron_idx(sx, sy, sz);\n"
+      "    if (!allow_sol && smem_sol[ic] != 0u) { return 0.0; }\n"
+      "    let b  = ch * CPDE_AVOX;\n"
+      "    let uc = smem_u[b + ic];\n"
+      "    if (cpde_lut_is_dirichlet(i32(smem_mat[ic]))) { return uc; }\n"
+      "    let inf_v: f32 = 1.0e10;\n"
+      "    let ixp = cpde_apron_idx(sx + 1u, sy, sz); let ixm = cpde_apron_idx(sx - 1u, sy, sz);\n"
+      "    let iyp = cpde_apron_idx(sx, sy + 1u, sz); let iym = cpde_apron_idx(sx, sy - 1u, sz);\n"
+      "    let izp = cpde_apron_idx(sx, sy, sz + 1u); let izm = cpde_apron_idx(sx, sy, sz - 1u);\n"
+      "    let txp = select(inf_v, smem_u[b + ixp], allow_sol || smem_sol[ixp] == 0u);\n"
+      "    let txm = select(inf_v, smem_u[b + ixm], allow_sol || smem_sol[ixm] == 0u);\n"
+      "    let typ = select(inf_v, smem_u[b + iyp], allow_sol || smem_sol[iyp] == 0u);\n"
+      "    let tym = select(inf_v, smem_u[b + iym], allow_sol || smem_sol[iym] == 0u);\n"
+      "    let tzp = select(inf_v, smem_u[b + izp], allow_sol || smem_sol[izp] == 0u);\n"
+      "    let tzm = select(inf_v, smem_u[b + izm], allow_sol || smem_sol[izm] == 0u);\n"
+      "    let ax = min(txp, txm); let ay = min(typ, tym); let az = min(tzp, tzm);\n"
+      "    let s0 = min(ax, ay); let s1 = max(ax, ay);\n"
+      "    let a1 = min(s0, az); let t1 = max(s0, az);\n"
+      "    let a2 = min(s1, t1); let a3 = max(s1, t1);\n"
+      "    if (a1 >= 0.5e10) { return uc; }\n"
+      "    let w = max(1.0e-6, cost_val) * cell_h;\n"
+      "    var t = a1 + w;\n"
+      "    if (t > a2) {\n"
+      "        let d2 = 2.0 * w * w - (a2 - a1) * (a2 - a1);\n"
+      "        t = 0.5 * (a1 + a2 + sqrt(max(0.0, d2)));\n"
+      "        if (t > a3) {\n"
+      "            let d12 = a1 - a2; let d23 = a2 - a3; let d31 = a3 - a1;\n"
+      "            let d3  = 3.0 * w * w - (d12 * d12 + d23 * d23 + d31 * d31);\n"
+      "            if (d3 >= 0.0) { t = (a1 + a2 + a3 + sqrt(d3)) * (1.0 / 3.0); }\n"
+      "        }\n"
+      "    }\n"
+      "    return min(uc, t);\n"
+      "}\n\n"
       "@compute @workgroup_size(4, 4, 4)\n"
       "fn cs_main(\n"
       "    @builtin(local_invocation_id) lid: vec3<u32>,\n"
@@ -1378,8 +1532,8 @@
       "    if (wid.x < n_active) {\n"
       "        my_bi = cpde_nav[act_off + wid.x];\n"
       "        my_sl = cpde_nav[my_bi];\n"
-      "        if (my_sl != 0u && (my_sl & CPDE_FOLD_BIT) == 0u) {\n"
-      "            my_pid = my_sl & CPDE_PAYLOAD30;\n"
+      "        if (my_sl != 0u && (my_sl & CBLAS_FOLD_BIT) == 0u) {\n"
+      "            my_pid = my_sl & CBLAS_PAYLOAD30;\n"
       "            valid_brick = true;\n"
       "        }\n"
       "    }\n\n"
@@ -1419,12 +1573,12 @@
       "                let vz = select(vzr, cpde_wrap_coord(vzr, gvox), wall_mode == 0);\n"
       "                let nbx = u32(vx >> 2); let nby = u32(vy >> 2); let nbz = u32(vz >> 2);\n"
       "                let nlx = u32(vx & 3);  let nly = u32(vy & 3);  let nlz = u32(vz & 3);\n"
-      "                let nbit = (nlz << 4u) | (nly << 2u) | nlx;\n"
+      "                let nbit = cblas_child_bit(nlx, nly, nlz);\n"
       "                let nbi  = (nbz * bdim + nby) * bdim + nbx;\n"
       "                let nsl  = cpde_nav[nbi];\n"
       "                if (nsl != 0u) {\n"
-      "                    if ((nsl & CPDE_FOLD_BIT) != 0u) {\n"
-      "                        let pay  = nsl & CPDE_PAYLOAD30;\n"
+      "                    if ((nsl & CBLAS_FOLD_BIT) != 0u) {\n"
+      "                        let pay  = nsl & CBLAS_PAYLOAD30;\n"
       "                        let ftag = pay & 0x3FFF0000u;\n"
       "                        if (ftag == CPDE_SOLID_FOLD_TAG) {\n"
       "                            sol_v = 1u;\n"
@@ -1445,7 +1599,7 @@
       "                            smem_u[aidx] = f32(pay & 0xFFFFu) * (1.0 / 256.0);\n"
       "                        }\n"
       "                    } else {\n"
-      "                        let npid = nsl & CPDE_PAYLOAD30;\n"
+      "                        let npid = nsl & CBLAS_PAYLOAD30;\n"
       "                        let sw   = cpde_nav[hdr_off + npid * 8u + 2u + (nbit >> 5u)];\n"
       "                        let is_s = ((sw >> (nbit & 31u)) & 1u) != 0u;\n"
       "                        let mw   = cpde_nav[mat_off + npid * 16u + (nbit >> 2u)];\n"
@@ -1474,6 +1628,7 @@
       "    // 2. Per-voxel PDE update (0 early returns above reduction barrier!)\n"
       "    var my_dil:  u32 = 0u;\n"
       "    var my_peak: f32 = 0.0;\n"
+      "    var my_cfl:  f32 = 0.0;\n"
       "    if (valid_brick) {\n"
       "        let _sx: u32  = lid.x + u32(CPDE_HALO);\n"
       "        let _sy: u32  = lid.y + u32(CPDE_HALO);\n"
@@ -1483,23 +1638,28 @@
       "        let _sbase: u32 = my_pid * " (str stride) "u;\n"
       upd-w
       "    }\n\n"
-      "    // 3. Workgroup parallel reduction of 27-bit dilation mask & brick peak!\n"
+      "    // 3. Workgroup parallel reduction of 27-bit dilation mask, brick peak, & CFL speed (reusing smem_u[0..63])!\n"
+      "    workgroupBarrier();\n"
       "    smem_dil[tid]  = my_dil;\n"
       "    smem_peak[tid] = my_peak;\n"
+      "    smem_u[tid]    = my_cfl;\n"
       "    workgroupBarrier();\n"
-      "    if (tid < 32u) { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 32u]; smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 32u]); }\n"
+      "    if (tid < 32u) { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 32u]; smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 32u]); smem_u[tid] = max(smem_u[tid], smem_u[tid + 32u]); }\n"
       "    workgroupBarrier();\n"
-      "    if (tid < 16u) { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 16u]; smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 16u]); }\n"
+      "    if (tid < 16u) { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 16u]; smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 16u]); smem_u[tid] = max(smem_u[tid], smem_u[tid + 16u]); }\n"
       "    workgroupBarrier();\n"
-      "    if (tid < 8u)  { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 8u];  smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 8u]); }\n"
+      "    if (tid < 8u)  { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 8u];  smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 8u]);  smem_u[tid] = max(smem_u[tid], smem_u[tid + 8u]); }\n"
       "    workgroupBarrier();\n"
-      "    if (tid < 4u)  { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 4u];  smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 4u]); }\n"
+      "    if (tid < 4u)  { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 4u];  smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 4u]);  smem_u[tid] = max(smem_u[tid], smem_u[tid + 4u]); }\n"
       "    workgroupBarrier();\n"
-      "    if (tid < 2u)  { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 2u];  smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 2u]); }\n"
+      "    if (tid < 2u)  { smem_dil[tid] = smem_dil[tid] | smem_dil[tid + 2u];  smem_peak[tid] = max(smem_peak[tid], smem_peak[tid + 2u]);  smem_u[tid] = max(smem_u[tid], smem_u[tid + 2u]); }\n"
       "    workgroupBarrier();\n"
       "    if (tid == 0u && wid.x < n_active) {\n"
-      "        cpde_meta[wid.x * 2u + 0u] = bitcast<f32>(smem_dil[0] | smem_dil[1]);\n"
-      "        cpde_meta[wid.x * 2u + 1u] = max(smem_peak[0], smem_peak[1]);\n"
+      "        if (_rk_blend >= 0.0) {\n"
+      "            cpde_meta[wid.x * 2u + 0u] = bitcast<f32>(smem_dil[0] | smem_dil[1]);\n"
+      "            cpde_meta[wid.x * 2u + 1u] = max(smem_peak[0], smem_peak[1]);\n"
+      "        }\n"
+      "        cpde_meta[pool_cap * 2u + wid.x] = max(smem_u[0], smem_u[1]);\n"
       "    }\n"
       "}\n"
     ])))
@@ -1507,6 +1667,21 @@
 ;; -----------------------------------------------------------------------------
 ;; 6. Public `(defpde Name [spec ...] stmts ...)` & `(defpipeline ...)` Macros!
 ;; -----------------------------------------------------------------------------
+
+(hidden cpde-mk-kern-call)
+(defndynamic cpde-mk-kern-call [c-fn-sym s-expr d-expr dt-expr blend-expr dil-expr pk-expr cfl-expr]
+  (list c-fn-sym
+    '(cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+    '(cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+    s-expr d-expr
+    '(cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+    '(cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+    '(cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+    '(cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+    'bd 'wm '(cinterop-i32-arr-ptr &act) 'na
+    'h dt-expr 'weps 'feps blend-expr
+    '(cinterop-f64-arr-ptr params-arr)
+    dil-expr pk-expr cfl-expr))
 
 (hidden cpde-expand-defpde)
 (defndynamic cpde-expand-defpde [solver-name spec stmts]
@@ -1519,116 +1694,379 @@
         integ-mode   (cpde-spec-lookup ':integrator spec-list ':euler)
         is-f16       (= storage-mode ':f16)
         is-rk2       (= integ-mode ':rk2)
+        is-rk3       (= integ-mode ':rk3)
+        rk-stages    (if is-rk3 3 (if is-rk2 2 (if (= integ-mode ':euler) 1 0)))
         halo2?       (cpde-tree-needs-halo2? stmts-list)
         n-ch         (length chans)
         n-par        (length params)]
-    (if (or (< n-ch 1) (> n-ch 8))
-      (macro-error "defpde requires between 1 and 8 :channels")
-      (let [solid-mask (cpde-build-solid-mask solid-chs chans)
-            c-body     (cpde-build-c-body chans params stmts-list is-f16 halo2? solid-mask)
-            wgsl-src   (cpde-build-wgsl solver-name chans params stmts-list is-f16 halo2? solid-mask)
-            c-fn-sym   (Symbol.concat ['cpde-kern- solver-name])
-            c-sig      (if is-f16
-                         '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Float)
-                               (Ptr Float) (Ptr Float)
-                               Int Int (Ptr Int) Int Double Double Double Double Double (Ptr Double)
-                               (Ptr Int) (Ptr Double)] ())
-                         '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Float)
-                               (Ptr Float) (Ptr Float)
-                               Int Int (Ptr Int) Int Double Double Double Double Double (Ptr Double)
-                               (Ptr Int) (Ptr Double)] ()))
-            c-decl     (if is-f16
-                         "void $NAME(uint32_t* dir, uint32_t* headers, uint32_t* src_h, uint32_t* dst_h, uint8_t* mat_pool, float* mat_lut, float* fold_pal, float* solid_amb, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double* params, int* out_dil, double* out_peaks)"
-                         "void $NAME(uint32_t* dir, uint32_t* headers, float* src_f, float* dst_f, uint8_t* mat_pool, float* mat_lut, float* fold_pal, float* solid_amb, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double* params, int* out_dil, double* out_peaks)")
-            src-expr   (if is-f16
-                         '(cslab-arr-ptr (PdeGrid.src-f16 g))
-                         '(cpde-flt-arr-ptr (PdeGrid.src-buf g)))
-            dst-expr   (if is-f16
-                         '(cslab-arr-ptr (PdeGrid.dst-f16 g))
-                         '(cpde-flt-arr-ptr (PdeGrid.dst-buf g)))
-            pre-step   (if is-f16 '(PdeGrid.pack-to-f16! g) '())
-            pst-step   (if is-f16 '(PdeGrid.unpack-from-f16! g) '())
-            call-s0    (list c-fn-sym
-                         '(cslab-arr-ptr (PyramidBlas64.dir blas))
-                         '(cslab-arr-ptr (PyramidBlas64.headers blas))
-                         src-expr dst-expr
-                         '(cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-                         '(cpde-flt-arr-ptr (PdeGrid.mat-lut g))
-                         '(cpde-flt-arr-ptr (PdeGrid.fold-pal g))
-                         '(cpde-flt-arr-ptr (PdeGrid.solid-ambient g))
-                         'bd 'wm '(cblas-int-arr-ptr &act) 'na
-                         'h 'dt 'weps 'feps 0.0
-                         '(cblas-dbl-arr-ptr params-arr)
-                         '(cblas-int-arr-ptr &dil)
-                         '(cblas-dbl-arr-ptr &peaks))
-            call-s1    (list c-fn-sym
-                         '(cslab-arr-ptr (PyramidBlas64.dir blas))
-                         '(cslab-arr-ptr (PyramidBlas64.headers blas))
-                         src-expr dst-expr
-                         '(cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-                         '(cpde-flt-arr-ptr (PdeGrid.mat-lut g))
-                         '(cpde-flt-arr-ptr (PdeGrid.fold-pal g))
-                         '(cpde-flt-arr-ptr (PdeGrid.solid-ambient g))
-                         'bd 'wm '(cblas-int-arr-ptr &act) 'na
-                         'h 'dt 'weps 'feps 0.5
-                         '(cblas-dbl-arr-ptr params-arr)
-                         '(cblas-int-arr-ptr &dil)
-                         '(cblas-dbl-arr-ptr &peaks))
-            sub-body   (if is-rk2
-                         (list 'do
-                           call-s0
-                           '(PdeGrid.flip-ping! g)
-                           call-s1
-                           '(PdeGrid.flip-ping! g)
-                           '(PdeGrid.apply-lifecycle! g &act &dil &peaks))
-                         (list 'do
-                           call-s0
-                           '(PdeGrid.flip-ping! g)
-                           '(PdeGrid.apply-lifecycle! g &act &dil &peaks)))]
-        (list 'do
-          (list 'deftemplate c-fn-sym c-sig c-decl c-body)
-          (list 'defmodule solver-name
-            (list 'defn 'channel-count      (array) n-ch)
-            (list 'defn 'param-count        (array) n-par)
-            (list 'defn 'solid-channel-mask (array) solid-mask)
-            (list 'defn 'bind-grid!         (array 'g) (list 'PdeGrid.set-solid-channels-mask! 'g solid-mask))
-            (list 'defn 'f16?               (array) is-f16)
-            (list 'defn 'rk2?               (array) is-rk2)
-            (list 'defn 'apron-dim          (array) (if halo2? 8 6))
-            (list 'defn 'c-source           (array) (list 'String.copy c-body))
-            (list 'defn 'wgsl               (array) (list 'String.copy wgsl-src))
-            '(defn cfl-substeps [g c-max total-dt]
-               (let [h   @(PdeGrid.cell-h g)
-                     cfl (* 0.38 h)
-                     req (if (<= c-max 0.000001)
-                           1
-                           (Double.to-int (Double.ceil (/ (* total-dt c-max) cfl))))]
-                 (if (> req 1) req 1)))
-            (list 'defn 'step-cpu! (array 'g 'params-arr 'dt 'substeps)
-              (list 'when (list '>= (list 'Array.length 'params-arr) n-par)
-                (list 'let (array 'blas  '(PdeGrid.blas g)
-                                  'bd    '@(PyramidBlas64.bdim blas)
-                                  'wm    '@(PdeGrid.wall-mode g)
-                                  'h     '@(PdeGrid.cell-h g)
-                                  'weps  '@(PdeGrid.wake-eps g)
-                                  'feps  '@(PdeGrid.fold-eps g)
-                                  'steps '(if (> substeps 1) substeps 1))
-                  (list 'do
-                    (list 'PdeGrid.set-solid-channels-mask! 'g solid-mask)
-                    pre-step
-                    (list 'for (array 's 0 'steps)
+    (if (= rk-stages 0)
+      (macro-error "defpde :integrator must be :euler, :rk2, or :rk3")
+      (if (or (< n-ch 1) (> n-ch 8))
+        (macro-error "defpde requires between 1 and 8 :channels")
+        (let [solid-mask (cpde-build-solid-mask solid-chs chans)
+              c-body     (cpde-build-c-body chans params stmts-list is-f16 halo2? solid-mask)
+              wgsl-src   (cpde-build-wgsl solver-name chans params stmts-list is-f16 halo2? solid-mask)
+              c-fn-sym   (Symbol.concat ['cpde-kern- solver-name])
+              c-sig      (if is-f16
+                           '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Float)
+                                 (Ptr Float) (Ptr Float)
+                                 Int Int (Ptr Int) Int Double Double Double Double Double (Ptr Double)
+                                 (Ptr Int) (Ptr Double) (Ptr Double)] ())
+                           '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Float)
+                                 (Ptr Float) (Ptr Float)
+                                 Int Int (Ptr Int) Int Double Double Double Double Double (Ptr Double)
+                                 (Ptr Int) (Ptr Double) (Ptr Double)] ()))
+              c-decl     (if is-f16
+                           "void $NAME(uint32_t* dir, uint32_t* headers, uint32_t* src_h, uint32_t* dst_h, uint8_t* mat_pool, float* mat_lut, float* fold_pal, float* solid_amb, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)"
+                           "void $NAME(uint32_t* dir, uint32_t* headers, float* src_f, float* dst_f, uint8_t* mat_pool, float* mat_lut, float* fold_pal, float* solid_amb, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)")
+              src-expr   (if is-f16
+                           '(cinterop-u32-arr-ptr (PdeGrid.src-f16 g))
+                           '(cinterop-f32-arr-ptr (PdeGrid.src-buf g)))
+              dst-expr   (if is-f16
+                           '(cinterop-u32-arr-ptr (PdeGrid.dst-f16 g))
+                           '(cinterop-f32-arr-ptr (PdeGrid.dst-buf g)))
+              rk-expr    (if is-f16
+                           '(cinterop-u32-arr-ptr (PdeGrid.rk-f16 g))
+                           '(cinterop-f32-arr-ptr (PdeGrid.rk-buf g)))
+              rk-snap    (if is-f16 '(PdeGrid.snapshot-rk3-f16! g) '(PdeGrid.snapshot-rk3-f32! g))
+              pre-step   (if is-f16 '(PdeGrid.pack-to-f16! g) '())
+              pst-step   (if is-f16 '(PdeGrid.unpack-from-f16! g) '())
+              dil-ptr    '(cinterop-i32-arr-ptr &dil)
+              pk-ptr     '(cinterop-f64-arr-ptr &peaks)
+              cfl-ptr    '(cinterop-f64-ref-ptr &mcfl)
+              call-probe (cpde-mk-kern-call c-fn-sym src-expr dst-expr 0.0 -1.0
+                           '(cinterop-i32-arr-ptr &empty-i) '(cinterop-f64-arr-ptr &empty-d) cfl-ptr)
+              call-s0    (cpde-mk-kern-call c-fn-sym src-expr dst-expr 'dt 0.0  dil-ptr pk-ptr cfl-ptr)
+              call-s1    (cpde-mk-kern-call c-fn-sym src-expr dst-expr 'dt 0.5  dil-ptr pk-ptr cfl-ptr)
+              call-r3-1  (cpde-mk-kern-call c-fn-sym dst-expr rk-expr  'dt 0.25 dil-ptr pk-ptr cfl-ptr)
+              call-r3-2  (cpde-mk-kern-call c-fn-sym rk-expr  src-expr 'dt 0.6666666666666666 dil-ptr pk-ptr cfl-ptr)
+              sub-body   (if is-rk3
+                           (list 'do
+                             rk-snap
+                             call-s0
+                             '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                             call-r3-1
+                             '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                             call-r3-2
+                             '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                             '(PdeGrid.apply-lifecycle! g &act &dil &peaks))
+                           (if is-rk2
+                             (list 'do
+                               call-s0
+                               '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                               '(PdeGrid.flip-ping! g)
+                               call-s1
+                               '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                               '(PdeGrid.flip-ping! g)
+                               '(PdeGrid.apply-lifecycle! g &act &dil &peaks))
+                             (list 'do
+                               call-s0
+                               '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                               '(PdeGrid.flip-ping! g)
+                               '(PdeGrid.apply-lifecycle! g &act &dil &peaks))))]
+          (list 'do
+            (list 'deftemplate c-fn-sym c-sig c-decl c-body)
+            (list 'defmodule solver-name
+              (list 'defn 'channel-count      (array) n-ch)
+              (list 'defn 'param-count        (array) n-par)
+              (list 'defn 'solid-channel-mask (array) solid-mask)
+              (list 'defn 'bind-grid!         (array 'g) (list 'PdeGrid.set-solid-channels-mask! 'g solid-mask))
+              (list 'defn 'f16?               (array) is-f16)
+              (list 'defn 'rk2?               (array) is-rk2)
+              (list 'defn 'rk3?               (array) is-rk3)
+              (list 'defn 'rk-stages          (array) rk-stages)
+              (list 'defn 'apron-dim          (array) (if halo2? 8 6))
+              (list 'defn 'c-source           (array) (list 'String.copy c-body))
+              (list 'defn 'wgsl               (array) (list 'String.copy wgsl-src))
+              '(defn cfl-substeps [g c-max total-dt]
+                 (let [h   @(PdeGrid.cell-h g)
+                       cfl (* 0.38 h)
+                       req (if (<= c-max 0.000001)
+                             1
+                             (Double.to-int (Double.ceil (/ (* total-dt c-max) cfl))))]
+                   (if (> req 1) req 1)))
+              (list 'defn 'max-cfl-speed (array 'g 'params-arr)
+                (list 'if (list '< (list 'Array.length 'params-arr) n-par)
+                  0.0
+                  (list 'let (array 'blas    '(PdeGrid.blas g)
+                                    'act     '(PyramidBlas64.compact-active-bricks blas)
+                                    'na      '(Array.length &act))
+                    (list 'if '(<= na 0)
+                      0.0
+                      (list 'let (array 'bd      '@(PyramidBlas64.bdim blas)
+                                        'wm      '@(PdeGrid.wall-mode g)
+                                        'h       '@(PdeGrid.cell-h g)
+                                        'weps    '@(PdeGrid.wake-eps g)
+                                        'feps    '@(PdeGrid.fold-eps g)
+                                        'empty-i '(the (Array Int) [])
+                                        'empty-d '(the (Array Double) [])
+                                        'mcfl    0.0)
+                        (list 'do
+                          (list 'PdeGrid.set-solid-channels-mask! 'g solid-mask)
+                          pre-step
+                          call-probe
+                          'mcfl))))))
+              (list 'defn 'step-cpu! (array 'g 'params-arr 'dt 'substeps)
+                (list 'when (list '>= (list 'Array.length 'params-arr) n-par)
+                  (list 'let (array 'blas  '(PdeGrid.blas g)
+                                    'bd    '@(PyramidBlas64.bdim blas)
+                                    'wm    '@(PdeGrid.wall-mode g)
+                                    'h     '@(PdeGrid.cell-h g)
+                                    'weps  '@(PdeGrid.wake-eps g)
+                                    'feps  '@(PdeGrid.fold-eps g)
+                                    'steps '(if (> substeps 1) substeps 1))
+                    (list 'do
+                      (list 'PdeGrid.set-solid-channels-mask! 'g solid-mask)
+                      pre-step
+                      (list 'for (array 's 0 'steps)
+                        (list 'let (array 'act      '(PyramidBlas64.compact-active-bricks blas)
+                                          'na       '(Array.length &act))
+                          (list 'when '(> na 0)
+                            (list 'let (array 'dil      '(Array.replicate na &0)
+                                              'peaks    '(Array.replicate na &0.0)
+                                              'mcfl     0.0
+                                              'step-cfl 0.0)
+                              sub-body))))
+                      pst-step))))
+              (list 'defn 'step-cfl-cpu! (array 'g 'params-arr 'total-dt 'cfl-number 'max-substeps)
+                (list 'if (list 'or '(<= total-dt 0.0) (list '< (list 'Array.length 'params-arr) n-par))
+                  0
+                  (list 'let (array 'blas    '(PdeGrid.blas g)
+                                    'bd      '@(PyramidBlas64.bdim blas)
+                                    'wm      '@(PdeGrid.wall-mode g)
+                                    'h       '@(PdeGrid.cell-h g)
+                                    'weps    '@(PdeGrid.wake-eps g)
+                                    'feps    '@(PdeGrid.fold-eps g)
+                                    'cfl-lim '(if (> cfl-number 0.01) cfl-number 0.38)
+                                    'max-sub '(if (> max-substeps 1) max-substeps 1)
+                                    'empty-i '(the (Array Int) [])
+                                    'empty-d '(the (Array Double) [])
+                                    'mcfl    0.0
+                                    's-max   0.0
+                                    't-rem   'total-dt
+                                    'taken   0)
+                    (list 'do
+                      (list 'PdeGrid.set-solid-channels-mask! 'g solid-mask)
+                      pre-step
                       (list 'let (array 'act '(PyramidBlas64.compact-active-bricks blas)
                                         'na  '(Array.length &act))
                         (list 'when '(> na 0)
-                          (list 'let (array 'dil   '(Array.replicate na &0)
-                                            'peaks '(Array.replicate na &0.0))
-                            sub-body))))
-                    pst-step))))))))))
+                          (list 'do call-probe '(set! s-max mcfl))))
+                      (list 'while '(and (> t-rem (* 0.0000001 total-dt)) (< taken max-sub))
+                        (list 'let (array 'act '(PyramidBlas64.compact-active-bricks blas)
+                                          'na  '(Array.length &act))
+                          (list 'if '(<= na 0)
+                            '(set! t-rem 0.0)
+                            (list 'let (array 'rem-b   '(- max-sub taken)
+                                              'dt-safe '(if (> s-max 0.000001) (/ (* cfl-lim h) s-max) t-rem)
+                                              'n-need  '(Double.ceil (/ t-rem (max 0.000000000001 dt-safe)))
+                                              'dt      '(if (<= n-need (Double.from-int rem-b))
+                                                          (/ t-rem (max 1.0 n-need))
+                                                          (min t-rem dt-safe))
+                                              'dil      '(Array.replicate na &0)
+                                              'peaks    '(Array.replicate na &0.0)
+                                              'step-cfl 0.0)
+                              (list 'do
+                                sub-body
+                                '(set! s-max step-cfl)
+                                '(set! t-rem (- t-rem dt))
+                                '(set! taken (+ taken 1)))))))
+                      pst-step
+                      'taken)))))))))))
 
 (defmacro defpde [solver-name spec :rest stmts]
   (cpde-expand-defpde solver-name spec stmts))
 
-(defmacro defpipeline [pipe-name args :rest stages]
-  (list 'defmodule pipe-name
-    (list 'defn 'step! args
-      (cons 'do (cpde-to-list stages)))))
+;; Overridden to `true` by `pde_wgpu.carp` when WebGPU compute is loaded!
+(hidden cpde-wgpu-enabled?)
+(defndynamic cpde-wgpu-enabled? [] false)
+
+(hidden cpde-pipe-ch)
+(defndynamic cpde-pipe-ch [arg chans op-name]
+  (if (number? arg)
+    arg
+    (if (or (= arg 'none) (= arg ':none))
+      -1
+      (if (and (list? arg) (and (= (length arg) 2) (and (= (car arg) '-) (number? (cadr arg)))))
+        (- 0 (cadr arg))
+        (if (symbol? arg)
+          (let [ci (cpde-index-of arg chans)]
+            (if (< ci 0)
+              (macro-error (Dynamic.String.concat ["defpipeline " op-name " unknown channel: " (str arg)]))
+              ci))
+          (macro-error (Dynamic.String.concat ["defpipeline " op-name " expected channel name, integer, or :none, got: " (str arg)])))))))
+
+(hidden cpde-emit-pipe-stage)
+(defndynamic cpde-emit-pipe-stage [st chans solver target]
+  (if (not (list? st))
+    (macro-error (Dynamic.String.concat ["defpipeline stage must be a list, got: " (str st)]))
+    (let [hd   (car st)
+          args (cdr st)]
+      (cond
+        (= hd 'step-pde!)
+          (let [sub (car args)]
+            (if (= target 'cpu)
+              (list (Symbol.prefix solver 'step-cpu!) 'g 'params-arr 'dt sub)
+              (list 'PdeGpuSession.step-resident-burst! 'ctx 'sess 'g 'params-arr 'dt sub)))
+
+        (= hd 'step-pde-noblock!)
+          (let [sub (car args)]
+            (if (= target 'cpu)
+              (list (Symbol.prefix solver 'step-cpu!) 'g 'params-arr 'dt sub)
+              (list 'PdeGpuSession.step-resident-noblock! 'ctx 'sess 'g 'params-arr 'dt sub)))
+
+        (= hd 'sync-lifecycle!)
+          (if (= target 'cpu)
+            '(ignore 0)
+            '(PdeGpuSession.sync-lifecycle-from-gpu! ctx sess g))
+
+        (= hd 'step-cfl!)
+          (let [cfl-n (car args)
+                msub  (cadr args)]
+            (if (= target 'cpu)
+              (list 'ignore (list (Symbol.prefix solver 'step-cfl-cpu!) 'g 'params-arr 'dt cfl-n msub))
+              (list 'ignore (list 'PdeGpuSession.step-cfl-resident! 'ctx 'sess 'g 'params-arr 'dt cfl-n msub))))
+
+        (= hd 'solve-helmholtz-mg!)
+          (let [phi-i (cpde-pipe-ch (car args)   chans "solve-helmholtz-mg!")
+                rhs-i (cpde-pipe-ch (cadr args)  chans "solve-helmholtz-mg!")
+                tmp-i (cpde-pipe-ch (caddr args) chans "solve-helmholtz-mg!")
+                lmode (cadddr args)
+                rest4 (cdddr (cdr args))
+                alpha (car rest4)
+                csc   (cadr rest4)
+                vcyc  (caddr rest4)
+                swps  (cadddr rest4)
+                om    (car (cdddr (cdr rest4)))]
+            (if (= target 'cpu)
+              (list 'ignore (list 'PdeGrid.solve-helmholtz-pcg! 'g phi-i rhs-i tmp-i lmode alpha csc (list '* vcyc (list '+ swps 6)) 0.0001))
+              (list 'ignore (list 'PdeGpuSession.solve-helmholtz-mg-resident! 'ctx 'sess 'g phi-i rhs-i tmp-i lmode alpha csc vcyc swps om))))
+
+        (= hd 'solve-poisson-mg!)
+          (let [phi-i (cpde-pipe-ch (car args)   chans "solve-poisson-mg!")
+                rhs-i (cpde-pipe-ch (cadr args)  chans "solve-poisson-mg!")
+                tmp-i (cpde-pipe-ch (caddr args) chans "solve-poisson-mg!")
+                usig  (cadddr args)
+                rest4 (cdddr (cdr args))
+                vcyc  (car rest4)
+                swps  (cadr rest4)
+                om    (caddr rest4)]
+            (if (= target 'cpu)
+              (list 'ignore (list 'PdeGrid.solve-poisson-pcg! 'g phi-i rhs-i tmp-i usig (list '* vcyc (list '+ swps 6)) 0.0001))
+              (list 'ignore (list 'PdeGpuSession.solve-poisson-mg-resident! 'ctx 'sess 'g phi-i rhs-i tmp-i usig vcyc swps om))))
+
+        (= hd 'project-incompressible-mg!)
+          (let [vx-i  (cpde-pipe-ch (car args)   chans "project-incompressible-mg!")
+                vy-i  (cpde-pipe-ch (cadr args)  chans "project-incompressible-mg!")
+                vz-i  (cpde-pipe-ch (caddr args) chans "project-incompressible-mg!")
+                p-i   (cpde-pipe-ch (cadddr args) chans "project-incompressible-mg!")
+                rest4 (cdddr (cdr args))
+                div-i (cpde-pipe-ch (car rest4) chans "project-incompressible-mg!")
+                vcyc  (cadr rest4)
+                swps  (caddr rest4)]
+            (if (= target 'cpu)
+              (list 'ignore (list 'PdeGrid.project-incompressible-pcg! 'g vx-i vy-i vz-i p-i div-i 'dt (list '* vcyc (list '+ swps 6)) 0.0002))
+              (list 'ignore (list 'PdeGpuSession.project-incompressible-mg-resident! 'ctx 'sess 'g vx-i vy-i vz-i p-i div-i 'dt vcyc swps))))
+
+        (= hd 'recenter-ale!)
+          (let [m-i (cpde-pipe-ch (car args) chans "recenter-ale!")
+                db  (cadr args)]
+            (if (= target 'cpu)
+              (list 'ignore (list 'PdeGrid.recenter-ale! 'g m-i db))
+              (list 'ignore (list 'PdeGpuSession.recenter-ale-resident! 'ctx 'sess 'g m-i db))))
+
+        (= hd 'far-field-poisson!)
+          (let [src-i (cpde-pipe-ch (car args)    chans "far-field-poisson!")
+                phi-i (cpde-pipe-ch (cadr args)   chans "far-field-poisson!")
+                fx-i  (cpde-pipe-ch (caddr args)  chans "far-field-poisson!")
+                fy-i  (cpde-pipe-ch (cadddr args) chans "far-field-poisson!")
+                rest4 (cdddr (cdr args))
+                fz-i  (cpde-pipe-ch (car rest4)   chans "far-field-poisson!")
+                coup  (cadr rest4)
+                theta (caddr rest4)
+                fcall (list 'ignore (list 'PdeMultiscale.solve-open-poisson-fmm! 'g src-i phi-i fx-i fy-i fz-i coup theta))]
+            (if (= target 'cpu)
+              fcall
+              (list 'do
+                '(PdeGpuSession.download-fields! ctx sess g)
+                fcall
+                '(PdeGpuSession.upload-fields! ctx sess g))))
+
+        (= hd 'far-field-biot-savart!)
+          (let [jx-i  (cpde-pipe-ch (car args)    chans "far-field-biot-savart!")
+                jy-i  (cpde-pipe-ch (cadr args)   chans "far-field-biot-savart!")
+                jz-i  (cpde-pipe-ch (caddr args)  chans "far-field-biot-savart!")
+                bx-i  (cpde-pipe-ch (cadddr args) chans "far-field-biot-savart!")
+                rest4 (cdddr (cdr args))
+                by-i  (cpde-pipe-ch (car rest4)   chans "far-field-biot-savart!")
+                bz-i  (cpde-pipe-ch (cadr rest4)  chans "far-field-biot-savart!")
+                coup  (caddr rest4)
+                theta (cadddr rest4)
+                fcall (list 'ignore (list 'PdeMultiscale.solve-curl-inv-fmm! 'g jx-i jy-i jz-i bx-i by-i bz-i coup theta))]
+            (if (= target 'cpu)
+              fcall
+              (list 'do
+                '(PdeGpuSession.download-fields! ctx sess g)
+                fcall
+                '(PdeGpuSession.upload-fields! ctx sess g))))
+
+        (macro-error (Dynamic.String.concat ["defpipeline unknown declarative stage: " (str hd)]))))))
+
+(hidden cpde-emit-pipe-stages)
+(defndynamic cpde-emit-pipe-stages [stages chans solver target]
+  (if (empty? stages)
+    '()
+    (cons (cpde-emit-pipe-stage (car stages) chans solver target)
+          (cpde-emit-pipe-stages (cdr stages) chans solver target))))
+
+(hidden cpde-list-append)
+(defndynamic cpde-list-append [a b]
+  (if (empty? a)
+    b
+    (cons (car a) (cpde-list-append (cdr a) b))))
+
+(hidden cpde-expand-declarative-pipeline)
+(defndynamic cpde-expand-declarative-pipeline [pipe-name spec-list stages-list]
+  (let [chans     (cpde-to-list (cpde-spec-lookup ':channels spec-list '()))
+        solver    (cpde-spec-lookup ':solver spec-list '())
+        bind-fn   (Symbol.prefix solver 'bind-grid!)
+        wgsl-fn   (Symbol.prefix solver 'wgsl)
+        f16-fn    (Symbol.prefix solver 'f16?)
+        rks-fn    (Symbol.prefix solver 'rk-stages)
+        cpu-body  (cons 'do (cons (list bind-fn 'g) (cpde-emit-pipe-stages stages-list chans solver 'cpu)))
+        cpu-defs  (list
+                    (list 'defn 'bind-grid! (array 'g) (list bind-fn 'g))
+                    (list 'defn 'step-cpu!  (array 'g 'params-arr 'dt) cpu-body)
+                    '(defn step! [g params-arr dt] (step-cpu! g params-arr dt)))]
+    (if (not (cpde-wgpu-enabled?))
+      (cons 'defmodule (cons pipe-name cpu-defs))
+      (let [gpu-body (cons 'do (cons (list bind-fn 'g) (cpde-emit-pipe-stages stages-list chans solver 'gpu)))
+            gpu-defs (list
+                       (list 'defn 'create-session (array 'ctx 'g 'max-params)
+                         (list 'do
+                           (list bind-fn 'g)
+                           (list 'let (array 'w (list wgsl-fn))
+                             (list 'PdeGpuSession.create-rk 'ctx '&w 'g 'max-params (list f16-fn) (list rks-fn)))))
+                       (list 'defn 'step-resident! (array 'ctx 'sess 'g 'params-arr 'dt) gpu-body)
+                       '(defn step-gpu! [ctx g params-arr dt steps]
+                          (match (create-session ctx g (Array.length params-arr))
+                            (Result.Error _) false
+                            (Result.Success sess)
+                              (let [nit (if (> steps 1) steps 1)]
+                                (do
+                                  (PdeGpuSession.upload-fields! ctx &sess g)
+                                  (for [k 0 nit]
+                                    (step-resident! ctx &sess g params-arr dt))
+                                  (PdeGpuSession.download-fields! ctx &sess g)
+                                  (PdeGpuSession.destroy! &sess)
+                                  true)))))]
+        (cons 'defmodule (cons pipe-name (cpde-list-append cpu-defs gpu-defs)))))))
+
+(defmacro defpipeline [pipe-name spec-or-args :rest stages]
+  (let [xs (cpde-to-list spec-or-args)]
+    (if (and (not (empty? xs))
+             (not (= (Dynamic.String.head (str (car xs))) ":")))
+      (list 'defmodule pipe-name
+        (list 'defn 'step! spec-or-args
+          (cons 'do (cpde-to-list stages))))
+      (cpde-expand-declarative-pipeline pipe-name xs (cpde-to-list stages)))))

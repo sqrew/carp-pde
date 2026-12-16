@@ -9,7 +9,8 @@
 ;;                             macro compiler (`-O3` C99 + `@workgroup_size(4,4,4)`
 ;;                             Dawn/Tint-strict `:f32`/`:f16` WGSL compute shaders).
 ;;   - `pde_coupling.carp`   : 3D cut-cell rigid-body pressure force/torque wrench
-;;                             integrator & thin-wall hoop-stress BLEVE rock rupture.
+;;                             integrator, thin-wall hoop-stress rupture, swept piston
+;;                             compression, & optional 32-bit `BlasVoxel` bridge.
 ;;   - `pde_multiscale.carp` : Open-space `1/r` Poisson (gravity / electrostatics)
 ;;                             & Biot-Savart `curl-inv` (`div x B = mu_0 J`) FMM
 ;;                             solvers across `0`-byte vacuum gaps (`carp-mlas`).

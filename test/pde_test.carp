@@ -204,6 +204,90 @@
   (dt! phi    (* (neg vel) (eikonal-pos phi)))
   (dt! shrink (* vel       (eikonal-neg shrink))))
 
+;; -----------------------------------------------------------------------------
+;; PDE #12: 3-Stage Shu-Osher `:integrator :rk3` (`SSP-RK3`) + `div-muscl` (`halo=2`)
+;;          & `:storage :f16` `SSP-RK3` Wave + Auto-CFL `(cfl-speed! ...)` Hydro Blast!
+;; -----------------------------------------------------------------------------
+(defpde AdvectRk3
+  [:channels   [q vx vy vz]
+   :params     [c-extra]
+   :integrator :rk3]
+  (dt! q (neg (div-muscl vx vy vz q c-extra)))
+  (clamp-nonneg! q))
+
+(defpde WaveRk3F16
+  [:channels   [u v]
+   :params     [c2 damp]
+   :storage    :f16
+   :integrator :rk3]
+  (dt! u v)
+  (dt! v (- (* c2 (laplacian19 u)) (* damp v))))
+
+(defpde BlastAutoCfl
+  [:channels   [rho temp vx vy vz]
+   :params     [r-gas gamma-g visc]
+   :integrator :rk3]
+  (let [cs   (sqrt (max 0.01 (* gamma-g (* r-gas temp))))
+        p    (* rho (* r-gas temp))
+        invr (/ rho (+ (* rho rho) 0.10))]
+    (cfl-speed! (+ (+ (abs vx) (+ (abs vy) (abs vz))) cs))
+    (dt! rho  (neg (div-muscl vx vy vz rho cs)))
+    (dt! temp (* visc (laplacian temp)))
+    (dt! vx   (- (* (neg (grad-x p)) invr) (* 0.25 vx)))
+    (dt! vy   (- (* (neg (grad-y p)) invr) (* 0.25 vy)))
+    (dt! vz   (- (* (neg (grad-z p)) invr) (* 0.25 vz)))
+    (clamp-nonneg! rho)
+    (clamp-range! temp 0.01 10000.0)))
+
+;; -----------------------------------------------------------------------------
+;; PDE #13 (`v8` Unified Multiphysics Suite):
+;;   - `DielectricEikonal`: Inhomogeneous 3D Cut-Cell Godunov `(eikonal-solve t-arr cost)`
+;;   - `VofLiquidPde` + `VofLiquidPipe`: Sharp Free-Surface `(div-vof ...)` (`halo=2`)
+;;     + 2-Level GPU Multigrid Chorin Projection + Zero-Copy ALE Window Transport!
+;;   - `ElectroFusePde` + `ElectroFusePipe`: Solid-Voxel `:solid-channels [volt temp sdf]`
+;;     2-Level GPU Multigrid Ohm's Law + `I^2*R` Joule Heating + Voxel-Word Fuse Blowout!
+;; -----------------------------------------------------------------------------
+(defpde DielectricEikonal
+  [:channels [t-arr cost-ch]]
+  (next! t-arr (eikonal-solve t-arr (max 0.05 cost-ch))))
+
+(defpde VofLiquidPde
+  [:channels   [alpha vx vy vz p divscratch]
+   :params     [c-sharp nu gx]
+   :integrator :rk2]
+  (dt! alpha (neg (div-vof vx vy vz alpha c-sharp)))
+  (dt! vx    (+ (* nu (laplacian vx)) (* gx alpha)))
+  (dt! vy    (* nu (laplacian vy)))
+  (dt! vz    (* nu (laplacian vz)))
+  (clamp-range! alpha 0.0 1.0))
+
+(defpipeline VofLiquidPipe
+  [:channels [alpha vx vy vz p divscratch]
+   :solver   VofLiquidPde]
+  (step-pde! 1)
+  (project-incompressible-mg! vx vy vz p divscratch 2 3)
+  (recenter-ale! alpha 1))
+
+(defpde ElectroFusePde
+  [:channels       [volt temp sdf]
+   :solid-channels [volt temp sdf]
+   :params         [k-therm k-joule]]
+  (dt! temp (+ (* k-therm (div-thermal temp))
+               (* k-joule (joule-heat temp volt))))
+  (clamp-range! temp 0.0 5000.0))
+
+(defpipeline ElectroFusePipe
+  [:channels [volt temp sdf]
+   :solver   ElectroFusePde]
+  (solve-poisson-mg! volt :none temp true 3 3 1.48)
+  (step-pde! 1))
+
+(defpde MatPropProbe
+  [:channels [u s]
+   :params   []]
+  (next! u (+ (mat-prop 0) (+ (mat-prop 1) (mat-prop 2))))
+  (next! s (mat-sigma u)))
+
 (defn assert-wgsl-compiles [ctx state wgsl label]
   (match (WGPU.create-pipeline ctx wgsl "cs_main")
     (Result.Error e)
@@ -955,8 +1039,8 @@
                                           probe (Array.replicate 4 &0.0f)]
                                       (do
                                         ;; Verify external shaders/consumers can bind/read live `active-buffer` & `nav-buffer` directly!
-                                        (WGPU.read-buffer- ctx2 abuf (cpde-flt-arr-ptr &probe) (Uint64.from-long 16l))
-                                        (WGPU.read-buffer- ctx2 nbuf (cpde-flt-arr-ptr &probe) (Uint64.from-long 16l))
+                                        (WGPU.read-buffer- ctx2 abuf (cinterop-f32-arr-ptr &probe) (Uint64.from-long 16l))
+                                        (WGPU.read-buffer- ctx2 nbuf (cinterop-f32-arr-ptr &probe) (Uint64.from-long 16l))
                                         (PdeGpuSession.download-fields! ctx2 &esess &ge-gpu)
                                         (PdeGpuSession.destroy! &esess)
                                         (let [vc (PdeGrid.get-val &ge-cpu 0 16 16 16)
@@ -1607,6 +1691,653 @@
                                 t-slow   (PdeGrid.get-val &maze 0 15 15 16)]
                             (set! state (Test.assert-true &state (> (- t-slow t-before) 10.0)
                                           "Inhomogeneous speed-ch F(x)=0.25 refractive slow-zone delays geodesic arrival time by > 10 units!")))))
+
+                      ;; ===============================================================
+                      ;; 17. v6 UPGRADES:
+                      ;;     17A. Matrix-Free 3-Level Algebraic Galerkin `PCG`/`MGCG`
+                      ;;          (1-Voxel 1200:1 Gold/Nichrome Circuit + Warm-Start +
+                      ;;          Chorin `project-incompressible-pcg!` + Stiff Diffusion)
+                      ;;     17B. Parallel Red-Black `SOR` (`RB-SOR`) CPU <-> RX 580
+                      ;;     17C. 3-Stage Shu-Osher `:integrator :rk3` (`:f32` & `:f16`)
+                      ;;     17D. First-Class `(cfl-speed! ...)` Auto-CFL Substepping
+                      ;;          on CPU & Live Radeon RX 580 (`NaN`-proof Mach Blast!)
+                      ;; ===============================================================
+
+                      ;; 17A. 3-Turn 1-Voxel Gold/Nichrome Wire Circuit (`sigma = 60.0` vs `0.05` = 1200:1 jump!)
+                      (let [wg-pcg (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            wg-jac (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            it-pcg 0
+                            it-wrm 0]
+                        (do
+                          ;; Configure mat 10 as high-resistance Nichrome (`sigma = 0.05` vs Gold `mat 7` `sigma = 60.0`!)
+                          (PdeGrid.set-material! &wg-pcg 10 0.05 0.2 1.0 false)
+                          (PdeGrid.set-material! &wg-jac 10 0.05 0.2 1.0 false)
+                          ;; Leg 1 (`x = 3..25, y = 5, z = 16`): Anode `(3,5,16) = 120 V`, Gold along `4..25`
+                          (PdeGrid.set-medium-tag! &wg-pcg 3 5 16 20)
+                          (PdeGrid.set-val! &wg-pcg 0 3 5 16 120.0)
+                          (PdeGrid.set-medium-tag! &wg-jac 3 5 16 20)
+                          (PdeGrid.set-val! &wg-jac 0 3 5 16 120.0)
+                          (for [vx 4 26]
+                            (do
+                              (PdeGrid.set-medium-tag! &wg-pcg vx 5 16 7)
+                              (PdeGrid.set-val! &wg-pcg 0 vx 5 16 0.0)
+                              (PdeGrid.set-medium-tag! &wg-jac vx 5 16 7)
+                              (PdeGrid.set-val! &wg-jac 0 vx 5 16 0.0)))
+                          ;; Leg 2 (`x = 25, y = 6..24, z = 16`): Gold `6..11`, Nichrome `12..17`, Gold `18..24`
+                          (for [vy 6 25]
+                            (let [mid-r (and (>= vy 12) (<= vy 17))
+                                  mtag  (if mid-r 10 7)]
+                              (do
+                                (PdeGrid.set-medium-tag! &wg-pcg 25 vy 16 mtag)
+                                (PdeGrid.set-val! &wg-pcg 0 25 vy 16 0.0)
+                                (PdeGrid.set-medium-tag! &wg-jac 25 vy 16 mtag)
+                                (PdeGrid.set-val! &wg-jac 0 25 vy 16 0.0))))
+                          ;; Leg 3 (`x = 6..24, y = 24, z = 16`): Gold back to Cathode `(5,24,16) = 0 V`!
+                          (for [vx 6 25]
+                            (do
+                              (PdeGrid.set-medium-tag! &wg-pcg vx 24 16 7)
+                              (PdeGrid.set-val! &wg-pcg 0 vx 24 16 0.0)
+                              (PdeGrid.set-medium-tag! &wg-jac vx 24 16 7)
+                              (PdeGrid.set-val! &wg-jac 0 vx 24 16 0.0)))
+                          (PdeGrid.set-medium-tag! &wg-pcg 5 24 16 21)
+                          (PdeGrid.set-val! &wg-pcg 0 5 24 16 0.0)
+                          (PdeGrid.set-medium-tag! &wg-jac 5 24 16 21)
+                          (PdeGrid.set-val! &wg-jac 0 5 24 16 0.0)
+
+                          (let [res-pcg (PdeGrid.solve-poisson-pcg-ex! &wg-pcg 0 -1 -1 true 25 0.0001 &it-pcg)
+                                _       (PdeGrid.solve-poisson! &wg-jac 0 -1 -1 true 25 0.90)
+                                v-pre   (PdeGrid.get-val &wg-pcg 0 25 11 16)
+                                v-mid   (PdeGrid.get-val &wg-pcg 0 25 14 16)
+                                v-pst   (PdeGrid.get-val &wg-pcg 0 25 18 16)
+                                j-pre   (PdeGrid.get-val &wg-jac 0 25 11 16)
+                                res-wrm (PdeGrid.solve-poisson-pcg-ex! &wg-pcg 0 -1 -1 true 25 0.05 &it-wrm)]
+                            (do
+                              (set! state (Test.assert-true &state
+                                            (and (<= it-pcg 14)
+                                                 (and (<= res-pcg 0.0001)
+                                                 (and (> v-pre 98.0)
+                                                 (and (> v-mid 55.0) (and (< v-mid 80.0) (< v-pst 22.0))))))
+                                            "4-level AMG-MGCG converges 60-voxel 3-turn 1-voxel Gold/Nichrome wire in <= 14 iters to < 1e-4 residual!"))
+                              (set! state (Test.assert-true &state (> (- v-pre j-pre) 80.0)
+                                            "MGCG propagates full 120V anode potential around 1-voxel wire corners > 80V further than 25 Jacobi sweeps!"))
+                              (set! state (Test.assert-true &state (and (<= it-wrm 1) (<= res-wrm 0.05))
+                                            "Warm-started solve-poisson-pcg-ex! exits early in 0-1 iterations when residual <= tol!"))))))
+
+                      ;; 17A-2. `project-incompressible-pcg!` + `diffuse-implicit-pcg!` (`CFL = 400`!)
+                      (let [pg (PdeGrid.new 6 32 1024 1.0 1 0.0005 0.0001)]
+                        (do
+                          (PdeGrid.fill-solid-box! &pg 14 17 12 19 12 19 1)
+                          (PdeGrid.wake-box! &pg 0 31 0 31 0 31)
+                          (for [vz 8 24]
+                            (for [vy 8 24]
+                              (for [vx 8 24]
+                                (let [dx (- (+ (Double.from-int vx) 0.5) 13.0)
+                                      dy (- (+ (Double.from-int vy) 0.5) 16.0)
+                                      dz (- (+ (Double.from-int vz) 0.5) 16.0)
+                                      w  (Double.exp (* -0.12 (+ (* dx dx) (+ (* dy dy) (* dz dz)))))]
+                                  (do
+                                    (PdeGrid.set-val! &pg 0 vx vy vz (* (* 1.1 dx) w))
+                                    (PdeGrid.set-val! &pg 1 vx vy vz (* (* 1.1 dy) w))
+                                    (PdeGrid.set-val! &pg 2 vx vy vz (* (* 1.1 dz) w))
+                                    (PdeGrid.set-val! &pg 5 vx vy vz (* 100.0 w)))))))
+                          (let [d0-p  (PdeGrid.max-divergence &pg 0 1 2)
+                                e0-p  (PdeGrid.sum-channel &pg 5)
+                                d1-p  (PdeGrid.project-incompressible-pcg! &pg 0 1 2 3 4 0.05 18 0.0005)
+                                _     (PdeGrid.diffuse-implicit-pcg! &pg 5 4 4.0 0 100.0 18 0.0001)
+                                e1-p  (PdeGrid.sum-channel &pg 5)
+                                pk1-p (PdeGrid.max-in-box &pg 5 0 32 0 32 0 32 true)
+                                sol-p (PdeGrid.max-in-box &pg 5 14 18 12 20 12 20 true)]
+                            (do
+                              (set! state (Test.assert-true &state (< d1-p (* 0.11 d0-p))
+                                            "project-incompressible-pcg! collapses 3D cut-cell velocity divergence > 9x!"))
+                              (set! state (Test.assert-true &state
+                                            (and (< (/ (Double.abs (- e1-p e0-p)) e0-p) 0.0002)
+                                                 (and (< pk1-p 15.0) (= 0.0 sol-p)))
+                                            "diffuse-implicit-pcg! steps stiff diffusion at CFL=400 with < 2e-4 energy drift & 0.0 solid leak!"))))))
+
+                      ;; 17B. Parallel Red-Black SOR (`RB-SOR`) CPU <-> Live Radeon RX 580 Parity & Speedup vs Jacobi!
+                      (let [rb-cpu (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            rb-gpu (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            rb-jac (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            rb-ref (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)]
+                        (do
+                          (PdeGrid.fill-solid-box! &rb-cpu 15 16 10 21 10 21 1)
+                          (PdeGrid.fill-solid-box! &rb-gpu 15 16 10 21 10 21 1)
+                          (PdeGrid.fill-solid-box! &rb-jac 15 16 10 21 10 21 1)
+                          (PdeGrid.fill-solid-box! &rb-ref 15 16 10 21 10 21 1)
+                          (for [vz 8 24]
+                            (for [vy 8 24]
+                              (for [vx 8 24]
+                                (let [s (if (< vx 15) 12.0 (if (> vx 16) -12.0 0.0))]
+                                  (do
+                                    (PdeGrid.set-val! &rb-cpu 1 vx vy vz s)
+                                    (PdeGrid.set-val! &rb-gpu 1 vx vy vz s)
+                                    (PdeGrid.set-val! &rb-jac 1 vx vy vz s)
+                                    (PdeGrid.set-val! &rb-ref 1 vx vy vz s))))))
+                          (ignore (PdeGrid.solve-helmholtz-pcg! &rb-ref 0 1 -1 0 0.25 1.0 25 0.00001))
+                          (ignore (PdeGrid.solve-helmholtz-rbsor! &rb-cpu 0 1 -1 0 0.25 1.0 28 1.62 0.0))
+                          (for [it 0 28]
+                            (ignore (PdeGrid.solve-helmholtz-vcycle! &rb-jac 0 1 -1 0 0.25 1.0 1 1 1)))
+                          (match (PdeGpuSession.create ctx3 &w-ac3 &rb-gpu 3 false)
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create RX 580 RB-SOR session"))
+                            (Result.Success rbsess)
+                              (do
+                                (PdeGpuSession.upload-fields! ctx3 &rbsess &rb-gpu)
+                                (let [ok-rb (PdeGpuSession.solve-helmholtz-rbsor-resident! ctx3 &rbsess &rb-gpu 0 1 -1 0 0.25 1.0 28 1.62)]
+                                  (do
+                                    (PdeGpuSession.download-fields! ctx3 &rbsess &rb-gpu)
+                                    (PdeGpuSession.destroy! &rbsess)
+                                    (let [v-ref (PdeGrid.get-val &rb-ref 0 11 16 16)
+                                          v-cpu (PdeGrid.get-val &rb-cpu 0 11 16 16)
+                                          v-gpu (PdeGrid.get-val &rb-gpu 0 11 16 16)]
+                                      (do
+                                        (set! state (Test.assert-true &state
+                                                      (and ok-rb (< (Double.abs (- v-cpu v-ref)) 0.15))
+                                                      "28 Red-Black SOR sweeps (omega=1.62) converge cut-cell Helmholtz directly to MGCG reference!"))
+                                        (set! state (Test.assert-true &state (< (Double.abs (- v-cpu v-gpu)) 0.0002)
+                                                      "Red-Black SOR CPU C99 and live Radeon RX 580 VRAM solver match within < 2e-4!"))))))))))
+
+                      ;; 17C. 3-Stage Shu-Osher `:integrator :rk3` (`SSP-RK3`) `:f32` & `:storage :f16` CPU <-> RX 580 Parity!
+                      (let [w-rk3   (AdvectRk3.wgsl)
+                            w-rk3h  (WaveRk3F16.wgsl)
+                            rk-cpu  (PdeGrid.new 4 32 512 1.0 0 0.0002 0.00005)
+                            rk-gpu  (PdeGrid.new 4 32 512 1.0 0 0.0002 0.00005)
+                            rkh-cpu (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            rkh-gpu (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            rk-par  [0.0]
+                            rkh-par [1.2 0.02]]
+                        (do
+                          (set! state (Test.assert-true &state (and (AdvectRk3.rk3?) (= 3 (AdvectRk3.rk-stages)))
+                                        "defpde :integrator :rk3 exposes rk3?=true and rk-stages=3!"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-rk3
+                                        "RX 580 compiles 3-stage SSP-RK3 + halo=2 div-muscl WGSL shader"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-rk3h
+                                        "RX 580 compiles :storage :f16 3-stage SSP-RK3 wave WGSL shader"))
+                          (for [vz 8 24]
+                            (for [vy 8 24]
+                              (for [vx 8 24]
+                                (let [dx (- (+ (Double.from-int vx) 0.5) 14.0)
+                                      dy (- (+ (Double.from-int vy) 0.5) 16.0)
+                                      dz (- (+ (Double.from-int vz) 0.5) 16.0)
+                                      q0 (* 3.0 (Double.exp (* -0.22 (+ (* dx dx) (+ (* dy dy) (* dz dz))))))]
+                                  (do
+                                    (PdeGrid.set-val! &rk-cpu 0 vx vy vz q0)
+                                    (PdeGrid.set-val! &rk-cpu 1 vx vy vz 1.25)
+                                    (PdeGrid.set-val! &rk-cpu 2 vx vy vz -0.50)
+                                    (PdeGrid.set-val! &rk-cpu 3 vx vy vz 0.25)
+                                    (PdeGrid.set-val! &rk-gpu 0 vx vy vz q0)
+                                    (PdeGrid.set-val! &rk-gpu 1 vx vy vz 1.25)
+                                    (PdeGrid.set-val! &rk-gpu 2 vx vy vz -0.50)
+                                    (PdeGrid.set-val! &rk-gpu 3 vx vy vz 0.25)
+                                    (PdeGrid.set-val! &rkh-cpu 0 vx vy vz q0)
+                                    (PdeGrid.set-val! &rkh-gpu 0 vx vy vz q0))))))
+                          (let [m0-rk (PdeGrid.sum-channel &rk-cpu 0)]
+                            (do
+                              (AdvectRk3.step-cpu! &rk-cpu &rk-par 0.16 20)
+                              (match (PdeGpuSession.create-rk ctx3 &w-rk3 &rk-gpu 1 false (AdvectRk3.rk-stages))
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create AdvectRk3 RX 580 session"))
+                                (Result.Success rksess)
+                                  (do
+                                    (PdeGpuSession.upload-fields! ctx3 &rksess &rk-gpu)
+                                    (PdeGpuSession.step-resident-adaptive! ctx3 &rksess &rk-gpu &rk-par 0.16 20)
+                                    (PdeGpuSession.download-fields! ctx3 &rksess &rk-gpu)
+                                    (PdeGpuSession.destroy! &rksess)
+                                    (let [m1-rk  (PdeGrid.sum-channel &rk-cpu 0)
+                                          qmin   (PdeGrid.min-in-box &rk-cpu 0 0 32 0 32 0 32)
+                                          qc-val (PdeGrid.get-val &rk-cpu 0 18 14 17)
+                                          qg-val (PdeGrid.get-val &rk-gpu 0 18 14 17)]
+                                      (do
+                                        (set! state (Test.assert-true &state
+                                                      (and (>= qmin 0.0)
+                                                           (< (/ (Double.abs (- m1-rk m0-rk)) m0-rk) 0.0001))
+                                                      "3-stage Shu-Osher SSP-RK3 preserves TVD nonnegativity & mass (< 1e-4 drift)!"))
+                                        (set! state (Test.assert-true &state (< (Double.abs (- qc-val qg-val)) 0.0002)
+                                                      "3-stage SSP-RK3 (:f32) CPU C99 and live Radeon RX 580 match within < 2e-4!"))))))))
+                          ;; `:storage :f16` + `:integrator :rk3` CPU <-> RX 580 parity!
+                          (WaveRk3F16.step-cpu! &rkh-cpu &rkh-par 0.08 16)
+                          (match (PdeGpuSession.create-rk ctx3 &w-rk3h &rkh-gpu 2 true (WaveRk3F16.rk-stages))
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create WaveRk3F16 RX 580 session"))
+                            (Result.Success rkhsess)
+                              (do
+                                (PdeGpuSession.upload-fields! ctx3 &rkhsess &rkh-gpu)
+                                (PdeGpuSession.step-resident-adaptive! ctx3 &rkhsess &rkh-gpu &rkh-par 0.08 16)
+                                (PdeGpuSession.download-fields! ctx3 &rkhsess &rkh-gpu)
+                                (PdeGpuSession.destroy! &rkhsess)
+                                (let [hc (PdeGrid.get-val &rkh-cpu 0 14 16 16)
+                                      hg (PdeGrid.get-val &rkh-gpu 0 14 16 16)]
+                                  (set! state (Test.assert-true &state (< (Double.abs (- hc hg)) 0.01)
+                                                "3-stage SSP-RK3 (:storage :f16 pack2x16float) CPU & live RX 580 match within <= 8 f16 ULPs!")))))))
+
+                      ;; 17D. First-Class Auto-CFL `(cfl-speed! ...)` + `step-cfl-cpu!` & `PdeGpuSession.step-cfl-resident!`!
+                      (let [w-bl   (BlastAutoCfl.wgsl)
+                            bl-cpu (PdeGrid.new 5 32 512 1.0 1 0.0005 0.0001)
+                            bl-gpu (PdeGrid.new 5 32 512 1.0 1 0.0005 0.0001)
+                            bl-par [0.04 1.4 0.05]]
+                        (do
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-bl
+                                        "RX 580 compiles BlastAutoCfl (cfl-speed! + SSP-RK3) WGSL shader"))
+                          ;; Phase 1: Calm pocket (`rho = 1.0, temp = 25.0, r_gas = 0.04, v = 0` -> `c_s = sqrt(1.4) ~ 1.1832`)
+                          (for [vz 12 20]
+                            (for [vy 12 20]
+                              (for [vx 12 20]
+                                (do
+                                  (PdeGrid.set-val! &bl-cpu 0 vx vy vz 1.0)
+                                  (PdeGrid.set-val! &bl-cpu 1 vx vy vz 25.0)
+                                  (PdeGrid.set-val! &bl-gpu 0 vx vy vz 1.0)
+                                  (PdeGrid.set-val! &bl-gpu 1 vx vy vz 25.0)))))
+                          (match (PdeGpuSession.create-rk ctx3 &w-bl &bl-gpu 3 false (BlastAutoCfl.rk-stages))
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create BlastAutoCfl RX 580 session"))
+                            (Result.Success blsess)
+                              (do
+                                (PdeGpuSession.upload-fields! ctx3 &blsess &bl-gpu)
+                                (let [spd-c0  (BlastAutoCfl.max-cfl-speed &bl-cpu &bl-par)
+                                      spd-g0  (PdeGpuSession.max-cfl-speed-resident! ctx3 &blsess &bl-gpu &bl-par)
+                                      sub-c0  (BlastAutoCfl.step-cfl-cpu! &bl-cpu &bl-par 0.20 0.40 32)
+                                      sub-g0  (PdeGpuSession.step-cfl-resident! ctx3 &blsess &bl-gpu &bl-par 0.20 0.40 32)]
+                                  (do
+                                    (set! state (Test.assert-true &state
+                                                  (and (< (Double.abs (- spd-c0 (Double.sqrt 1.4))) 0.001)
+                                                       (and (< (Double.abs (- spd-c0 spd-g0)) 0.0005)
+                                                            (and (= 1 sub-c0) (= 1 sub-g0))))
+                                                  "Auto-CFL reduces exact c_s=sqrt(1.4) on CPU & RX 580 and takes 1 single step when calm!"))))
+                                ;; Sync GPU -> CPU before stamping Phase 2 hypersonic plasma bomb (`temp = 2500 K, vx = 20` -> `|u|+c_s ~ 31.83`, single-step CFL = 6.37!)
+                                (PdeGpuSession.download-fields! ctx3 &blsess &bl-gpu)
+                                (for [vz 14 18]
+                                  (for [vy 14 18]
+                                    (for [vx 14 18]
+                                      (do
+                                        (PdeGrid.set-val! &bl-cpu 0 vx vy vz 4.0)
+                                        (PdeGrid.set-val! &bl-cpu 1 vx vy vz 2500.0)
+                                        (PdeGrid.set-val! &bl-cpu 2 vx vy vz 20.0)
+                                        (PdeGrid.set-val! &bl-gpu 0 vx vy vz 4.0)
+                                        (PdeGrid.set-val! &bl-gpu 1 vx vy vz 2500.0)
+                                        (PdeGrid.set-val! &bl-gpu 2 vx vy vz 20.0)))))
+                                (let [m0-bl  (PdeGrid.sum-channel &bl-cpu 0)
+                                      sub-c1 (BlastAutoCfl.step-cfl-cpu! &bl-cpu &bl-par 0.20 0.35 64)
+                                      sub-g1 (PdeGpuSession.step-cfl-resident! ctx3 &blsess &bl-gpu &bl-par 0.20 0.35 64)]
+                                  (do
+                                    (PdeGpuSession.download-fields! ctx3 &blsess &bl-gpu)
+                                    (PdeGpuSession.destroy! &blsess)
+                                    (let [m1-bl  (PdeGrid.sum-channel &bl-cpu 0)
+                                          m1-gpu (PdeGrid.sum-channel &bl-gpu 0)
+                                          rc-mid (PdeGrid.get-val &bl-cpu 0 18 16 16)
+                                          rg-mid (PdeGrid.get-val &bl-gpu 0 18 16 16)]
+                                      (do
+                                        (set! state (Test.assert-true &state (and (>= sub-c1 16) (and (<= sub-c1 60) (= sub-c1 sub-g1)))
+                                                      "Auto-CFL automatically escalates to identical safe substep count (>= 16) during CFL=6.4 plasma blast on CPU & RX 580!"))
+                                        (set! state (Test.assert-true &state
+                                                      (and (< (/ (Double.abs (- m1-bl m0-bl)) m0-bl) 0.0005)
+                                                           (and (< (/ (Double.abs (- m1-gpu m0-bl)) m0-bl) 0.0005)
+                                                                (< (Double.abs (- rc-mid rg-mid)) 0.002)))
+                                                      "Auto-CFL survives CFL=6.4 blast NaN-free with < 5e-4 mass conservation & < 2e-3 CPU <-> RX 580 parity!"))))))))))
+
+                      ;; ===============================================================
+                      ;; 18. v8 UNIFIED MULTIPHYSICS UPGRADES:
+                      ;;     18A. 2-Level Galerkin GPU Multigrid (`solve-poisson-mg-resident!`)
+                      ;;          + 64-Bit SWAR Intra-Brick Component Isolation
+                      ;;     18B. Inhomogeneous 3D `(eikonal-solve ...)` Dielectric Breakdown
+                      ;;     18C. Dual-Target `defpipeline` Sharp VOF Liquid (`div-vof`) +
+                      ;;          2-Level GPU MG Chorin Projection + Zero-Copy ALE Shift
+                      ;;     18D. Solid `PyramidBlas64` 32-Bit Voxel-Word Fuse Blowout
+                      ;;          (`sync-from-voxel-blas!` + `ElectroFusePipe` + GPU Writeback)
+                      ;; ===============================================================
+
+                      ;; 18A. 2-Level Galerkin GPU Multigrid on 1-Voxel 3-Turn Wire + Intra-Brick Bulkhead Isolation!
+                      (let [mg-gpu (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            mg-ref (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            mg-sor (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)]
+                        (do
+                          (PdeGrid.set-material! &mg-gpu 10 0.05 0.2 1.0 false)
+                          (PdeGrid.set-material! &mg-ref 10 0.05 0.2 1.0 false)
+                          (PdeGrid.set-material! &mg-sor 10 0.05 0.2 1.0 false)
+                          ;; Anode `(3,5,16) = 120 V` -> Gold `(4..25, 5, 16)` -> Nichrome `(25, 12..17, 16)` -> Cathode `(5,24,16) = 0 V`
+                          (PdeGrid.set-medium-tag! &mg-gpu 3 5 16 20) (PdeGrid.set-val! &mg-gpu 0 3 5 16 120.0)
+                          (PdeGrid.set-medium-tag! &mg-ref 3 5 16 20) (PdeGrid.set-val! &mg-ref 0 3 5 16 120.0)
+                          (PdeGrid.set-medium-tag! &mg-sor 3 5 16 20) (PdeGrid.set-val! &mg-sor 0 3 5 16 120.0)
+                          (for [vx 4 26]
+                            (do
+                              (PdeGrid.set-medium-tag! &mg-gpu vx 5 16 7) (PdeGrid.set-val! &mg-gpu 0 vx 5 16 0.0)
+                              (PdeGrid.set-medium-tag! &mg-ref vx 5 16 7) (PdeGrid.set-val! &mg-ref 0 vx 5 16 0.0)
+                              (PdeGrid.set-medium-tag! &mg-sor vx 5 16 7) (PdeGrid.set-val! &mg-sor 0 vx 5 16 0.0)))
+                          (for [vy 6 25]
+                            (let [mt (if (and (>= vy 12) (<= vy 17)) 10 7)]
+                              (do
+                                (PdeGrid.set-medium-tag! &mg-gpu 25 vy 16 mt) (PdeGrid.set-val! &mg-gpu 0 25 vy 16 0.0)
+                                (PdeGrid.set-medium-tag! &mg-ref 25 vy 16 mt) (PdeGrid.set-val! &mg-ref 0 25 vy 16 0.0)
+                                (PdeGrid.set-medium-tag! &mg-sor 25 vy 16 mt) (PdeGrid.set-val! &mg-sor 0 25 vy 16 0.0))))
+                          (for [vx 6 25]
+                            (do
+                              (PdeGrid.set-medium-tag! &mg-gpu vx 24 16 7) (PdeGrid.set-val! &mg-gpu 0 vx 24 16 0.0)
+                              (PdeGrid.set-medium-tag! &mg-ref vx 24 16 7) (PdeGrid.set-val! &mg-ref 0 vx 24 16 0.0)
+                              (PdeGrid.set-medium-tag! &mg-sor vx 24 16 7) (PdeGrid.set-val! &mg-sor 0 vx 24 16 0.0)))
+                          (PdeGrid.set-medium-tag! &mg-gpu 5 24 16 21) (PdeGrid.set-val! &mg-gpu 0 5 24 16 0.0)
+                          (PdeGrid.set-medium-tag! &mg-ref 5 24 16 21) (PdeGrid.set-val! &mg-ref 0 5 24 16 0.0)
+                          (PdeGrid.set-medium-tag! &mg-sor 5 24 16 21) (PdeGrid.set-val! &mg-sor 0 5 24 16 0.0)
+                          ;; ALSO place a disconnected dead Gold wire `(4..20, 7, 16)` inside the SAME `by=1` (`y=4..7`) bricks
+                          ;; separated by 1 insulating voxel (`y=6`) to verify 64-bit SWAR intra-brick component isolation (`0.0 V` leak!)
+                          (for [vx 4 21]
+                            (do
+                              (PdeGrid.set-medium-tag! &mg-gpu vx 7 16 7) (PdeGrid.set-val! &mg-gpu 0 vx 7 16 0.0)))
+
+                          (ignore (PdeGrid.solve-poisson-pcg! &mg-ref 0 -1 -1 true 25 0.0001))
+                          (ignore (PdeGrid.solve-helmholtz-rbsor! &mg-sor 0 -1 -1 1 0.0 1.0 20 1.50 0.0))
+                          (match (PdeGpuSession.create ctx3 &w-ac3 &mg-gpu 3 false)
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create RX 580 2-level Galerkin MG session"))
+                            (Result.Success mgsess)
+                              (do
+                                (PdeGpuSession.upload-fields! ctx3 &mgsess &mg-gpu)
+                                (let [ok-mg (PdeGpuSession.solve-poisson-mg-resident! ctx3 &mgsess &mg-gpu 0 -1 -1 true 5 4 1.48)]
+                                  (do
+                                    (PdeGpuSession.download-fields! ctx3 &mgsess &mg-gpu)
+                                    (PdeGpuSession.destroy! &mgsess)
+                                    (let [v-mg   (PdeGrid.get-val &mg-gpu 0 25 11 16)
+                                          v-ref  (PdeGrid.get-val &mg-ref 0 25 11 16)
+                                          v-sor  (PdeGrid.get-val &mg-sor 0 25 11 16)
+                                          v-dead (PdeGrid.get-val &mg-gpu 0 12 7  16)]
+                                      (do
+                                        (set! state (Test.assert-true &state
+                                                      (and ok-mg (and (> v-mg 88.0) (> (- v-mg v-sor) 45.0)))
+                                                      "Single-workgroup GPU Galerkin MG shoots 120V around 1-voxel wire > 45V further than 20 RB-SOR sweeps!"))
+                                        (set! state (Test.assert-true &state (< (Double.abs (- v-mg v-ref)) 15.0)
+                                                      "4 GPU Galerkin V-cycles converge 60-voxel 1200:1 Gold/Nichrome wire toward exact MGCG reference!"))
+                                        (set! state (Test.assert-true &state (= 0.0 v-dead)
+                                                      "64-bit SWAR intra-brick component filter keeps parallel disconnected wire in same 4^3 brick at exact 0.0 V!"))))))))))
+
+                      ;; 18B. Inhomogeneous 3D Dielectric Breakdown `(eikonal-solve ...)` CPU <-> RX 580 Parity!
+                      (let [w-eik   (DielectricEikonal.wgsl)
+                            ek-cpu  (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            ek-gpu  (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            ek-par  (the (Array Double) [])]
+                        (do
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-eik
+                                        "RX 580 compiles DielectricEikonal (eikonal-solve) WGSL shader"))
+                          ;; Solid insulating baffle `x = 14..17, y = 0..21, z = 0..31` inside closed `wall-mode = 1` box
+                          (PdeGrid.fill-solid-box! &ek-cpu 14 17 0 21 0 31 1)
+                          (PdeGrid.fill-solid-box! &ek-gpu 14 17 0 21 0 31 1)
+                          (PdeGrid.wake-box! &ek-cpu 0 31 0 31 12 19)
+                          (PdeGrid.wake-box! &ek-gpu 0 31 0 31 12 19)
+                          ;; Seal `z = 11` and `z = 20` as solid lids so `[12..19]` is a closed 3D waveguide!
+                          (PdeGrid.fill-solid-box! &ek-cpu 0 31 0 31 0  11 1)
+                          (PdeGrid.fill-solid-box! &ek-cpu 0 31 0 31 20 31 1)
+                          (PdeGrid.fill-solid-box! &ek-gpu 0 31 0 31 0  11 1)
+                          (PdeGrid.fill-solid-box! &ek-gpu 0 31 0 31 20 31 1)
+                          (for [vz 12 20]
+                            (for [vy 0 32]
+                              (for [vx 0 32]
+                                (when (not (and (>= vx 14) (and (<= vx 17) (<= vy 21))))
+                                  ;; Low-cost ionized plasma tunnel (`cost = 0.25`) over top of baffle (`y >= 22`) vs `cost = 1.0` air
+                                  (let [cost (if (>= vy 22) 0.25 1.0)]
+                                    (do
+                                      (PdeGrid.set-val! &ek-cpu 0 vx vy vz 1000000.0)
+                                      (PdeGrid.set-val! &ek-cpu 1 vx vy vz cost)
+                                      (PdeGrid.set-val! &ek-gpu 0 vx vy vz 1000000.0)
+                                      (PdeGrid.set-val! &ek-gpu 1 vx vy vz cost)))))))
+                          ;; Seed Dirichlet electrode (`mat = 21`, `T = 0.0`) at `(6, 10, 16)`
+                          (PdeGrid.set-medium-tag! &ek-cpu 6 10 16 21) (PdeGrid.set-val! &ek-cpu 0 6 10 16 0.0)
+                          (PdeGrid.set-medium-tag! &ek-gpu 6 10 16 21) (PdeGrid.set-val! &ek-gpu 0 6 10 16 0.0)
+
+                          (DielectricEikonal.step-cpu! &ek-cpu &ek-par 1.0 44)
+                          (match (PdeGpuSession.create ctx3 &w-eik &ek-gpu 1 false)
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create DielectricEikonal RX 580 session"))
+                            (Result.Success eksess)
+                              (do
+                                (PdeGpuSession.upload-fields! ctx3 &eksess &ek-gpu)
+                                (PdeGpuSession.step-resident-noblock! ctx3 &eksess &ek-gpu &ek-par 1.0 44)
+                                (PdeGpuSession.download-fields! ctx3 &eksess &ek-gpu)
+                                (PdeGpuSession.destroy! &eksess)
+                                (let [tc-dst  (PdeGrid.get-val &ek-cpu 0 22 10 16)
+                                      tg-dst  (PdeGrid.get-val &ek-gpu 0 22 10 16)
+                                      tw-sol  (PdeGrid.max-in-box &ek-gpu 0 14 18 0 22 12 20 true)]
+                                  (do
+                                    ;; Geometric path up (`12` vox at `1.0`), across ionized top (`16` vox at `0.25` = `4.0`!), down (`12` vox at `1.0`) ~ `28` (< `34`, much faster than uniform `~40`!)
+                                    (set! state (Test.assert-true &state
+                                                  (and (> tg-dst 18.0) (and (< tg-dst 34.0) (= 0.0 tw-sol)))
+                                                  "eikonal-solve shortcuts through low-cost ionized plasma arch around solid baffle with 0.0 wall leak!"))
+                                    (set! state (Test.assert-true &state (< (Double.abs (- tc-dst tg-dst)) 0.0005)
+                                                  "DielectricEikonal CPU C99 and live Radeon RX 580 match within < 5e-4!"))))))))
+
+                      ;; 18C. Dual-Target `defpipeline` Free-Surface VOF Liquid (`div-vof` + GPU MG Chorin + Zero-Copy ALE Shift)!
+                      (let [w-vof   (VofLiquidPde.wgsl)
+                            vf-cpu  (PdeGrid.new 6 32 512 1.0 2 0.0002 0.00005)
+                            vf-gpu  (PdeGrid.new 6 32 512 1.0 2 0.0002 0.00005)
+                            vf-blur (PdeGrid.new 6 32 512 1.0 2 0.0002 0.00005)
+                            p-shrp  [1.15 0.0 0.0]
+                            p-blur  [0.0  0.0 0.0]]
+                        (do
+                          (set! state (Test.assert-true &state (= 8 (VofLiquidPde.apron-dim))
+                                        "div-vof automatically promotes defpde apron to 8x8x8 (±2 halo)!"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-vof
+                                        "RX 580 compiles VofLiquidPde (div-vof + SSP-RK2) WGSL shader"))
+                          ;; Seed crisp liquid sphere (`R = 4.2`) centered at `(13.0, 16.0, 16.0)` in uniform divergence-free `vx = 1.4`
+                          (PdeGrid.wake-box! &vf-cpu  2 29 6 25 6 25)
+                          (PdeGrid.wake-box! &vf-gpu  2 29 6 25 6 25)
+                          (PdeGrid.wake-box! &vf-blur 2 29 6 25 6 25)
+                          (for [vz 6 26]
+                            (for [vy 6 26]
+                              (for [vx 2 30]
+                                (let [dx (- (+ (Double.from-int vx) 0.5) 13.0)
+                                      dy (- (+ (Double.from-int vy) 0.5) 16.0)
+                                      dz (- (+ (Double.from-int vz) 0.5) 16.0)
+                                      r  (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
+                                      a0 (Double.clamp 0.0 1.0 (+ 0.5 (* 0.85 (- 4.2 r))))]
+                                  (do
+                                    (PdeGrid.set-val! &vf-cpu  0 vx vy vz a0) (PdeGrid.set-val! &vf-cpu  1 vx vy vz 1.4)
+                                    (PdeGrid.set-val! &vf-gpu  0 vx vy vz a0) (PdeGrid.set-val! &vf-gpu  1 vx vy vz 1.4)
+                                    (PdeGrid.set-val! &vf-blur 0 vx vy vz a0) (PdeGrid.set-val! &vf-blur 1 vx vy vz 1.4))))))
+
+                          ;; Part 1: Pure `div-vof` interface-sharpening vs `c-sharp = 0` + CPU <-> RX 580 parity!
+                          (let [m0-vf (PdeGrid.sum-channel &vf-cpu 0)]
+                            (do
+                              (VofLiquidPde.step-cpu! &vf-cpu  &p-shrp 0.15 24)
+                              (VofLiquidPde.step-cpu! &vf-blur &p-blur 0.15 24)
+                              (match (VofLiquidPipe.create-session ctx3 &vf-gpu 3)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create VofLiquidPipe RX 580 session"))
+                                (Result.Success vfsess)
+                                  (do
+                                    (PdeGpuSession.upload-fields! ctx3 &vfsess &vf-gpu)
+                                    (PdeGpuSession.step-resident-noblock! ctx3 &vfsess &vf-gpu &p-shrp 0.15 24)
+                                    (PdeGpuSession.download-fields! ctx3 &vfsess &vf-gpu)
+                                    ;; Measure diffuse interface volume `sum(alpha * (1 - alpha))` (smaller = sharper free surface!)
+                                    (let [m1-cpu  (PdeGrid.sum-channel &vf-cpu 0)
+                                          m1-gpu  (PdeGrid.sum-channel &vf-gpu 0)
+                                          w-shrp  0.0
+                                          w-blur  0.0
+                                          ac-mid  (PdeGrid.get-val &vf-cpu 0 18 16 16)
+                                          ag-mid  (PdeGrid.get-val &vf-gpu 0 18 16 16)]
+                                      (do
+                                        (for [vz 8 24]
+                                          (for [vy 8 24]
+                                            (for [vx 8 26]
+                                              (let [as (PdeGrid.get-val &vf-cpu  0 vx vy vz)
+                                                    ab (PdeGrid.get-val &vf-blur 0 vx vy vz)]
+                                                (do
+                                                  (set! w-shrp (+ w-shrp (* as (- 1.0 as))))
+                                                  (set! w-blur (+ w-blur (* ab (- 1.0 ab)))))))))
+                                        (set! state (Test.assert-true &state
+                                                      (and (< (/ (Double.abs (- m1-cpu m0-vf)) m0-vf) 0.0001)
+                                                           (and (< (/ (Double.abs (- m1-gpu m0-vf)) m0-vf) 0.0001)
+                                                                (< w-shrp (* 0.78 w-blur))))
+                                                      "div-vof conserves liquid mass (< 1e-4) while keeping free-surface > 22% sharper than unsharpened MC!"))
+                                        (set! state (Test.assert-true &state (< (Double.abs (- ac-mid ag-mid)) 0.0005)
+                                                      "div-vof CPU C99 and live Radeon RX 580 WGSL match within < 5e-4!"))))
+
+                                    ;; Part 2: Run full declarative `VofLiquidPipe.step-resident!` (VOF + GPU MG Chorin + Zero-Copy ALE Window Shift!)
+                                    (let [p-fly [1.10 0.02 4.5]]
+                                      (do
+                                        (for [st 0 10]
+                                          (VofLiquidPipe.step-resident! ctx3 &vfsess &vf-gpu &p-fly 0.16))
+                                        (PdeGpuSession.download-fields! ctx3 &vfsess &vf-gpu)
+                                        (PdeGpuSession.destroy! &vfsess)
+                                        (let [ox-after @(Vector3.x (PdeGrid.origin &vf-gpu))
+                                              m-after  (PdeGrid.sum-channel &vf-gpu 0)
+                                              div-fin  (PdeGrid.max-divergence &vf-gpu 1 2 3)]
+                                          (set! state (Test.assert-true &state
+                                                        (and (>= ox-after 4.0)
+                                                             (and (< (/ (Double.abs (- m-after m0-vf)) m0-vf) 0.01)
+                                                                  (< div-fin 0.45)))
+                                                        "Declarative VofLiquidPipe.step-resident! runs VOF + GPU MG Chorin + zero-copy ALE shift (ox >= +4) on RX 580!")))))))))))
+
+                      ;; 18D. Solid 32-Bit `PyramidBlas64` Voxel-Word Circuit + Blowable Obsidian Fuse on Live RX 580!
+                      (let [vpool   (RingPool.new 64 256)
+                            vblas   (PyramidBlas64.new &vpool 32 1)
+                            fg      (PdeGrid.new 3 32 512 1.0 1 0.0005 0.0001)
+                            tmelt   (Array.replicate 256 &2500.0f)
+                            f-par   [0.12 3.20]
+                            uz      (Uint32.from-long 0l)]
+                        (do
+                          ;; Configure `mat 7 = Gold` (`sigma = 40.0, T_melt = 1950 K`), `mat 4 = Obsidian Fuse` (`sigma = 0.25, T_melt = 1340 K`)
+                          (PdeGrid.set-material! &fg 7  40.0 2.0 1.5 false)
+                          (PdeGrid.set-material! &fg 4  0.25 0.2 0.9 false)
+                          (PdeGrid.set-material! &fg 20 40.0 2.0 2.0 true)
+                          (PdeGrid.set-material! &fg 21 40.0 2.0 2.0 true)
+                          (PdeGrid.set-solid-ambient! &fg 1 295.0)
+                          (Array.aset! &tmelt 4  1340.0f)
+                          (Array.aset! &tmelt 7  1950.0f)
+                          (Array.aset! &tmelt 20 2600.0f)
+                          (Array.aset! &tmelt 21 2600.0f)
+                          ;; Build 3D solid voxel circuit bar `x = 6..22, y = 16, z = 16`:
+                          ;;   `x = 6`: `+120V` Anode (`mat 20`), `x = 7..12`: Gold (`mat 7`),
+                          ;;   `x = 13..15`: Obsidian Fuse (`mat 4`), `x = 16..21`: Gold (`mat 7`), `x = 22`: `0V` Ground (`mat 21`)!
+                          ;;   (`sdf_q8 = 88` => `d = -0.50` solid voxel!)
+                          (for [vx 6 23]
+                            (let [mid (if (= vx 6) 20
+                                      (if (= vx 22) 21
+                                      (if (and (>= vx 13) (<= vx 15)) 4 7)))
+                                  w32 (Uint32.from-long (Long.from-int (+ mid (* 88 256))))]
+                              (PyramidBlas64.set-u32! &vblas &vpool vx 16 16 w32 true false)))
+                          ;; Stamp `+sdf_q8 > 0` (`sq = 152 => d = +0.30` exterior narrowband air halo) tagged with `mat 7 = Gold`
+                          ;; adjacent to the fuse (`y = 15`) to verify `PdeCoupling.sync-from-voxel-blas!` keeps air halo `mat = 0`!
+                          (for [vx 12 17]
+                            (let [w-halo (Uint32.from-long (Long.from-int (+ 7 (* 152 256))))]
+                              (PyramidBlas64.set-u32! &vblas &vpool vx 15 16 w-halo false false)))
+                          (ElectroFusePipe.bind-grid! &fg)
+                          (PdeCoupling.sync-from-voxel-blas! &fg &vblas &vpool 1 2 -1 true true)
+                          (set! state (Test.assert-true &state
+                                        (and (= 0 (PdeGrid.get-medium-tag &fg 14 15 16))
+                                             (= 4 (PdeGrid.get-medium-tag &fg 14 16 16)))
+                                        "PdeCoupling.sync-from-voxel-blas! isolates +sdf_q8 > 0 narrowband air-halo cells as mat = 0"))
+                          (PdeGrid.set-val! &fg 0 6  16 16 120.0)
+                          (PdeGrid.set-val! &fg 0 22 16 16 0.0)
+
+                          (match (ElectroFusePipe.create-session ctx3 &fg 2)
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create ElectroFusePipe RX 580 session"))
+                            (Result.Success fsess)
+                              (do
+                                (PdeGpuSession.upload-fields! ctx3 &fsess &fg)
+                                (for [st 0 12]
+                                  (ElectroFusePipe.step-resident! ctx3 &fsess &fg &f-par 0.15))
+                                (let [mod-cnt (PdeCoupling.writeback-to-voxel-blas-resident!
+                                                ctx3 &fsess &fg &vblas &vpool 1 2 -1 &tmelt 3.5 1.0)]
+                                  (do
+                                    (PdeGpuSession.download-fields! ctx3 &fsess &fg)
+                                    (PdeGpuSession.destroy! &fsess)
+                                    (let [w-gold1 (PyramidBlas64.get-u32 &vblas &vpool 9  16 16)
+                                          w-fuse  (PyramidBlas64.get-u32 &vblas &vpool 14 16 16)
+                                          w-gold2 (PyramidBlas64.get-u32 &vblas &vpool 18 16 16)
+                                          tk-fuse (PdeGrid.get-val &fg 1 14 16 16)
+                                          tk-gold (PdeGrid.get-val &fg 1 9  16 16)]
+                                      (set! state (Test.assert-true &state
+                                                    (and (> mod-cnt 0)
+                                                         (and (> tk-fuse 1450.0)
+                                                         (and (< tk-gold 900.0)
+                                                         (and (Uint32.= w-fuse uz)
+                                                         (and (not (Uint32.= w-gold1 uz))
+                                                              (not (Uint32.= w-gold2 uz)))))))
+                                                    "ElectroFusePipe + GPU voxel-word writeback blows Obsidian fuse open (T > 1340 K -> 0u) while Gold leads stay solid!")))))))))
+
+                      ;; 18E. Single-Encoder Non-Blocking Async `MapRead` `PdeAsyncSession` (`:f16` `SSP-RK3` + `cs_cpde_gather`) on Live RX 580!
+                      (let [ag-cpu (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            ag-gpu (PdeGrid.new 2 32 512 1.0 1 0.0005 0.0001)
+                            wpar   [1.40 0.04]
+                            wwgsl  (WaveRk3F16.wgsl)]
+                        (do
+                          (for [vz 13 19]
+                            (for [vy 13 19]
+                              (for [vx 13 19]
+                                (let [dx (- (Double.from-int vx) 15.5)
+                                      dy (- (Double.from-int vy) 15.5)
+                                      dz (- (Double.from-int vz) 15.5)
+                                      u0 (* 2.4 (Double.exp (* -0.45 (+ (* dx dx) (+ (* dy dy) (* dz dz))))))]
+                                  (do
+                                    (PdeGrid.set-val! &ag-cpu 0 vx vy vz u0)
+                                    (PdeGrid.set-val! &ag-gpu 0 vx vy vz u0)))))))
+                          (WaveRk3F16.step-cpu! &ag-cpu &wpar 0.08 4)
+                          (match (PdeAsyncSession.create ctx3 &wwgsl &ag-gpu 2 true 3 true)
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create PdeAsyncSession (:f16 :rk3 + compact gather) on RX 580"))
+                            (Result.Success asess)
+                              (let [na-sub (PdeAsyncSession.submit-burst! ctx3 asess &ag-gpu &wpar 0.08 4 true 7)
+                                    spins  0]
+                                (do
+                                  (while (and (not (PdeAsyncSession.ready? asess)) (< spins 100000))
+                                    (do
+                                      (PdeAsyncSession.poll! ctx3)
+                                      (set! spins (+ spins 1))))
+                                  (let [na-harv (PdeAsyncSession.harvest! asess &ag-gpu 7)
+                                        uc      (PdeGrid.get-val &ag-cpu 0 16 16 16)
+                                        ug      (PdeGrid.get-val &ag-gpu 0 16 16 16)
+                                        vc      (PdeGrid.get-val &ag-cpu 1 17 16 16)
+                                        vg      (PdeGrid.get-val &ag-gpu 1 17 16 16)]
+                                    (do
+                                      (PdeAsyncSession.destroy! ctx3 asess)
+                                      (set! state (Test.assert-true &state
+                                                    (and (> na-sub 0)
+                                                         (and (= na-harv na-sub)
+                                                              (and (< (Double.abs (- uc ug)) 0.015)
+                                                                   (< (Double.abs (- vc vg)) 0.015))))
+                                                    "PdeAsyncSession single-encoder :f16 SSP-RK3 + compact gather + non-blocking MapRead matches CPU (< 1.5e-2)!"))))))))
+
+                      ;; 18F. Generic Signed `(mat-prop 0..2)` + Unit-Blind Default `0.0` vs Opt-In `set-medium-ionization!` (CPU <-> RX 580)!
+                      (let [mg-cpu (PdeGrid.new 2 32 128 1.0 1 0.0005 0.0001)
+                            mg-gpu (PdeGrid.new 2 32 128 1.0 1 0.0005 0.0001)
+                            epar   (the (Array Double) [])
+                            mwgsl  (MatPropProbe.wgsl)]
+                        (do
+                          ;; Signed material coefficients (`p0 = -2.25, p1 = 0.0, p2 = 5.75` -> sum `3.50`) on `mat 12`,
+                          ;; and high field value `u = 2400.0` on open medium `mat 0`!
+                          (PdeGrid.set-material-props! &mg-cpu 12 -2.25 0.0 5.75 false)
+                          (PdeGrid.set-material-props! &mg-gpu 12 -2.25 0.0 5.75 false)
+                          (PdeGrid.set-medium-tag! &mg-cpu 8 8 8 12)
+                          (PdeGrid.set-medium-tag! &mg-gpu 8 8 8 12)
+                          (PdeGrid.set-val! &mg-cpu 0 8  8 8 1.0)
+                          (PdeGrid.set-val! &mg-gpu 0 8  8 8 1.0)
+                          (PdeGrid.set-val! &mg-cpu 0 10 8 8 2400.0)
+                          (PdeGrid.set-val! &mg-gpu 0 10 8 8 2400.0)
+                          (MatPropProbe.step-cpu! &mg-cpu &epar 0.05 1)
+                          (let [ok-off (PdeWGPU.step-gpu! ctx3 &mwgsl &mg-gpu &epar 0.05 1)
+                                uc-sum (PdeGrid.get-val &mg-cpu 0 8  8 8)
+                                ug-sum (PdeGrid.get-val &mg-gpu 0 8  8 8)
+                                sc-off (PdeGrid.get-val &mg-cpu 1 10 8 8)
+                                sg-off (PdeGrid.get-val &mg-gpu 1 10 8 8)]
+                            (do
+                              (set! state (Test.assert-true &state
+                                            (and ok-off
+                                                 (and (< (Double.abs (- uc-sum 3.50)) 0.0001)
+                                                 (and (< (Double.abs (- ug-sum 3.50)) 0.0001)
+                                                 (and (= 0.0 sc-off) (= 0.0 sg-off)))))
+                                            "Signed (mat-prop 0..2) matches CPU/GPU (3.50) & unit-blind mat 0 stays exact 0.0 at u = 2400 by default!"))
+                              ;; Now opt into medium ionization (`thresh = 1400, span = 2000, peak = 0.75` => at `2400`, `0.75 * 0.5^2 = 0.1875`)!
+                              (PdeGrid.set-medium-ionization! &mg-cpu 1400.0 2000.0 0.75)
+                              (PdeGrid.set-medium-ionization! &mg-gpu 1400.0 2000.0 0.75)
+                              (PdeGrid.set-val! &mg-cpu 0 10 8 8 2400.0)
+                              (PdeGrid.set-val! &mg-gpu 0 10 8 8 2400.0)
+                              (MatPropProbe.step-cpu! &mg-cpu &epar 0.05 1)
+                              (let [ok-on (PdeWGPU.step-gpu! ctx3 &mwgsl &mg-gpu &epar 0.05 1)
+                                    sc-on (PdeGrid.get-val &mg-cpu 1 10 8 8)
+                                    sg-on (PdeGrid.get-val &mg-gpu 1 10 8 8)]
+                                (set! state (Test.assert-true &state
+                                              (and ok-on
+                                                   (and (< (Double.abs (- sc-on 0.1875)) 0.0001)
+                                                        (< (Double.abs (- sg-on 0.1875)) 0.0001)))
+                                              "Opt-in PdeGrid.set-medium-ionization! matches CPU & RX 580 WGSL (0.1875 at u = 2400)!")))))))
 
                       (WGPU.free-context ctx3))))))))
 

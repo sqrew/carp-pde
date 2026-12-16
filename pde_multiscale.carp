@@ -120,7 +120,7 @@
                 (for [lx 0 4]
                   (let [bit (PyramidBlas64.local-bit lx ly lz)]
                     (when (not (cblas-bit? slo shi bit))
-                      (let [rho (cpde-f2d @(Array.unsafe-nth sbuf (+ cb bit)))]
+                      (let [rho (cinterop-f2d @(Array.unsafe-nth sbuf (+ cb bit)))]
                         (when (> (Double.abs rho) eps)
                           (let [wx  (+ ox (* (+ (Double.from-int (+ (* bx 4) lx)) 0.5) h))
                                 wy  (+ oy (* (+ (Double.from-int (+ (* by 4) ly)) 0.5) h))
@@ -178,9 +178,9 @@
                 (for [lx 0 4]
                   (let [bit (PyramidBlas64.local-bit lx ly lz)]
                     (when (not (cblas-bit? slo shi bit))
-                      (let [jx (cpde-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jx-ch 64) bit))))
-                            jy (cpde-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jy-ch 64) bit))))
-                            jz (cpde-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jz-ch 64) bit))))
+                      (let [jx (cinterop-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jx-ch 64) bit))))
+                            jy (cinterop-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jy-ch 64) bit))))
+                            jz (cinterop-f2d @(Array.unsafe-nth sbuf (+ sb (+ (* jz-ch 64) bit))))
                             j2 (+ (* jx jx) (+ (* jy jy) (* jz jz)))]
                         (when (> j2 eps2)
                           (let [wx   (+ ox (* (+ (Double.from-int (+ (* bx 4) lx)) 0.5) h))
@@ -213,14 +213,14 @@
           nn   @(MlasTree.node-count tree)]
       (when (> na 0)
         (cpde-eval-mlas-grid-c
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
           @(PyramidBlas64.bdim blas)
           @(PdeGrid.n-ch g)
-          (cblas-int-arr-ptr &act) na
-          (cblas-dbl-arr-ptr (MlasTree.nodes-m24 tree))
-          (cblas-int-arr-ptr (MlasTree.nodes-meta4 tree))
+          (cinterop-i32-arr-ptr &act) na
+          (cinterop-f64-arr-ptr (MlasTree.nodes-m24 tree))
+          (cinterop-i32-arr-ptr (MlasTree.nodes-meta4 tree))
           nn
           @(Vector3.x orig) @(Vector3.y orig) @(Vector3.z orig)
           h (if (>= theta 0.0) theta 0.45) coupling (* 0.55 h)
@@ -237,14 +237,14 @@
           nn   @(MlasTree.node-count tree)]
       (when (> na 0)
         (cpde-eval-mlas-grid-c
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas))
-          (cpde-flt-arr-ptr (PdeGrid.src-buf g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
           @(PyramidBlas64.bdim blas)
           @(PdeGrid.n-ch g)
-          (cblas-int-arr-ptr &act) na
-          (cblas-dbl-arr-ptr (MlasTree.nodes-m24 tree))
-          (cblas-int-arr-ptr (MlasTree.nodes-meta4 tree))
+          (cinterop-i32-arr-ptr &act) na
+          (cinterop-f64-arr-ptr (MlasTree.nodes-m24 tree))
+          (cinterop-i32-arr-ptr (MlasTree.nodes-meta4 tree))
           nn
           @(Vector3.x orig) @(Vector3.y orig) @(Vector3.z orig)
           h (if (>= theta 0.0) theta 0.45) coupling (* 0.55 h)

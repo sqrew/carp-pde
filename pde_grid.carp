@@ -19,18 +19,6 @@
 (use Double)
 (use Vector3)
 
-(deftemplate cpde-flt-arr-ptr (Fn [(Ref (Array Float))] (Ptr Float))
-  "float* $NAME(Array* a)" "$DECL { return (float*)a->data; }")
-
-(deftemplate cpde-d2f (Fn [Double] Float)
-  "float $NAME(double x)" "$DECL { return (float)x; }")
-
-(deftemplate cpde-f2d (Fn [Float] Double)
-  "double $NAME(float x)" "$DECL { return (double)x; }")
-
-(deftemplate cpde-u8-arr-ptr (Fn [(Ref (Array Byte))] (Ptr Byte))
-  "uint8_t* $NAME(Array* a)" "$DECL { return (uint8_t*)a->data; }")
-
 (deftemplate cpde-solid-fold-payload (Fn [Int] Uint32)
   "uint32_t $NAME(int mat_id)"
   "$DECL { return CPDE_SOLID_FOLD_TAG | ((uint32_t)mat_id & 0xFFu); }")
@@ -63,6 +51,42 @@
                 int bd, int nch, int wm, int* act, int na,
                 int pch, int rch, int tch, int lmode, double alpha, double cscale, double h, double om)"
   "$DECL { return cpde_helmholtz_jacobi_sweep_ex(dir, hdr, sf, df, mp, lut, fpal, samb, smask, bd, nch, wm, act, na, pch, rch, tch, lmode, (float)alpha, (float)cscale, (float)h, (float)om); }")
+
+(deftemplate cpde-helmholtz-rbsor-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Float)
+       (Ptr Float) (Ptr Float) Int
+       Int Int Int (Ptr Int) Int Int Int Int Int Double Double Double Double] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, float* pb, uint8_t* mp, float* lut,
+                float* fpal, float* samb, int smask,
+                int bd, int nch, int wm, int* act, int na,
+                int pch, int rch, int tch, int lmode, double alpha, double cscale, double h, double om)"
+  "$DECL { return cpde_helmholtz_rbsor_sweep_ex(dir, hdr, pb, mp, lut, fpal, samb, smask, bd, nch, wm, act, na, pch, rch, tch, lmode, (float)alpha, (float)cscale, (float)h, (float)om); }")
+
+(deftemplate cpde-sync-active-ch-c
+  (Fn [(Ptr Uint32) (Ptr Float) (Ptr Float) Int (Ptr Int) Int Int] ())
+  "void $NAME(uint32_t* dir, float* sf, float* df, int nch, int* act, int na, int ch)"
+  "$DECL { cpde_sync_active_channel_c(dir, sf, df, nch, act, na, ch); }")
+
+(deftemplate cpde-helmholtz-pcg-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Float)
+       (Ptr Float) (Ptr Float) Int
+       Int Int Int (Ptr Int) Int Int Int Int Int Double Double Double Int Double (Ptr Int)] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, float* pb, float* db, uint8_t* mp, float* lut,
+                float* fpal, float* samb, int smask,
+                int bd, int nch, int wm, int* act, int na,
+                int pch, int rch, int tch, int lmode, double alpha, double cscale, double h,
+                int maxit, double tol, int* out_it)"
+  "$DECL { return cpde_solve_helmholtz_pcg_ex(dir, hdr, pb, db, mp, lut, fpal, samb, smask, bd, nch, wm, act, na, pch, rch, tch, lmode, alpha, cscale, h, maxit, tol, out_it); }")
+
+(deftemplate cpde-rk3-copy-f32-c
+  (Fn [(Ptr Uint32) Int (Ptr Float) (Ptr Float) Int] ())
+  "void $NAME(uint32_t* dir, int nb, float* sf, float* dc, int nch)"
+  "$DECL { cpde_rk3_copy_live_f32_c(dir, nb, sf, dc, nch); }")
+
+(deftemplate cpde-rk3-copy-f16-c
+  (Fn [(Ptr Uint32) Int (Ptr Uint32) (Ptr Uint32) Int] ())
+  "void $NAME(uint32_t* dir, int nb, uint32_t* sh, uint32_t* dc, int nch)"
+  "$DECL { cpde_rk3_copy_live_f16_c(dir, nb, sh, dc, nch); }")
 
 (deftemplate cpde-helmholtz-coarse-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Float)
@@ -101,11 +125,6 @@
   "void $NAME(float* sf, uint32_t* dh, int pcap, int nch)"
   "$DECL { cpde_pack_f32_buf_to_f16(sf, dh, pcap, nch); }")
 
-(deftemplate cpde-pack2x16-c
-  (Fn [Float Float] Uint32)
-  "uint32_t $NAME(float a, float b)"
-  "$DECL { return cpde_pack2x16(a, b); }")
-
 (deftemplate cpde-unpack-f16-c
   (Fn [(Ptr Uint32) (Ptr Float) Int Int] ())
   "void $NAME(uint32_t* sh, float* df, int pcap, int nch)"
@@ -129,6 +148,13 @@
                 int bd, int nch, int wm, int smask, int dch, int sch, double h, int sw, int rst)"
   "$DECL { return cpde_solve_eikonal_fsm_c(dir, hdr, sf, df, mp, lut, fpal, bd, nch, wm, smask, dch, sch, (float)h, sw, rst); }")
 
+(deftemplate cpde-channel-com-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       Int Int Int Double Double Double Double (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* fpal,
+              int bd, int nch, int mch, double ox, double oy, double oz, double h, double* out4)"
+  "$DECL { cpde_channel_com_c(dir, hdr, sf, fpal, bd, nch, mch, ox, oy, oz, h, out4); }")
+
 (deftype PdeGrid [
   pool           RingPool
   blas           PyramidBlas64
@@ -145,7 +171,7 @@
   f16-a          (Array Uint32) ;; `pool_cap * ((n_ch+1)/2) * 64` packed `pack2x16float` words (50% VRAM!)
   f16-b          (Array Uint32) ;; `pool_cap * ((n_ch+1)/2) * 64` packed `pack2x16float` words
   mat-pool       (Array Byte)   ;; `pool_cap * 64` material tags (`0 = open`, `1..255 = solid / wire / electrode`)
-  mat-lut        (Array Float)  ;; `256 * 4` programmable material LUT: `[sigma, thermal_k, tensile_scale, is_dirichlet]`
+  mat-lut        (Array Float)  ;; `256 * 4 + 4` programmable material LUT (`[prop0, prop1, prop2, is_dirichlet]` + opt-in medium breakdown)
   woken-mark     (Array Int)
   step-gen       Int
   fold-eps       Double         ;; `> 0.0` enables uniform non-zero `FOLD_BIT` state-palette folding + cut-cell preserve-sleep!
@@ -154,6 +180,8 @@
   solid-ch-mask  Int            ;; Bitmask of conjugate `:solid-channels` (`1 << ch` diffuses inside `solid = 1` walls!)
   solid-ambient  (Array Float)  ;; `8` ambient channel values for folded cold `CPDE_SOLID_FOLD_TAG` bricks
   unfolded-slots (Array Int)    ;; Newly-unfolded `RingPool` `pid`s during `apply-lifecycle!` (for surgical GPU sync!)
+  buf-c          (Array Float)  ;; Lazy `0`-overhead stage-0 snapshot buffer for 3-stage `SSP-RK3` (`:integrator :rk3`)
+  f16-c          (Array Uint32) ;; Lazy `0`-overhead `:f16` stage-0 snapshot buffer for 3-stage `SSP-RK3`
 ])
 
 (defmodule PdeGrid
@@ -187,7 +215,7 @@
           ha     (Array.replicate nh &uz)
           hb     (Array.replicate nh &uz)
           mp     (Array.replicate nm &bz)
-          lut    (Array.replicate 1024 &fz)
+          lut    (Array.replicate 1028 &fz)
           fpal   (Array.replicate 512 &fz)
           samb   (Array.replicate 8 &fz)
           mrk    (Array.replicate nb &0)
@@ -197,9 +225,9 @@
           we     (if (> wake-eps 0.0) wake-eps 0.0005)
           se     (if (and (> sleep-eps 0.0) (< sleep-eps we)) sleep-eps (* 0.30 we))]
       (do
-        (cpde-init-mat-lut-c (cpde-flt-arr-ptr &lut))
+        (cpde-init-mat-lut-c (cinterop-f32-arr-ptr &lut))
         (PdeGrid.init rp pb nch pcap h orig wm we se 0 ba bb ha hb mp lut mrk 1
-                      0.0 fpal 0 0 samb []))))
+                      0.0 fpal 0 0 samb [] [] []))))
 
   (defn set-origin-pos! [g pos]
     (PdeGrid.set-origin! g @pos))
@@ -213,7 +241,7 @@
   ;; Set default ambient value of channel `ch` inside cold folded `CPDE_SOLID_FOLD_TAG` bricks (e.g. `295.0` for `temp`)!
   (defn set-solid-ambient! [g ch val]
     (when (and (>= ch 0) (< ch 8))
-      (Array.aset! (PdeGrid.solid-ambient g) ch (cpde-d2f val))))
+      (Array.aset! (PdeGrid.solid-ambient g) ch (cinterop-d2f val))))
 
   (defn set-solid-channels-mask! [g mask]
     (PdeGrid.set-solid-ch-mask! g mask))
@@ -229,23 +257,48 @@
             (set! cnt (+ cnt 1))))
         cnt)))
 
+  ;; Configure generic 256-entry material properties `(mat-prop 0..2)` + Dirichlet pin flag for `mat-id` (`0..255`).
+  ;; Accepts any signed real values for `p0`, `p1`, and `p2` (e.g. potential wells, refractive indices, reaction rates).
+  (defn set-material-props! [g mat-id p0 p1 p2 dirichlet?]
+    (let [m   (Int.bit-and mat-id 255)
+          b   (* m 4)
+          lut (PdeGrid.mat-lut g)]
+      (do
+        (Array.aset! lut (+ b 0) (cinterop-d2f p0))
+        (Array.aset! lut (+ b 1) (cinterop-d2f p1))
+        (Array.aset! lut (+ b 2) (cinterop-d2f p2))
+        (Array.aset! lut (+ b 3) (if dirichlet? 1.0f 0.0f)))))
+
   ;; Configure programmable 256-entry material properties for `mat-id` (`0..255`):
   ;;   `sigma`         : Electrical conductivity (`>= 0.0`)
   ;;   `thermal-k`     : Thermal conductivity (`>= 0.0`)
   ;;   `tensile-scale` : Wall hoop-stress tensile resistance multiplier (`> 0.0`; e.g. `0.25` Glass, `4.0` Titanium!)
   ;;   `dirichlet?`    : `true` if fixed-potential electrode terminal (preserves prescribed voltage!)
   (defn set-material! [g mat-id sigma thermal-k tensile-scale dirichlet?]
-    (let [m   (Int.bit-and mat-id 255)
-          b   (* m 4)
-          lut (PdeGrid.mat-lut g)]
+    (set-material-props! g mat-id
+      (if (> sigma 0.0) sigma 0.0)
+      (if (> thermal-k 0.0) thermal-k 0.0)
+      (if (> tensile-scale 0.0001) tensile-scale 0.0001)
+      dirichlet?))
+
+  ;; Opt-in field-driven medium (`mat == 0`) breakdown / ionization for `mat-sigma`, `div-cond`, `joule-heat`,
+  ;; and variable-sigma Poisson/Helmholtz solvers (`0.0` / disabled by default!).
+  ;; When `peak > 0.0` and `field > thresh`, `sigma(0, field) = peak * min(1, (field - thresh) / span)^2`.
+  (defn set-medium-ionization! [g thresh span peak]
+    (let [lut (PdeGrid.mat-lut g)
+          sp  (if (> span 0.000001) span 0.000001)
+          pk  (if (> peak 0.0) peak 0.0)]
       (do
-        (Array.aset! lut (+ b 0) (cpde-d2f (if (> sigma 0.0) sigma 0.0)))
-        (Array.aset! lut (+ b 1) (cpde-d2f (if (> thermal-k 0.0) thermal-k 0.0)))
-        (Array.aset! lut (+ b 2) (cpde-d2f (if (> tensile-scale 0.0001) tensile-scale 0.0001)))
-        (Array.aset! lut (+ b 3) (if dirichlet? 1.0f 0.0f)))))
+        (Array.aset! lut 1024 (cinterop-d2f thresh))
+        (Array.aset! lut 1025 (cinterop-d2f (/ 1.0 sp)))
+        (Array.aset! lut 1026 (cinterop-d2f pk))
+        (Array.aset! lut 1027 0.0f))))
+
+  (defn disable-medium-ionization! [g]
+    (set-medium-ionization! g 0.0 1.0 0.0))
 
   (defn reset-materials! [g]
-    (cpde-init-mat-lut-c (cpde-flt-arr-ptr (PdeGrid.mat-lut g))))
+    (cpde-init-mat-lut-c (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))))
 
   (defn dim [g] @(PyramidBlas64.dim (PdeGrid.blas g)))
   (defn bdim [g] @(PyramidBlas64.bdim (PdeGrid.blas g)))
@@ -271,22 +324,59 @@
   (defn dst-f16 [g]
     (if (= @(PdeGrid.ping g) 0) (PdeGrid.f16-b g) (PdeGrid.f16-a g)))
 
+  (defn rk-buf [g]
+    (PdeGrid.buf-c g))
+
+  (defn rk-f16 [g]
+    (PdeGrid.f16-c g))
+
+  ;; Lazily allocate `buf-c` once and snapshot live unfolded slots of `(src-buf g)` for 3-stage `SSP-RK3`!
+  (defn snapshot-rk3-f32! [g]
+    (let [nf   (Array.length (PdeGrid.buf-a g))
+          blas (PdeGrid.blas g)
+          dir  (PyramidBlas64.dir blas)]
+      (do
+        (when (< (Array.length (PdeGrid.buf-c g)) nf)
+          (PdeGrid.set-buf-c! g (Array.replicate nf &0.0f)))
+        (cpde-rk3-copy-f32-c
+          (cinterop-u32-arr-ptr dir)
+          (Array.length dir)
+          (cinterop-f32-arr-ptr (src-buf g))
+          (cinterop-f32-arr-ptr (PdeGrid.buf-c g))
+          @(PdeGrid.n-ch g)))))
+
+  ;; Lazily allocate `f16-c` once and snapshot live unfolded slots of `(src-f16 g)` for `:storage :f16` `SSP-RK3`!
+  (defn snapshot-rk3-f16! [g]
+    (let [nh   (Array.length (PdeGrid.f16-a g))
+          uz   (u32-z)
+          blas (PdeGrid.blas g)
+          dir  (PyramidBlas64.dir blas)]
+      (do
+        (when (< (Array.length (PdeGrid.f16-c g)) nh)
+          (PdeGrid.set-f16-c! g (Array.replicate nh &uz)))
+        (cpde-rk3-copy-f16-c
+          (cinterop-u32-arr-ptr dir)
+          (Array.length dir)
+          (cinterop-u32-arr-ptr (src-f16 g))
+          (cinterop-u32-arr-ptr (PdeGrid.f16-c g))
+          @(PdeGrid.n-ch g)))))
+
   (defn pack-to-f16! [g]
-    (cpde-pack-f16-c (cpde-flt-arr-ptr (src-buf g))
-                     (cslab-arr-ptr (src-f16 g))
+    (cpde-pack-f16-c (cinterop-f32-arr-ptr (src-buf g))
+                     (cinterop-u32-arr-ptr (src-f16 g))
                      @(PdeGrid.pool-cap g)
                      @(PdeGrid.n-ch g)))
 
   (defn unpack-from-f16! [g]
-    (cpde-unpack-f16-c (cslab-arr-ptr (src-f16 g))
-                       (cpde-flt-arr-ptr (src-buf g))
+    (cpde-unpack-f16-c (cinterop-u32-arr-ptr (src-f16 g))
+                       (cinterop-f32-arr-ptr (src-buf g))
                        @(PdeGrid.pool-cap g)
                        @(PdeGrid.n-ch g)))
 
   (defn flip-ping! [g]
     (PdeGrid.set-ping! g (if (= @(PdeGrid.ping g) 0) 1 0)))
 
-  (defn- zero-slot! [g pid]
+  (defn zero-slot! [g pid]
     (let [nch    @(PdeGrid.n-ch g)
           npairs (/ (+ nch 1) 2)
           base   (* (* pid nch) 64)
@@ -316,6 +406,7 @@
   (defn clear! [g]
     (let [nb  (Array.length (PdeGrid.woken-mark g))
           nf  (Array.length (PdeGrid.buf-a g))
+          nfc (Array.length (PdeGrid.buf-c g))
           nm  (Array.length (PdeGrid.mat-pool g))
           bz  (byte-z)]
       (do
@@ -325,12 +416,18 @@
           (do
             (Array.aset! (PdeGrid.buf-a g) i 0.0f)
             (Array.aset! (PdeGrid.buf-b g) i 0.0f)))
-        (let [nh (Array.length (PdeGrid.f16-a g))
-              uz (u32-z)]
-          (for [i 0 nh]
-            (do
-              (Array.aset! (PdeGrid.f16-a g) i uz)
-              (Array.aset! (PdeGrid.f16-b g) i uz))))
+        (for [i 0 nfc]
+          (Array.aset! (PdeGrid.buf-c g) i 0.0f))
+        (let [nh  (Array.length (PdeGrid.f16-a g))
+              nhc (Array.length (PdeGrid.f16-c g))
+              uz  (u32-z)]
+          (do
+            (for [i 0 nh]
+              (do
+                (Array.aset! (PdeGrid.f16-a g) i uz)
+                (Array.aset! (PdeGrid.f16-b g) i uz)))
+            (for [i 0 nhc]
+              (Array.aset! (PdeGrid.f16-c g) i uz))))
         (for [i 0 nm] (Array.aset! (PdeGrid.mat-pool g) i bz))
         (for [i 0 512] (Array.aset! (PdeGrid.fold-pal g) i 0.0f))
         (PdeGrid.set-fold-used! g 0)
@@ -340,7 +437,7 @@
         (PdeGrid.set-step-gen! g 1))))
 
   ;; Pack slot `pid`'s current active `src-buf` floats into `f16-a` & `f16-b` (`pack2x16float`)
-  (defn- sync-slot-f16-both! [g pid]
+  (defn sync-slot-f16-both! [g pid]
     (let [nch    @(PdeGrid.n-ch g)
           npairs (/ (+ nch 1) 2)
           fbase  (* (* pid nch) 64)
@@ -354,13 +451,13 @@
           (for [bit 0 64]
             (let [v0 @(Array.unsafe-nth sb (+ fbase (+ (* c0 64) bit)))
                   v1 (if (< c1 nch) @(Array.unsafe-nth sb (+ fbase (+ (* c1 64) bit))) 0.0f)
-                  pk (cpde-pack2x16-c v0 v1)
+                  pk (cinterop-pack2x16 v0 v1)
                   hi (+ hbase (+ (* pr 64) bit))]
               (do
                 (Array.aset! ha hi pk)
                 (Array.aset! hb-arr hi pk))))))))
 
-  (defn- queue-unfolded-slot! [g pid]
+  (defn queue-unfolded-slot! [g pid]
     (let [us    (PdeGrid.unfolded-slots g)
           seen? false]
       (do
@@ -369,6 +466,39 @@
             (set! seen? true)))
         (when (not seen?)
           (Array.push-back! us pid)))))
+
+  ;; Mark a specific `RingPool` slot `pid`, voxel bounding box `[x0..x1, y0..y1, z0..z1]`, or all unfolded slots
+  ;; for surgical GPU upload (so partial CPU edits never overwrite untouched expanding outer plume bricks in VRAM!).
+  (defn mark-slot-dirty! [g pid]
+    (when (> pid 0)
+      (queue-unfolded-slot! g pid)))
+
+  (defn mark-box-slots-dirty! [g x0 x1 y0 y1 z0 z1]
+    (let [blas (PdeGrid.blas g)
+          bd   @(PyramidBlas64.bdim blas)
+          bx0  (Int.clamp 0 (- bd 1) (/ (min x0 x1) 4))
+          bx1  (Int.clamp 0 (- bd 1) (/ (max x0 x1) 4))
+          by0  (Int.clamp 0 (- bd 1) (/ (min y0 y1) 4))
+          by1  (Int.clamp 0 (- bd 1) (/ (max y0 y1) 4))
+          bz0  (Int.clamp 0 (- bd 1) (/ (min z0 z1) 4))
+          bz1  (Int.clamp 0 (- bd 1) (/ (max z0 z1) 4))
+          uz   (u32-z)]
+      (for [bz bz0 (+ bz1 1)]
+        (for [by by0 (+ by1 1)]
+          (for [bx bx0 (+ bx1 1)]
+            (let [bi (PyramidBlas64.brick-index blas bx by bz)
+                  sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+              (when (and (not (Uint32.= sl uz)) (not (cblas-fold? sl)))
+                (queue-unfolded-slot! g (cblas-payload-int sl)))))))))
+
+  (defn mark-all-slots-dirty! [g]
+    (let [dir (PyramidBlas64.dir (PdeGrid.blas g))
+          nb  (Array.length dir)
+          uz  (u32-z)]
+      (for [bi 0 nb]
+        (let [sl @(Array.unsafe-nth dir bi)]
+          (when (and (not (Uint32.= sl uz)) (not (cblas-fold? sl)))
+            (queue-unfolded-slot! g (cblas-payload-int sl)))))))
 
   ;; Populate all 64 voxels of newly-unfolded `RingPool` slot `pid` from `fold-pal[pal-id]`!
   (defn- fill-slot-from-palette! [g pid pal-id]
@@ -418,8 +548,8 @@
   (defn- mat-conductive-in-lut? [g mat-id]
     (let [m   (Int.bit-and mat-id 255)
           lut (PdeGrid.mat-lut g)
-          sig (cpde-f2d @(Array.unsafe-nth lut (+ (* m 4) 0)))
-          kap (cpde-f2d @(Array.unsafe-nth lut (+ (* m 4) 1)))]
+          sig (cinterop-f2d @(Array.unsafe-nth lut (+ (* m 4) 0)))
+          kap (cinterop-f2d @(Array.unsafe-nth lut (+ (* m 4) 1)))]
       (or (> sig 0.000001) (> kap 0.000001))))
 
   ;; Intern `mean-vals[0..n_ch)` into `fold-pal` (`<= 64` entries), reusing existing entries within `0.25 * fold-eps`!
@@ -437,7 +567,7 @@
               (do
                 (for [c 0 nch]
                   (let [df (Double.abs (- @(Array.unsafe-nth mean-vals c)
-                                          (cpde-f2d @(Array.unsafe-nth fpal (+ pb c)))))]
+                                          (cinterop-f2d @(Array.unsafe-nth fpal (+ pb c)))))]
                     (when (> df tol) (set! ok? false))))
                 (when ok? (set! found p))))))
         (if (>= found 0)
@@ -447,7 +577,7 @@
               (do
                 (for [c 0 8]
                   (Array.aset! fpal (+ pb c)
-                    (if (< c nch) (cpde-d2f @(Array.unsafe-nth mean-vals c)) 0.0f)))
+                    (if (< c nch) (cinterop-d2f @(Array.unsafe-nth mean-vals c)) 0.0f)))
                 (PdeGrid.set-fold-used! g (+ used 1))
                 used))
             -1)))))
@@ -581,7 +711,7 @@
                 (do
                   (for [bit 0 64]
                     (let [m-id   (Byte.to-int @(Array.unsafe-nth mp (+ (* pid 64) bit)))
-                          is-dir (> (cpde-f2d @(Array.unsafe-nth (PdeGrid.mat-lut g) (+ (* (Int.bit-and m-id 255) 4) 3))) 0.5)]
+                          is-dir (> (cinterop-f2d @(Array.unsafe-nth (PdeGrid.mat-lut g) (+ (* (Int.bit-and m-id 255) 4) 3))) 0.5)]
                       (when (not is-dir)
                         (do
                           (for [c 0 nch]
@@ -610,13 +740,13 @@
                   (do
                     (for [c 0 nch]
                       (let [cb   (+ base (* c 64))
-                            v0   (cpde-f2d @(Array.unsafe-nth sbuf cb))
+                            v0   (cinterop-f2d @(Array.unsafe-nth sbuf cb))
                             vmin v0
                             vmax v0
                             vsum 0.0]
                         (do
                           (for [bit 0 64]
-                            (let [v  (cpde-f2d @(Array.unsafe-nth sbuf (+ cb bit)))
+                            (let [v  (cinterop-f2d @(Array.unsafe-nth sbuf (+ cb bit)))
                                   av (Double.abs v)]
                               (do
                                 (when (< v vmin) (set! vmin v))
@@ -658,17 +788,15 @@
                   (Array.aset! hdr (+ hb 5) z)))))))))
 
   ;; Apply post-substep frontier halo dilation & quiescent vacuum / state-palette brick GC!
+  ;; Note: preserves any pre-existing `unfolded-slots` not yet flushed to GPU!
   (defn apply-lifecycle! [g act dil peaks]
     (let [blas (PdeGrid.blas g)
           bd   @(PyramidBlas64.bdim blas)
           bd2  (* bd bd)
           na   (Array.length act)
           seps @(PdeGrid.sleep-eps g)
-          gen  (+ @(PdeGrid.step-gen g) 1)
-          us   (PdeGrid.unfolded-slots g)]
+          gen  (+ @(PdeGrid.step-gen g) 1)]
       (do
-        (while (> (Array.length us) 0)
-          (ignore (Array.pop-back! us)))
         (PdeGrid.set-step-gen! g gen)
         ;; 1. Dilate 18 face+edge frontier neighbors where border `|u| > wake_eps`
         (for [k 0 na]
@@ -848,6 +976,24 @@
                   (Array.aset! (PdeGrid.mat-pool g) (+ (* pid 64) bit)
                                (Byte.from-int (Int.bit-and mat-id 255)))))))))))
 
+  ;; Read the material tag (`0..255`) at voxel `(vx, vy, vz)` (handling `CPDE_SOLID_FOLD_TAG` folded bricks).
+  (defn get-medium-tag [g vx vy vz]
+    (let [blas (PdeGrid.blas g)
+          dm   @(PyramidBlas64.dim blas)]
+      (if (not (and (>= vx 0) (and (< vx dm) (and (>= vy 0) (and (< vy dm) (and (>= vz 0) (< vz dm)))))))
+        (if (= @(PdeGrid.wall-mode g) 1) 1 0)
+        (let [bi (PyramidBlas64.brick-index blas (/ vx 4) (/ vy 4) (/ vz 4))
+              sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+          (if (Uint32.= sl (u32-z))
+            0
+            (if (cblas-fold? sl)
+              (if (cpde-is-solid-fold sl)
+                (Int.bit-and (cinterop-u2i sl) 255)
+                0)
+              (let [pid (cblas-payload-int sl)
+                    bit (PyramidBlas64.local-bit (Int.bit-and vx 3) (Int.bit-and vy 3) (Int.bit-and vz 3))]
+                (Byte.to-int @(Array.unsafe-nth (PdeGrid.mat-pool g) (+ (* pid 64) bit))))))))))
+
   ;; Write `val` into channel `ch` at voxel `(vx, vy, vz)` (waking its brick + 6 face neighbors!
   ;; Also writes into `solid = 1` voxels whenever `ch` is a conjugate `:solid-channels` channel!).
   (defn set-val! [g ch vx vy vz val]
@@ -898,7 +1044,7 @@
                       shi @(Array.unsafe-nth hdr (+ hb 3))]
                   (when (or sch? (not (cblas-bit? slo shi bit)))
                     (let [idx (+ (* (* pid nch) 64) (+ (* ch 64) bit))
-                          fv  (cpde-d2f val)
+                          fv  (cinterop-d2f val)
                           olo @(Array.unsafe-nth hdr (+ hb 0))
                           ohi @(Array.unsafe-nth hdr (+ hb 1))
                           alo @(Array.unsafe-nth hdr (+ hb 4))
@@ -933,9 +1079,9 @@
             0.0
             (if (cblas-fold? sl)
               (if (cpde-is-solid-fold sl)
-                (if sch? (cpde-f2d @(Array.unsafe-nth (PdeGrid.solid-ambient g) ch)) 0.0)
+                (if sch? (cinterop-f2d @(Array.unsafe-nth (PdeGrid.solid-ambient g) ch)) 0.0)
                 (if (cpde-is-state-fold sl)
-                  (cpde-f2d @(Array.unsafe-nth (PdeGrid.fold-pal g)
+                  (cinterop-f2d @(Array.unsafe-nth (PdeGrid.fold-pal g)
                                (+ (* (cpde-state-fold-pal-id sl) 8) ch)))
                   (if (= ch 0)
                     (* (Double.from-int (Int.bit-and (cblas-payload-int sl) 65535)) (/ 1.0 256.0))
@@ -948,7 +1094,7 @@
                     shi @(Array.unsafe-nth hdr (+ hb 3))]
                 (if (and (cblas-bit? slo shi bit) (not sch?))
                   0.0
-                  (cpde-f2d @(Array.unsafe-nth (src-buf g)
+                  (cinterop-f2d @(Array.unsafe-nth (src-buf g)
                                (+ (* (* pid nch) 64) (+ (* ch 64) bit))))))))))))
 
   ;; Integrate total conserved sum of channel `ch` across active, sleeping, AND `CPDE_STATE_FOLD_TAG` bricks!
@@ -970,10 +1116,10 @@
             (when (not (Uint32.= sl z))
               (if (cblas-fold? sl)
                 (if (cpde-is-state-fold sl)
-                  (set! tot (+ tot (* 64.0 (cpde-f2d @(Array.unsafe-nth fpal
+                  (set! tot (+ tot (* 64.0 (cinterop-f2d @(Array.unsafe-nth fpal
                                                         (+ (* (cpde-state-fold-pal-id sl) 8) ch))))))
                   (when (and sch? (cpde-is-solid-fold sl))
-                    (set! tot (+ tot (* 64.0 (cpde-f2d @(Array.unsafe-nth samb ch)))))))
+                    (set! tot (+ tot (* 64.0 (cinterop-f2d @(Array.unsafe-nth samb ch)))))))
                 (let [pid  (cblas-payload-int sl)
                       hb   (* pid 8)
                       slo  @(Array.unsafe-nth hdr (+ hb 2))
@@ -981,7 +1127,7 @@
                       base (+ (* (* pid nch) 64) (* ch 64))]
                   (for [bit 0 64]
                     (when (or sch? (not (cblas-bit? slo shi bit)))
-                      (set! tot (+ tot (cpde-f2d @(Array.unsafe-nth sbuf (+ base bit))))))))))))
+                      (set! tot (+ tot (cinterop-f2d @(Array.unsafe-nth sbuf (+ base bit))))))))))))
         tot)))
 
   ;; Maximum value (or maximum `|val|` if `abs? == true`) of channel `ch` inside voxel box `[x0..x1) x [y0..y1) x [z0..z1)`
@@ -1034,17 +1180,17 @@
         (when (> na 0)
           (for [it 0 nit]
             (let [d (cpde-helmholtz-sweep-c
-                      (cslab-arr-ptr (PyramidBlas64.dir blas))
-                      (cslab-arr-ptr (PyramidBlas64.headers blas))
-                      (cpde-flt-arr-ptr (src-buf g))
-                      (cpde-flt-arr-ptr (dst-buf g))
-                      (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-                      (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
-                      (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
-                      (cpde-flt-arr-ptr (PdeGrid.solid-ambient g))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                      (cinterop-f32-arr-ptr (src-buf g))
+                      (cinterop-f32-arr-ptr (dst-buf g))
+                      (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                      (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+                      (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                      (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
                       @(PdeGrid.solid-ch-mask g)
                       bd nch wm
-                      (cblas-int-arr-ptr &act) na
+                      (cinterop-i32-arr-ptr &act) na
                       phi-ch rhs-ch temp-ch lmode 0.0 1.0 h omega)]
               (do
                 (set! res d)
@@ -1075,41 +1221,41 @@
               (for [it 0 nsm]
                 (do
                   (ignore (cpde-helmholtz-sweep-c
-                            (cslab-arr-ptr (PyramidBlas64.dir blas))
-                            (cslab-arr-ptr (PyramidBlas64.headers blas))
-                            (cpde-flt-arr-ptr (src-buf g))
-                            (cpde-flt-arr-ptr (dst-buf g))
-                            (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-                            (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
-                            (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
-                            (cpde-flt-arr-ptr (PdeGrid.solid-ambient g))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (cinterop-f32-arr-ptr (src-buf g))
+                            (cinterop-f32-arr-ptr (dst-buf g))
+                            (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                            (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+                            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                            (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
                             @(PdeGrid.solid-ch-mask g)
                             bd nch wm
-                            (cblas-int-arr-ptr &act) na
+                            (cinterop-i32-arr-ptr &act) na
                             phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale h 0.88))
                   (flip-ping! g)))
               (cpde-helmholtz-coarse-c
-                (cslab-arr-ptr (PyramidBlas64.dir blas))
-                (cslab-arr-ptr (PyramidBlas64.headers blas))
-                (cpde-flt-arr-ptr (src-buf g))
-                (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-                (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
+                (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                (cinterop-f32-arr-ptr (src-buf g))
+                (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
                 bd nch wm
-                (cblas-int-arr-ptr &act) na
+                (cinterop-i32-arr-ptr &act) na
                 phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale h ncsw)
               (for [it 0 nsm]
                 (let [d (cpde-helmholtz-sweep-c
-                          (cslab-arr-ptr (PyramidBlas64.dir blas))
-                          (cslab-arr-ptr (PyramidBlas64.headers blas))
-                          (cpde-flt-arr-ptr (src-buf g))
-                          (cpde-flt-arr-ptr (dst-buf g))
-                          (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-                          (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
-                          (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
-                          (cpde-flt-arr-ptr (PdeGrid.solid-ambient g))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                          (cinterop-f32-arr-ptr (src-buf g))
+                          (cinterop-f32-arr-ptr (dst-buf g))
+                          (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                          (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+                          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
                           @(PdeGrid.solid-ch-mask g)
                           bd nch wm
-                          (cblas-int-arr-ptr &act) na
+                          (cinterop-i32-arr-ptr &act) na
                           phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale h 0.88)]
                   (do
                     (set! res d)
@@ -1129,7 +1275,7 @@
     (if (<= dt 0.000000001)
       0.0
       (let [alpha   (/ 1.0 dt)
-            f-alpha (cpde-d2f alpha)
+            f-alpha (cinterop-d2f alpha)
             blas    (PdeGrid.blas g)
             act     (PyramidBlas64.compact-active-bricks blas)
             na      (Array.length &act)
@@ -1174,22 +1320,175 @@
             (for [ps 0 passes]
               (do
                 (cpde-vel-div-c
-                  (cslab-arr-ptr (PyramidBlas64.dir blas))
-                  (cslab-arr-ptr (PyramidBlas64.headers blas))
-                  (cpde-flt-arr-ptr (src-buf g))
-                  (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                  (cinterop-f32-arr-ptr (src-buf g))
+                  (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
                   bd nch wm
-                  (cblas-int-arr-ptr &act) na
+                  (cinterop-i32-arr-ptr &act) na
                   vx-ch vy-ch vz-ch p-ch div-ch h dt)
                 (ignore (solve-poisson-vcycle! g p-ch div-ch -1 false sub-vc 3 32))
                 (set! mdiv
                   (cpde-vel-sub-grad-c
-                    (cslab-arr-ptr (PyramidBlas64.dir blas))
-                    (cslab-arr-ptr (PyramidBlas64.headers blas))
-                    (cpde-flt-arr-ptr (src-buf g))
-                    (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+                    (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                    (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                    (cinterop-f32-arr-ptr (src-buf g))
+                    (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
                     bd nch wm
-                    (cblas-int-arr-ptr &act) na
+                    (cinterop-i32-arr-ptr &act) na
+                    vx-ch vy-ch vz-ch p-ch h dt))))
+            mdiv)))))
+
+  ;; In-Place 2-Color Red-Black Gauss-Seidel / SOR Helmholtz & Screened-Poisson Solver!
+  ;;   - Updates Red `(vx + vy + vz) & 1 == 0` then Black `== 1` in-place (`0` channel `memcpy`s!).
+  ;;   - Supports over-relaxation `omega` (e.g. `1.4 .. 1.82`) and early exit when `max |rhs - L(phi)| <= tol` (`tol <= 0` runs all `max-sweeps`).
+  (defn solve-helmholtz-rbsor! [g phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale max-sweeps omega tol]
+    (let [blas (PdeGrid.blas g)
+          act  (PyramidBlas64.compact-active-bricks blas)
+          na   (Array.length &act)
+          bd   @(PyramidBlas64.bdim blas)
+          nch  @(PdeGrid.n-ch g)
+          wm   @(PdeGrid.wall-mode g)
+          h    @(PdeGrid.cell-h g)
+          nit  (if (> max-sweeps 1) max-sweeps 1)
+          res  0.0
+          done false]
+      (do
+        (when (> na 0)
+          (do
+            (for [it 0 nit]
+              (when (not done)
+                (let [r (cpde-helmholtz-rbsor-c
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                          (cinterop-f32-arr-ptr (src-buf g))
+                          (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                          (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+                          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                          @(PdeGrid.solid-ch-mask g)
+                          bd nch wm
+                          (cinterop-i32-arr-ptr &act) na
+                          phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale h omega)]
+                  (do
+                    (set! res r)
+                    (when (and (> tol 0.0) (<= r tol))
+                      (set! done true))))))
+            (cpde-sync-active-ch-c
+              (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+              (cinterop-f32-arr-ptr (src-buf g))
+              (cinterop-f32-arr-ptr (dst-buf g))
+              nch (cinterop-i32-arr-ptr &act) na phi-ch)))
+        res)))
+
+  (defn solve-poisson-rbsor! [g phi-ch rhs-ch temp-ch use-mat-sigma? max-sweeps omega tol]
+    (solve-helmholtz-rbsor! g phi-ch rhs-ch temp-ch (if use-mat-sigma? 1 0) 0.0 1.0 max-sweeps omega tol))
+
+  ;; Matrix-Free Compact-DOF 3-Level Algebraic Galerkin Multigrid-Preconditioned CG (`MGCG`)!
+  ;;   - Solves `(helm-alpha - div( coeff-scale * k_lut * grad )) phi = rhs` to `||r||_inf <= tol`
+  ;;     across cut-cells, `10^4:1` `mat-lut` jumps, 1-voxel Gold wires, `FOLD_BIT` state palettes,
+  ;;     and conjugate `:solid-channels` (`0-2` iterations when warm-started!).
+  ;;   - Writes exact iteration count into `out-iters-ref` (`(Ref Int)`).
+  (defn solve-helmholtz-pcg-ex! [g phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale max-iters tol out-iters-ref]
+    (let [blas (PdeGrid.blas g)
+          act  (PyramidBlas64.compact-active-bricks blas)
+          na   (Array.length &act)]
+      (if (<= na 0)
+        0.0
+        (cpde-helmholtz-pcg-c
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (src-buf g))
+          (cinterop-f32-arr-ptr (dst-buf g))
+          (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+          (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+          @(PdeGrid.solid-ch-mask g)
+          @(PyramidBlas64.bdim blas)
+          @(PdeGrid.n-ch g)
+          @(PdeGrid.wall-mode g)
+          (cinterop-i32-arr-ptr &act) na
+          phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale
+          @(PdeGrid.cell-h g)
+          max-iters tol (cinterop-i32-ref-ptr out-iters-ref)))))
+
+  (defn solve-helmholtz-pcg! [g phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale max-iters tol]
+    (let [it 0]
+      (solve-helmholtz-pcg-ex! g phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale max-iters tol &it)))
+
+  (defn solve-poisson-pcg-ex! [g phi-ch rhs-ch temp-ch use-mat-sigma? max-iters tol out-iters-ref]
+    (solve-helmholtz-pcg-ex! g phi-ch rhs-ch temp-ch (if use-mat-sigma? 1 0) 0.0 1.0 max-iters tol out-iters-ref))
+
+  (defn solve-poisson-pcg! [g phi-ch rhs-ch temp-ch use-mat-sigma? max-iters tol]
+    (let [it 0]
+      (solve-poisson-pcg-ex! g phi-ch rhs-ch temp-ch use-mat-sigma? max-iters tol &it)))
+
+  ;; Fast `MGCG`-Accelerated Unconditionally-Stable Implicit Backward-Euler Diffusion (`CFL = 1000+`!)
+  ;; (`tol` is in field units of `u-ch`, automatically scaled by `1/dt` for the Helmholtz residual!)
+  (defn diffuse-implicit-pcg! [g u-ch scratch-rhs-ch kappa lut-mode dt max-iters tol]
+    (if (<= dt 0.000000001)
+      0.0
+      (let [alpha   (/ 1.0 dt)
+            eff-tol (if (> tol 0.0) (* alpha tol) 0.0)
+            f-alpha (cinterop-d2f alpha)
+            blas    (PdeGrid.blas g)
+            act     (PyramidBlas64.compact-active-bricks blas)
+            na      (Array.length &act)
+            dir     (PyramidBlas64.dir blas)
+            hdr     (PyramidBlas64.headers blas)
+            nch     @(PdeGrid.n-ch g)
+            sbuf    (src-buf g)]
+        (do
+          (for [k 0 na]
+            (let [bi  @(Array.unsafe-nth &act k)
+                  sl  @(Array.unsafe-nth dir bi)
+                  pid (cblas-payload-int sl)
+                  hb  (* pid 8)
+                  slo @(Array.unsafe-nth hdr (+ hb 2))
+                  shi @(Array.unsafe-nth hdr (+ hb 3))
+                  ub  (+ (* (* pid nch) 64) (* u-ch 64))
+                  rb  (+ (* (* pid nch) 64) (* scratch-rhs-ch 64))]
+              (for [bit 0 64]
+                (Array.aset! sbuf (+ rb bit)
+                  (if (and (cblas-bit? slo shi bit) (not (solid-ch? g u-ch)))
+                    0.0f
+                    (* f-alpha @(Array.unsafe-nth sbuf (+ ub bit))))))))
+          (solve-helmholtz-pcg! g u-ch scratch-rhs-ch -1 lut-mode alpha kappa max-iters eff-tol)))))
+
+  ;; Fast `MGCG`-Accelerated 3D Cut-Cell Chorin-Temam Helmholtz-Hodge Incompressible Velocity Projection!
+  (defn project-incompressible-pcg! [g vx-ch vy-ch vz-ch p-ch div-ch dt max-iters tol]
+    (let [blas (PdeGrid.blas g)
+          act  (PyramidBlas64.compact-active-bricks blas)
+          na   (Array.length &act)
+          bd   @(PyramidBlas64.bdim blas)
+          nch  @(PdeGrid.n-ch g)
+          wm   @(PdeGrid.wall-mode g)
+          h    @(PdeGrid.cell-h g)]
+      (if (<= na 0)
+        0.0
+        (let [sub-it (if (> max-iters 2) max-iters 24)
+              mdiv   0.0]
+          (do
+            (for [ps 0 2]
+              (do
+                (cpde-vel-div-c
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                  (cinterop-f32-arr-ptr (src-buf g))
+                  (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                  bd nch wm
+                  (cinterop-i32-arr-ptr &act) na
+                  vx-ch vy-ch vz-ch p-ch div-ch h dt)
+                (ignore (solve-poisson-pcg! g p-ch div-ch -1 false sub-it tol))
+                (set! mdiv
+                  (cpde-vel-sub-grad-c
+                    (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                    (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                    (cinterop-f32-arr-ptr (src-buf g))
+                    (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                    bd nch wm
+                    (cinterop-i32-arr-ptr &act) na
                     vx-ch vy-ch vz-ch p-ch h dt))))
             mdiv)))))
 
@@ -1201,14 +1500,14 @@
       (if (<= na 0)
         0.0
         (cpde-vel-max-div-c
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas))
-          (cpde-flt-arr-ptr (src-buf g))
-          (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (src-buf g))
+          (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
           @(PyramidBlas64.bdim blas)
           @(PdeGrid.n-ch g)
           @(PdeGrid.wall-mode g)
-          (cblas-int-arr-ptr &act) na
+          (cinterop-i32-arr-ptr &act) na
           vx-ch vy-ch vz-ch @(PdeGrid.cell-h g)))))
 
   ;; Wake all non-100%-solid `4x4x4` bricks intersecting voxel box `[x0..x1] x [y0..y1] x [z0..z1]`
@@ -1240,13 +1539,13 @@
   (defn solve-eikonal! [g dist-ch speed-ch sweeps reset-non-seeds?]
     (let [blas (PdeGrid.blas g)]
       (cpde-solve-eikonal-c
-        (cslab-arr-ptr (PyramidBlas64.dir blas))
-        (cslab-arr-ptr (PyramidBlas64.headers blas))
-        (cpde-flt-arr-ptr (src-buf g))
-        (cpde-flt-arr-ptr (dst-buf g))
-        (cpde-u8-arr-ptr (PdeGrid.mat-pool g))
-        (cpde-flt-arr-ptr (PdeGrid.mat-lut g))
-        (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+        (cinterop-f32-arr-ptr (src-buf g))
+        (cinterop-f32-arr-ptr (dst-buf g))
+        (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+        (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+        (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
         @(PyramidBlas64.bdim blas)
         @(PdeGrid.n-ch g)
         @(PdeGrid.wall-mode g)
@@ -1267,10 +1566,10 @@
     (let [blas (PdeGrid.blas g)
           orig (PdeGrid.origin g)]
       (cpde-eval-trilinear-c
-        (cslab-arr-ptr (PyramidBlas64.dir blas))
-        (cslab-arr-ptr (PyramidBlas64.headers blas))
-        (cpde-flt-arr-ptr (src-buf g))
-        (cpde-flt-arr-ptr (PdeGrid.fold-pal g))
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+        (cinterop-f32-arr-ptr (src-buf g))
+        (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
         @(PyramidBlas64.bdim blas)
         @(PdeGrid.n-ch g)
         @(PdeGrid.wall-mode g)
@@ -1330,7 +1629,10 @@
                         mb     (Byte.from-int (Int.bit-and mat-id 255))
                         bz-b   (byte-z)]
                     (do
-                      (when (or was-empty was-sfold) (zero-slot! g pid))
+                      (when (or was-empty was-sfold)
+                        (do
+                          (zero-slot! g pid)
+                          (queue-unfolded-slot! g pid)))
                       (let [old-slo (if was-sfold ff @(Array.unsafe-nth hdr (+ hb 2)))
                             old-shi (if was-sfold ff @(Array.unsafe-nth hdr (+ hb 3)))
                             opened  (or (not (Uint32.= (Uint32.bit-and old-slo (Uint32.bit-not lo32)) uz))
@@ -1397,4 +1699,133 @@
                              (Double.exp (* -4.0 (* u u)))
                              (let [s (- 1.0 u)] (* (* s s) (- 3.0 (* 2.0 s)))))]
                     (set-val! g ch vx vy vz (+ (get-val g ch vx vy vz) (* amplitude wt))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-Copy Brick-Pointer ALE Window Transport (`center-of-mass`, `shift-bricks!`, `recenter-ale!`)
+  ;; ---------------------------------------------------------------------------
+
+  (defn- rebuild-pyramid-occ! [blas]
+    (let [bd  @(PyramidBlas64.bdim blas)
+          s1d @(PyramidBlas64.s1-dim blas)
+          s2d @(PyramidBlas64.s2-dim blas)
+          dir (PyramidBlas64.dir blas)
+          uz  (u32-z)]
+      (do
+        (cslab-zero! (cinterop-u32-arr-ptr (PyramidBlas64.s1-occ blas)) 0 (Array.length (PyramidBlas64.s1-occ blas)))
+        (when (> s2d 0)
+          (cslab-zero! (cinterop-u32-arr-ptr (PyramidBlas64.s2-occ blas)) 0 (Array.length (PyramidBlas64.s2-occ blas))))
+        (when (> s1d 0)
+          (for [bz 0 bd]
+            (for [by 0 bd]
+              (for [bx 0 bd]
+                (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                      slot @(Array.unsafe-nth dir bi)]
+                  (when (not (Uint32.= slot uz))
+                    (let [s1x (/ bx 4) s1y (/ by 4) s1z (/ bz 4)
+                          s1i (+ (* (+ (* s1z s1d) s1y) s1d) s1x)
+                          bit (cblas-child-bit bx by bz)
+                          lo  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (* s1i 2))
+                          hi  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1))]
+                      (do
+                        (Array.aset! (PyramidBlas64.s1-occ blas) (* s1i 2)       (cblas-set-lo lo bit))
+                        (Array.aset! (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1) (cblas-set-hi hi bit))
+                        (when (> s2d 0)
+                          (let [s2x (/ bx 16) s2y (/ by 16) s2z (/ bz 16)
+                                s2i (+ (* (+ (* s2z s2d) s2y) s2d) s2x)
+                                b2  (cblas-child-bit (/ bx 4) (/ by 4) (/ bz 4))
+                                lo2 @(Array.unsafe-nth (PyramidBlas64.s2-occ blas) (* s2i 2))
+                                hi2 @(Array.unsafe-nth (PyramidBlas64.s2-occ blas) (+ (* s2i 2) 1))]
+                            (do
+                              (Array.aset! (PyramidBlas64.s2-occ blas) (* s2i 2)       (cblas-set-lo lo2 b2))
+                              (Array.aset! (PyramidBlas64.s2-occ blas) (+ (* s2i 2) 1) (cblas-set-hi hi2 b2))))))))))))))))
+
+  ;; Compute physical world-space Center of Mass of positive open-cell `mass-ch` (`origin + (v + 0.5) * cell_h`)!
+  (defn center-of-mass [g mass-ch]
+    (let [blas (PdeGrid.blas g)
+          orig (PdeGrid.origin g)
+          out4 [0.0 0.0 0.0 0.0]]
+      (do
+        (cpde-channel-com-c
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (src-buf g))
+          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+          @(PyramidBlas64.bdim blas)
+          @(PdeGrid.n-ch g)
+          mass-ch
+          @(Vector3.x orig) @(Vector3.y orig) @(Vector3.z orig)
+          @(PdeGrid.cell-h g)
+          (cinterop-f64-arr-ptr &out4))
+        (Vector3.init @(Array.unsafe-nth &out4 1)
+                      @(Array.unsafe-nth &out4 2)
+                      @(Array.unsafe-nth &out4 3)))))
+
+  ;; Zero-Copy Brick-Pointer ALE Window Shift by `(dbx, dby, dbz)` `4x4x4` bricks!
+  ;;   - Shifts `g.origin` by `(dbx * 4 * cell_h, dby * 4 * cell_h, dbz * 4 * cell_h)` in physical space.
+  ;;   - Permutes ONLY `dir[]` pointers (`O(bdim^3)` integers): surviving bricks keep their exact `pid` in
+  ;;     CPU `buf-a/b`, `f16-a/b`, AND GPU VRAM `b-ping-a/b/c` with ZERO field copying & ZERO numerical blur!
+  (defn shift-bricks! [g dbx dby dbz]
+    (if (and (= dbx 0) (and (= dby 0) (= dbz 0)))
+      false
+      (let [blas    (PdeGrid.blas g)
+            bd      @(PyramidBlas64.bdim blas)
+            nb      (* (* bd bd) bd)
+            dir     (PyramidBlas64.dir blas)
+            hdr     (PyramidBlas64.headers blas)
+            uz      (u32-z)
+            new-dir (Array.replicate nb &uz)
+            bh      (* 4.0 @(PdeGrid.cell-h g))
+            orig    (PdeGrid.origin g)
+            n-orig  (Vector3.init (+ @(Vector3.x orig) (* (Double.from-int dbx) bh))
+                                  (+ @(Vector3.y orig) (* (Double.from-int dby) bh))
+                                  (+ @(Vector3.z orig) (* (Double.from-int dbz) bh)))]
+        (do
+          (for [bz 0 bd]
+            (for [by 0 bd]
+              (for [bx 0 bd]
+                (let [obi (PyramidBlas64.brick-index blas bx by bz)
+                      sl  @(Array.unsafe-nth dir obi)]
+                  (when (not (Uint32.= sl uz))
+                    (let [nbx (- bx dbx)
+                          nby (- by dby)
+                          nbz (- bz dbz)]
+                      (if (and (>= nbx 0) (and (< nbx bd)
+                               (and (>= nby 0) (and (< nby bd)
+                                    (and (>= nbz 0) (< nbz bd))))))
+                        (Array.aset! &new-dir (PyramidBlas64.brick-index blas nbx nby nbz) sl)
+                        (when (not (cblas-fold? sl))
+                          (let [pid (cblas-payload-int sl)
+                                hb  (* pid 8)]
+                            (do
+                              (cslab-zero! (cinterop-u32-arr-ptr hdr) hb 8)
+                              (RingPool.free! (PdeGrid.pool g) pid)
+                              (zero-slot! g pid)
+                              (queue-unfolded-slot! g pid)))))))))))
+          (for [i 0 nb]
+            (do
+              (Array.aset! dir i @(Array.unsafe-nth &new-dir i))
+              (Array.aset! (PdeGrid.woken-mark g) i 0)))
+          (rebuild-pyramid-occ! blas)
+          (PdeGrid.set-origin! g n-orig)
+          (PdeGrid.set-step-gen! g (+ @(PdeGrid.step-gen g) 1))
+          true))))
+
+  ;; Co-Moving ALE Auto-Recentering: if `center-of-mass` of `mass-ch` drifts `>= deadband-bricks` away from
+  ;; the `PdeGrid` box center, shifts `dir[]` pointers in `O(bdim^3)` (`0` field copies!) and returns `(dbx, dby, dbz)`.
+  (defn recenter-ale! [g mass-ch deadband-bricks]
+    (let [com  (center-of-mass g mass-ch)
+          orig (PdeGrid.origin g)
+          h    @(PdeGrid.cell-h g)
+          bh   (* 4.0 h)
+          half (* 0.5 (* (Double.from-int (dim g)) h))
+          db   (max 1 deadband-bricks)
+          dx   (/ (- @(Vector3.x &com) (+ @(Vector3.x orig) half)) bh)
+          dy   (/ (- @(Vector3.y &com) (+ @(Vector3.y orig) half)) bh)
+          dz   (/ (- @(Vector3.z &com) (+ @(Vector3.z orig) half)) bh)
+          sbx  (if (>= (Double.abs dx) (Double.from-int db)) (Double.round dx) 0)
+          sby  (if (>= (Double.abs dy) (Double.from-int db)) (Double.round dy) 0)
+          sbz  (if (>= (Double.abs dz) (Double.from-int db)) (Double.round dz) 0)]
+      (do
+        (ignore (shift-bricks! g sbx sby sbz))
+        (Vector3.init sbx sby sbz))))
 )
