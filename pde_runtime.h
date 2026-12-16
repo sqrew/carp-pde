@@ -70,6 +70,29 @@ static inline float cpde_arrhenius(float temp, float t_act) {
     return (x < -40.0f) ? 0.0f : expf(x);
 }
 
+/* Unconditionally-stable analytic exponential decay `exp(-max(0, rate) * max(0, dt))` (`0.0` for `x >= 80`) */
+static inline float cpde_exp_decay(float rate, float dt) {
+    float x = fmaxf(0.0f, rate) * fmaxf(0.0f, dt);
+    return (x >= 80.0f) ? 0.0f : expf(-x);
+}
+
+/* Exact 1st-order Exponential Time Differencing (`ETD1`) for stiff driven relaxation `du/dt = forcing - rate * (u - target)`:
+ *   - Smoothly reduces to Forward Euler `u + dt * forcing` as `rate * dt -> 0` (via 3-term Taylor `phi_1`).
+ *   - Smoothly converges to exact steady state `target + forcing / rate` in 1 step even at `rate * dt = 10^8`! */
+static inline float cpde_etd1(float u_cur, float forcing, float target, float rate, float dt) {
+    float r_pos  = fmaxf(0.0f, rate);
+    float dt_pos = fmaxf(0.0f, dt);
+    float x      = r_pos * dt_pos;
+    if (x <= 1.0e-3f) {
+        float phi1 = 1.0f - x * (0.5f - (1.0f / 6.0f) * x);
+        float e    = 1.0f - x * phi1;
+        return target + (u_cur - target) * e + (dt_pos * phi1) * forcing;
+    }
+    float e    = (x >= 80.0f) ? 0.0f : expf(-x);
+    float phi1 = (1.0f - e) / x;
+    return target + (u_cur - target) * e + (dt_pos * phi1) * forcing;
+}
+
 /* Built-in fallback material conductivity table (used only when `mat_lut == NULL`) */
 static inline float cpde_mat_sigma(int mat_id, float field_val) {
     (void)field_val;

@@ -687,6 +687,30 @@
               (Dynamic.String.concat ["                    _out_" (str ci) " = (" rhs ");\n"])
               (Dynamic.String.concat ["        _out_" (str ci) " = (" rhs ");\n"])))
 
+        (= hd 'relax!)
+          (let [ci  (cpde-require-chan (car args) chans "relax!")
+                tgt (cpde-emit-expr (cadr args)  chans params locals "_ic" target)
+                rt  (cpde-emit-expr (caddr args) chans params locals "_ic" target)]
+            (if (= target 'c)
+              (Dynamic.String.concat ["                    { float _rt = (" tgt "); _out_" (str ci) " = _rt + (_out_" (str ci) " - _rt) * cpde_exp_decay(" rt ", _dt); }\n"])
+              (Dynamic.String.concat ["        { let _rt: f32 = (" tgt "); _out_" (str ci) " = _rt + (_out_" (str ci) " - _rt) * cpde_exp_decay(" rt ", _dt); }\n"])))
+
+        (= hd 'decay!)
+          (let [ci (cpde-require-chan (car args) chans "decay!")
+                rt (cpde-emit-expr (cadr args) chans params locals "_ic" target)]
+            (if (= target 'c)
+              (Dynamic.String.concat ["                    _out_" (str ci) " = _out_" (str ci) " * cpde_exp_decay(" rt ", _dt);\n"])
+              (Dynamic.String.concat ["        _out_" (str ci) " = _out_" (str ci) " * cpde_exp_decay(" rt ", _dt);\n"])))
+
+        (= hd 'etd1!)
+          (let [ci  (cpde-require-chan (car args) chans "etd1!")
+                frc (cpde-emit-expr (cadr args)   chans params locals "_ic" target)
+                tgt (cpde-emit-expr (caddr args)  chans params locals "_ic" target)
+                rt  (cpde-emit-expr (cadddr args) chans params locals "_ic" target)]
+            (if (= target 'c)
+              (Dynamic.String.concat ["                    _out_" (str ci) " = cpde_etd1(_out_" (str ci) ", " frc ", " tgt ", " rt ", _dt);\n"])
+              (Dynamic.String.concat ["        _out_" (str ci) " = cpde_etd1(_out_" (str ci) ", " frc ", " tgt ", " rt ", _dt);\n"])))
+
         (= hd 'clamp-nonneg!)
           (let [ci (cpde-require-chan (car args) chans "clamp-nonneg!")]
             (if (= target 'c)
@@ -1109,6 +1133,22 @@
       "    if (temp <= 0.22 * t_act || temp <= 1.0) { return 0.0; }\n"
       "    let x = -t_act / max(1.0, temp);\n"
       "    return select(exp(x), 0.0, x < -40.0);\n"
+      "}\n\n"
+      "fn cpde_exp_decay(rate: f32, dt: f32) -> f32 {\n"
+      "    let x = max(0.0, rate) * max(0.0, dt);\n"
+      "    return select(exp(-x), 0.0, x >= 80.0);\n"
+      "}\n\n"
+      "fn cpde_etd1(u_cur: f32, forcing: f32, u_tgt: f32, rate: f32, dt: f32) -> f32 {\n"
+      "    let dt_p = max(0.0, dt);\n"
+      "    let x = max(0.0, rate) * dt_p;\n"
+      "    if (x <= 1.0e-3) {\n"
+      "        let phi1 = 1.0 - x * (0.5 - (1.0 / 6.0) * x);\n"
+      "        let e = 1.0 - x * phi1;\n"
+      "        return u_tgt + (u_cur - u_tgt) * e + (dt_p * phi1) * forcing;\n"
+      "    }\n"
+      "    let e = select(exp(-x), 0.0, x >= 80.0);\n"
+      "    let phi1 = (1.0 - e) / x;\n"
+      "    return u_tgt + (u_cur - u_tgt) * e + (dt_p * phi1) * forcing;\n"
       "}\n\n"
       "fn cpde_mc_lim(dm: f32, dp: f32) -> f32 {\n"
       "    if (dm * dp <= 0.0) { return 0.0; }\n"
@@ -1955,6 +1995,19 @@
               (list 'ignore (list 'PdeGrid.solve-poisson-pcg! 'g phi-i rhs-i tmp-i usig (list '* vcyc (list '+ swps 6)) 0.0001))
               (list 'ignore (list 'PdeGpuSession.solve-poisson-mg-resident! 'ctx 'sess 'g phi-i rhs-i tmp-i usig vcyc swps om))))
 
+        (= hd 'diffuse-implicit-mg!)
+          (let [u-i   (cpde-pipe-ch (car args)  chans "diffuse-implicit-mg!")
+                rhs-i (cpde-pipe-ch (cadr args) chans "diffuse-implicit-mg!")
+                kappa (caddr args)
+                lmode (cadddr args)
+                rest4 (cdddr (cdr args))
+                vcyc  (car rest4)
+                swps  (cadr rest4)
+                om    (caddr rest4)]
+            (if (= target 'cpu)
+              (list 'ignore (list 'PdeGrid.diffuse-implicit-pcg! 'g u-i rhs-i kappa lmode 'dt (list '* vcyc (list '+ swps 6)) 0.0001))
+              (list 'ignore (list 'PdeGpuSession.diffuse-implicit-mg-resident! 'ctx 'sess 'g u-i rhs-i kappa lmode 'dt vcyc swps om))))
+
         (= hd 'project-incompressible-mg!)
           (let [vx-i  (cpde-pipe-ch (car args)   chans "project-incompressible-mg!")
                 vy-i  (cpde-pipe-ch (cadr args)  chans "project-incompressible-mg!")
@@ -2025,6 +2078,130 @@
     b
     (cons (car a) (cpde-list-append (cdr a) b))))
 
+(hidden cpde-pipe-stage-is-util?)
+(defndynamic cpde-pipe-stage-is-util? [st]
+  (if (not (list? st))
+    false
+    (let [hd (car st)]
+      (or (= hd 'solve-helmholtz-mg!)
+          (or (= hd 'solve-poisson-mg!)
+              (or (= hd 'diffuse-implicit-mg!)
+                  (= hd 'project-incompressible-mg!)))))))
+
+(hidden cpde-pipe-needs-util?)
+(defndynamic cpde-pipe-needs-util? [stages]
+  (if (empty? stages)
+    false
+    (if (cpde-pipe-stage-is-util? (car stages))
+      true
+      (cpde-pipe-needs-util? (cdr stages)))))
+
+(hidden cpde-pipe-has-ale?)
+(defndynamic cpde-pipe-has-ale? [stages]
+  (if (empty? stages)
+    false
+    (if (and (list? (car stages)) (= (car (car stages)) 'recenter-ale!))
+      true
+      (cpde-pipe-has-ale? (cdr stages)))))
+
+(hidden cpde-pipe-has-gpu-op?)
+(defndynamic cpde-pipe-has-gpu-op? [stages]
+  (if (empty? stages)
+    false
+    (let [st (car stages)]
+      (if (and (list? st)
+               (or (= (car st) 'step-pde!)
+                   (or (= (car st) 'step-pde-noblock!)
+                       (cpde-pipe-stage-is-util? st))))
+        true
+        (cpde-pipe-has-gpu-op? (cdr stages))))))
+
+(hidden cpde-pipe-can-async?)
+(defndynamic cpde-pipe-can-async? [stages]
+  (if (empty? stages)
+    true
+    (if (not (list? (car stages)))
+      false
+      (let [hd (car (car stages))]
+        (if (or (= hd 'step-cfl!)
+                (or (= hd 'far-field-poisson!)
+                    (= hd 'far-field-biot-savart!)))
+          false
+          (cpde-pipe-can-async? (cdr stages)))))))
+
+(hidden cpde-emit-async-reg-ops)
+(defndynamic cpde-emit-async-reg-ops [stages chans]
+  (if (empty? stages)
+    '()
+    (let [st   (car stages)
+          hd   (car st)
+          args (cdr st)
+          tail (cpde-emit-async-reg-ops (cdr stages) chans)]
+      (cond
+        (or (= hd 'step-pde!) (= hd 'step-pde-noblock!))
+          (cons (list 'PdeAsyncSession.add-op! 'asess 1 (car args) 0 0 0 0 0 0 0.0 0.0 0.0) tail)
+
+        (= hd 'solve-helmholtz-mg!)
+          (let [phi-i (cpde-pipe-ch (car args)   chans "solve-helmholtz-mg!")
+                rhs-i (cpde-pipe-ch (cadr args)  chans "solve-helmholtz-mg!")
+                tmp-i (cpde-pipe-ch (caddr args) chans "solve-helmholtz-mg!")
+                lmode (cadddr args)
+                rest4 (cdddr (cdr args))
+                alpha (car rest4)
+                csc   (cadr rest4)
+                vcyc  (caddr rest4)
+                swps  (cadddr rest4)
+                om    (car (cdddr (cdr rest4)))]
+            (cons (list 'PdeAsyncSession.add-op! 'asess 2 phi-i rhs-i tmp-i lmode vcyc swps 0 alpha csc om) tail))
+
+        (= hd 'solve-poisson-mg!)
+          (let [phi-i (cpde-pipe-ch (car args)   chans "solve-poisson-mg!")
+                rhs-i (cpde-pipe-ch (cadr args)  chans "solve-poisson-mg!")
+                tmp-i (cpde-pipe-ch (caddr args) chans "solve-poisson-mg!")
+                usig  (cadddr args)
+                rest4 (cdddr (cdr args))
+                vcyc  (car rest4)
+                swps  (cadr rest4)
+                om    (caddr rest4)]
+            (cons (list 'PdeAsyncSession.add-op! 'asess 2 phi-i rhs-i tmp-i (list 'if usig 1 0) vcyc swps 0 0.0 1.0 om) tail))
+
+        (= hd 'diffuse-implicit-mg!)
+          (let [u-i   (cpde-pipe-ch (car args)  chans "diffuse-implicit-mg!")
+                rhs-i (cpde-pipe-ch (cadr args) chans "diffuse-implicit-mg!")
+                kappa (caddr args)
+                lmode (cadddr args)
+                rest4 (cdddr (cdr args))
+                vcyc  (car rest4)
+                swps  (cadr rest4)
+                om    (caddr rest4)]
+            (cons (list 'PdeAsyncSession.add-op! 'asess 3 u-i rhs-i lmode vcyc swps 0 0 kappa om 0.0) tail))
+
+        (= hd 'project-incompressible-mg!)
+          (let [vx-i  (cpde-pipe-ch (car args)   chans "project-incompressible-mg!")
+                vy-i  (cpde-pipe-ch (cadr args)  chans "project-incompressible-mg!")
+                vz-i  (cpde-pipe-ch (caddr args) chans "project-incompressible-mg!")
+                p-i   (cpde-pipe-ch (cadddr args) chans "project-incompressible-mg!")
+                rest4 (cdddr (cdr args))
+                div-i (cpde-pipe-ch (car rest4) chans "project-incompressible-mg!")
+                vcyc  (cadr rest4)
+                swps  (caddr rest4)]
+            (cons (list 'PdeAsyncSession.add-op! 'asess 4 vx-i vy-i vz-i p-i div-i vcyc swps 0.0 0.0 0.0) tail))
+
+        tail))))
+
+(hidden cpde-emit-async-harvest-ale)
+(defndynamic cpde-emit-async-harvest-ale [stages chans]
+  (if (empty? stages)
+    '()
+    (let [st   (car stages)
+          tail (cpde-emit-async-harvest-ale (cdr stages) chans)]
+      (if (and (list? st) (= (car st) 'recenter-ale!))
+        (let [args (cdr st)
+              m-i  (cpde-pipe-ch (car args) chans "recenter-ale!")
+              db   (cadr args)]
+          (cons (list 'ignore (list 'PdeGrid.recenter-ale! 'g m-i db)) tail))
+        tail))))
+
 (hidden cpde-expand-declarative-pipeline)
 (defndynamic cpde-expand-declarative-pipeline [pipe-name spec-list stages-list]
   (let [chans     (cpde-to-list (cpde-spec-lookup ':channels spec-list '()))
@@ -2040,27 +2217,64 @@
                     '(defn step! [g params-arr dt] (step-cpu! g params-arr dt)))]
     (if (not (cpde-wgpu-enabled?))
       (cons 'defmodule (cons pipe-name cpu-defs))
-      (let [gpu-body (cons 'do (cons (list bind-fn 'g) (cpde-emit-pipe-stages stages-list chans solver 'gpu)))
-            gpu-defs (list
-                       (list 'defn 'create-session (array 'ctx 'g 'max-params)
-                         (list 'do
-                           (list bind-fn 'g)
-                           (list 'let (array 'w (list wgsl-fn))
-                             (list 'PdeGpuSession.create-rk 'ctx '&w 'g 'max-params (list f16-fn) (list rks-fn)))))
-                       (list 'defn 'step-resident! (array 'ctx 'sess 'g 'params-arr 'dt) gpu-body)
-                       '(defn step-gpu! [ctx g params-arr dt steps]
-                          (match (create-session ctx g (Array.length params-arr))
-                            (Result.Error _) false
-                            (Result.Success sess)
-                              (let [nit (if (> steps 1) steps 1)]
-                                (do
-                                  (PdeGpuSession.upload-fields! ctx &sess g)
-                                  (for [k 0 nit]
-                                    (step-resident! ctx &sess g params-arr dt))
-                                  (PdeGpuSession.download-fields! ctx &sess g)
-                                  (PdeGpuSession.destroy! &sess)
-                                  true)))))]
-        (cons 'defmodule (cons pipe-name (cpde-list-append cpu-defs gpu-defs)))))))
+      (let [gpu-body   (cons 'do (cons (list bind-fn 'g) (cpde-emit-pipe-stages stages-list chans solver 'gpu)))
+            gpu-defs   (list
+                         (list 'defn 'create-session (array 'ctx 'g 'max-params)
+                           (list 'do
+                             (list bind-fn 'g)
+                             (list 'let (array 'w (list wgsl-fn))
+                               (list 'PdeGpuSession.create-rk 'ctx '&w 'g 'max-params (list f16-fn) (list rks-fn)))))
+                         (list 'defn 'step-resident! (array 'ctx 'sess 'g 'params-arr 'dt) gpu-body)
+                         '(defn step-gpu! [ctx g params-arr dt steps]
+                            (match (create-session ctx g (Array.length params-arr))
+                              (Result.Error _) false
+                              (Result.Success sess)
+                                (let [nit (if (> steps 1) steps 1)]
+                                  (do
+                                    (PdeGpuSession.upload-fields! ctx &sess g)
+                                    (for [k 0 nit]
+                                      (step-resident! ctx &sess g params-arr dt))
+                                    (PdeGpuSession.download-fields! ctx &sess g)
+                                    (PdeGpuSession.destroy! &sess)
+                                    true)))))
+            can-async? (and (cpde-pipe-can-async? stages-list)
+                            (cpde-pipe-has-gpu-op? stages-list))
+            async-defs (if (not can-async?)
+                         '()
+                         (let [has-util? (cpde-pipe-needs-util? stages-list)
+                               has-ale?  (cpde-pipe-has-ale? stages-list)
+                               rb-expr   (if has-ale? true 'readback-fields?)
+                               reg-ops   (cpde-emit-async-reg-ops stages-list chans)
+                               ale-ops   (cpde-emit-async-harvest-ale stages-list chans)
+                               harv-fn   (if (empty? ale-ops)
+                                           '(defn harvest-async! [asess g expected-epoch]
+                                              (PdeAsyncSession.harvest! asess g expected-epoch))
+                                           (list 'defn 'harvest-async! (array 'asess 'g 'expected-epoch)
+                                             (list 'let (array 'na '(PdeAsyncSession.harvest! asess g expected-epoch))
+                                               (list 'do
+                                                 (list 'when '(> na 0)
+                                                   (cons 'do ale-ops))
+                                                 'na))))]
+                           (list
+                             (list 'defn 'create-async-session (array 'ctx 'g 'max-params 'readback-fields?)
+                               (list 'do
+                                 (list bind-fn 'g)
+                                 (list 'let (array 'w (list wgsl-fn))
+                                   (list 'match (list 'PdeAsyncSession.create-pipeline 'ctx '&w 'g 'max-params
+                                                      (list f16-fn) (list rks-fn) rb-expr has-util?)
+                                     '(Result.Error e) '(Result.Error e)
+                                     '(Result.Success asess)
+                                       (cons 'do (cpde-list-append reg-ops (list '(Result.Success asess))))))))
+                             (list 'defn 'submit-async! (array 'ctx 'asess 'g 'params-arr 'dt 'force-all? 'epoch)
+                               (list 'do
+                                 (list bind-fn 'g)
+                                 '(PdeAsyncSession.submit-pipeline! ctx asess g params-arr dt force-all? epoch)))
+                             harv-fn
+                             '(defn async-ready? [asess] (PdeAsyncSession.ready? asess))
+                             '(defn async-in-flight? [asess] (PdeAsyncSession.in-flight? asess))
+                             '(defn reset-async! [asess new-epoch] (PdeAsyncSession.reset! asess new-epoch))
+                             '(defn destroy-async! [ctx asess] (PdeAsyncSession.destroy! ctx asess)))))]
+        (cons 'defmodule (cons pipe-name (cpde-list-append cpu-defs (cpde-list-append gpu-defs async-defs))))))))
 
 (defmacro defpipeline [pipe-name spec-or-args :rest stages]
   (let [xs (cpde-to-list spec-or-args)]

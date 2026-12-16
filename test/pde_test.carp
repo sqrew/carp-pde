@@ -288,6 +288,26 @@
   (next! u (+ (mat-prop 0) (+ (mat-prop 1) (mat-prop 2))))
   (next! s (mat-sigma u)))
 
+(defpde StiffExpPde
+  [:channels [u-rel u-dec u-etd]
+   :params   [target forcing rate]]
+  (relax! u-rel target rate)
+  (decay! u-dec rate)
+  (etd1!  u-etd forcing target rate))
+
+(defpde ImexStiffF16Pde
+  [:channels   [u rhs]
+   :params     [amb damp]
+   :storage    :f16
+   :integrator :rk2]
+  (relax! u amb damp))
+
+(defpipeline ImexStiffF16Pipe
+  [:channels [u rhs]
+   :solver   ImexStiffF16Pde]
+  (step-pde! 1)
+  (diffuse-implicit-mg! u rhs 300.0 0 3 4 1.48))
+
 (defn assert-wgsl-compiles [ctx state wgsl label]
   (match (WGPU.create-pipeline ctx wgsl "cs_main")
     (Result.Error e)
@@ -2338,6 +2358,178 @@
                                                    (and (< (Double.abs (- sc-on 0.1875)) 0.0001)
                                                         (< (Double.abs (- sg-on 0.1875)) 0.0001)))
                                               "Opt-in PdeGrid.set-medium-ionization! matches CPU & RX 580 WGSL (0.1875 at u = 2400)!")))))))
+
+                      ;; 18G. Pointwise Exponential Integrators (`relax!`, `decay!`, `etd1!`) Across Stiff, Moderate & Taylor Regimes (CPU <-> RX 580)!
+                      (let [eg-cpu (PdeGrid.new 3 32 128 1.0 1 0.0005 0.0001)
+                            eg-gpu (PdeGrid.new 3 32 128 1.0 1 0.0005 0.0001)
+                            ewgsl  (StiffExpPde.wgsl)
+                            p-stf  [3.0 250000.0 100000.0]
+                            p-mod  [3.0 8.0      4.0]
+                            p-zer  [3.0 8.0      0.0]]
+                        (do
+                          ;; Regime 1: Extreme stiffness (`rate = 100000, dt = 0.5 => rate*dt = 50000`! Explicit Euler blows up by 50000x!)
+                          (PdeGrid.set-val! &eg-cpu 0 8 8 8 10.0) (PdeGrid.set-val! &eg-gpu 0 8 8 8 10.0)
+                          (PdeGrid.set-val! &eg-cpu 1 8 8 8 10.0) (PdeGrid.set-val! &eg-gpu 1 8 8 8 10.0)
+                          (PdeGrid.set-val! &eg-cpu 2 8 8 8 10.0) (PdeGrid.set-val! &eg-gpu 2 8 8 8 10.0)
+                          (StiffExpPde.step-cpu! &eg-cpu &p-stf 0.5 1)
+                          (let [ok1 (PdeWGPU.step-gpu! ctx3 &ewgsl &eg-gpu &p-stf 0.5 1)
+                                rc1 (PdeGrid.get-val &eg-cpu 0 8 8 8) rg1 (PdeGrid.get-val &eg-gpu 0 8 8 8)
+                                dc1 (PdeGrid.get-val &eg-cpu 1 8 8 8) dg1 (PdeGrid.get-val &eg-gpu 1 8 8 8)
+                                ec1 (PdeGrid.get-val &eg-cpu 2 8 8 8) eg1 (PdeGrid.get-val &eg-gpu 2 8 8 8)]
+                            (set! state (Test.assert-true &state
+                                          (and ok1
+                                               (and (< (Double.abs (- rc1 3.0)) 0.0001)
+                                               (and (< (Double.abs (- rg1 3.0)) 0.0001)
+                                               (and (< (Double.abs dc1) 0.0001)
+                                               (and (< (Double.abs dg1) 0.0001)
+                                               (and (< (Double.abs (- ec1 5.5)) 0.0001)
+                                                    (< (Double.abs (- eg1 5.5)) 0.0001)))))))
+                                          "relax!/decay!/etd1! converge in 1 step at rate*dt = 50000 (etd1 -> target + forcing/rate = 5.5) on CPU & RX 580!")))
+
+                          ;; Regime 2: Moderate stiffness (`rate = 4, dt = 0.25 => rate*dt = 1.0`, `e^-1 = 0.36787944`)
+                          ;;   & Regime 3: Taylor limit (`rate = 0, dt = 0.25 => etd1! = 2.0 + 0.25*8.0 = 4.0`, zero 0/0 NaN!)
+                          (PdeGrid.set-val! &eg-cpu 0 10 8 8 10.0) (PdeGrid.set-val! &eg-gpu 0 10 8 8 10.0)
+                          (PdeGrid.set-val! &eg-cpu 1 10 8 8 10.0) (PdeGrid.set-val! &eg-gpu 1 10 8 8 10.0)
+                          (PdeGrid.set-val! &eg-cpu 2 10 8 8 2.0)  (PdeGrid.set-val! &eg-gpu 2 10 8 8 2.0)
+                          (StiffExpPde.step-cpu! &eg-cpu &p-mod 0.25 1)
+                          (let [ok2  (PdeWGPU.step-gpu! ctx3 &ewgsl &eg-gpu &p-mod 0.25 1)
+                                em1  (Double.exp -1.0)
+                                r-ex (+ 3.0 (* 7.0 em1))
+                                d-ex (* 10.0 em1)
+                                e-ex (+ 2.0 (* 3.0 (- 1.0 em1)))
+                                rc2  (PdeGrid.get-val &eg-cpu 0 10 8 8) rg2 (PdeGrid.get-val &eg-gpu 0 10 8 8)
+                                dc2  (PdeGrid.get-val &eg-cpu 1 10 8 8) dg2 (PdeGrid.get-val &eg-gpu 1 10 8 8)
+                                ec2  (PdeGrid.get-val &eg-cpu 2 10 8 8) eg2 (PdeGrid.get-val &eg-gpu 2 10 8 8)]
+                            (do
+                              (PdeGrid.set-val! &eg-cpu 2 12 8 8 2.0) (PdeGrid.set-val! &eg-gpu 2 12 8 8 2.0)
+                              (StiffExpPde.step-cpu! &eg-cpu &p-zer 0.25 1)
+                              (let [ok3 (PdeWGPU.step-gpu! ctx3 &ewgsl &eg-gpu &p-zer 0.25 1)
+                                    ec3 (PdeGrid.get-val &eg-cpu 2 12 8 8)
+                                    eg3 (PdeGrid.get-val &eg-gpu 2 12 8 8)]
+                                (set! state (Test.assert-true &state
+                                              (and ok2 (and ok3
+                                                   (and (< (Double.abs (- rc2 r-ex)) 0.0002)
+                                                   (and (< (Double.abs (- rg2 r-ex)) 0.0002)
+                                                   (and (< (Double.abs (- dc2 d-ex)) 0.0002)
+                                                   (and (< (Double.abs (- dg2 d-ex)) 0.0002)
+                                                   (and (< (Double.abs (- ec2 e-ex)) 0.0002)
+                                                   (and (< (Double.abs (- eg2 e-ex)) 0.0002)
+                                                   (and (< (Double.abs (- ec3 4.0)) 0.0001)
+                                                        (< (Double.abs (- eg3 4.0)) 0.0001))))))))))
+                                              "relax!/decay!/etd1! match exact analytic e^-1 & rate -> 0 Taylor Forward-Euler limit on CPU & RX 580!")))))))
+
+                      ;; 18H. Single-Encoder Async `defpipeline`: `:storage :f16` Stiff IMEX `diffuse-implicit-mg!` (`CFL = 48, u = 1200`)
+                      ;;      AND Multi-Stage `VofLiquidPipe` (`SSP-RK2 div-vof` + GPU Multigrid Chorin + Zero-Copy `recenter-ale!`) on RX 580!
+                      (let [ig-cpu (PdeGrid.new 2 32 256 0.25 1 0.0005 0.0001)
+                            ig-gpu (PdeGrid.new 2 32 256 0.25 1 0.0005 0.0001)
+                            ipar   [0.0 0.0]]
+                        (do
+                          ;; FOLD_BIT solid walls sealing a `16x16x16` adiabatic chamber (`vx = 0..15, vy = 8..23, vz = 8..23`)
+                          (PdeGrid.fill-solid-box! &ig-cpu 16 31 0 31 0 31 1)
+                          (PdeGrid.fill-solid-box! &ig-gpu 16 31 0 31 0 31 1)
+                          (PdeGrid.fill-solid-box! &ig-cpu 0 15 0 7  0 31 1)
+                          (PdeGrid.fill-solid-box! &ig-gpu 0 15 0 7  0 31 1)
+                          (PdeGrid.fill-solid-box! &ig-cpu 0 15 24 31 0 31 1)
+                          (PdeGrid.fill-solid-box! &ig-gpu 0 15 24 31 0 31 1)
+                          (PdeGrid.fill-solid-box! &ig-cpu 0 15 8 23 0 7  1)
+                          (PdeGrid.fill-solid-box! &ig-gpu 0 15 8 23 0 7  1)
+                          (PdeGrid.fill-solid-box! &ig-cpu 0 15 8 23 24 31 1)
+                          (PdeGrid.fill-solid-box! &ig-gpu 0 15 8 23 24 31 1)
+                          ;; Seed warm `0.02` background across left chamber `vx = 4..15, vy = 8..23, vz = 8..23`
+                          ;; + hot `u = 1200.0` core (`u / dt = 120,000 > 65504`, testing `:f16`-safe O(u) RHS rescaling at CFL = 48!)
+                          ;; AND wake empty `vx = 0..3` on GPU to verify `cs_cpde_meta_scan` keeps newly-diffused bricks awake!
+                          (PdeGrid.wake-box! &ig-gpu 0 3 8 23 8 23)
+                          (for [vz 8 24]
+                            (for [vy 8 24]
+                              (for [vx 4 16]
+                                (let [hot? (and (>= vx 8) (and (< vx 13)
+                                           (and (>= vy 13) (and (< vy 18)
+                                           (and (>= vz 13) (< vz 18))))))
+                                      u0   (if hot? 1200.0 0.02)]
+                                  (do
+                                    (PdeGrid.set-val! &ig-cpu 0 vx vy vz u0)
+                                    (PdeGrid.set-val! &ig-gpu 0 vx vy vz u0))))))
+                          (PdeGrid.wake-box! &ig-cpu 0 3 8 23 8 23)
+                          (for [vz 8 24]
+                            (for [vy 8 24]
+                              (for [vx 0 4]
+                                (PdeGrid.set-val! &ig-cpu 0 vx vy vz 0.02))))
+                          (let [e0-cpu (PdeGrid.sum-channel &ig-cpu 0)
+                                e0-gpu (PdeGrid.sum-channel &ig-gpu 0)]
+                            (do
+                              (for [st 0 3]
+                                (ImexStiffF16Pipe.step-cpu! &ig-cpu &ipar 0.01))
+                              (match (ImexStiffF16Pipe.create-async-session ctx3 &ig-gpu 2 true)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create ImexStiffF16Pipe single-encoder async session on RX 580"))
+                                (Result.Success isess)
+                                  (do
+                                    (for [ep 1 4]
+                                      (let [na-s (ImexStiffF16Pipe.submit-async! ctx3 isess &ig-gpu &ipar 0.01 (= ep 1) ep)
+                                            sp   0]
+                                        (when (> na-s 0)
+                                          (do
+                                            (while (and (not (ImexStiffF16Pipe.async-ready? isess)) (< sp 100000))
+                                              (do
+                                                (PdeAsyncSession.poll! ctx3)
+                                                (set! sp (+ sp 1))))
+                                            (ignore (ImexStiffF16Pipe.harvest-async! isess &ig-gpu ep))))))
+                                    (ImexStiffF16Pipe.destroy-async! ctx3 isess)
+                                    (let [e-gpu    (PdeGrid.sum-channel &ig-gpu 0)
+                                          e-cpu    (PdeGrid.sum-channel &ig-cpu 0)
+                                          uc-ctr   (PdeGrid.get-val &ig-cpu 0 10 15 15)
+                                          ug-ctr   (PdeGrid.get-val &ig-gpu 0 10 15 15)
+                                          leak-gpu (PdeGrid.max-in-box &ig-gpu 0 16 32 0 32 0 32 true)]
+                                      (set! state (Test.assert-true &state
+                                                    (and (> ug-ctr 30.0)
+                                                         (and (< ug-ctr 600.0)
+                                                         (and (= 0.0 leak-gpu)
+                                                         (and (< (/ (Double.abs (- e-cpu e0-cpu)) e0-cpu) 0.01)
+                                                         (and (< (/ (Double.abs (- e-gpu e0-gpu)) e0-gpu) 0.02)
+                                                              (< (/ (Double.abs (- uc-ctr ug-ctr)) (max 1.0 uc-ctr)) 0.08))))))
+                                                    "ImexStiffF16Pipe single-encoder async (:storage :f16, CFL=48, u=1200) is unconditionally stable, conserves energy & matches CPU!")))))))))
+
+                      ;; 18I. Single-Encoder Async `VofLiquidPipe` (`SSP-RK2 div-vof` + 2-Level GPU MG Chorin + Zero-Copy `recenter-ale!`)!
+                      (let [va-gpu (PdeGrid.new 6 32 512 1.0 0 0.0002 0.00005)
+                            p-fly  [1.10 0.02 4.5]]
+                        (do
+                          (PdeGrid.wake-box! &va-gpu 0 31 6 25 6 25)
+                          (for [vz 6 26]
+                            (for [vy 6 26]
+                              (for [vx 0 32]
+                                (let [dx (- (+ (Double.from-int vx) 0.5) 17.5)
+                                      dy (- (+ (Double.from-int vy) 0.5) 16.0)
+                                      dz (- (+ (Double.from-int vz) 0.5) 16.0)
+                                      r  (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz))))
+                                      a0 (Double.clamp 0.0 1.0 (+ 0.5 (* 0.85 (- 4.2 r))))]
+                                  (do
+                                    (PdeGrid.set-val! &va-gpu 0 vx vy vz a0)
+                                    (PdeGrid.set-val! &va-gpu 1 vx vy vz 1.4))))))
+                          (let [m0-va (PdeGrid.sum-channel &va-gpu 0)]
+                            (match (VofLiquidPipe.create-async-session ctx3 &va-gpu 3 true)
+                              (Result.Error _)
+                                (set! state (Test.assert-true &state false "Create VofLiquidPipe single-encoder async session on RX 580"))
+                              (Result.Success vasess)
+                                (do
+                                  (for [ep 1 11]
+                                    (let [na-s (VofLiquidPipe.submit-async! ctx3 vasess &va-gpu &p-fly 0.16 (= ep 1) ep)
+                                          sp   0]
+                                      (when (> na-s 0)
+                                        (do
+                                          (while (and (not (VofLiquidPipe.async-ready? vasess)) (< sp 100000))
+                                            (do
+                                              (PdeAsyncSession.poll! ctx3)
+                                              (set! sp (+ sp 1))))
+                                          (ignore (VofLiquidPipe.harvest-async! vasess &va-gpu ep))))))
+                                  (VofLiquidPipe.destroy-async! ctx3 vasess)
+                                  (let [ox-va  @(Vector3.x (PdeGrid.origin &va-gpu))
+                                        m1-va  (PdeGrid.sum-channel &va-gpu 0)
+                                        div-va (PdeGrid.max-divergence &va-gpu 1 2 3)]
+                                    (set! state (Test.assert-true &state
+                                                  (and (>= ox-va 4.0)
+                                                       (and (< (/ (Double.abs (- m1-va m0-va)) m0-va) 0.015)
+                                                            (< div-va 0.45)))
+                                                  "VofLiquidPipe single-encoder async runs RK2 VOF + GPU MG Chorin + zero-copy ALE shift (ox >= +4) with 0 stalls on RX 580!"))))))))
 
                       (WGPU.free-context ctx3))))))))
 

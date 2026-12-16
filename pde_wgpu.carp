@@ -43,6 +43,29 @@
        (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
        (Ptr Int) (Ptr Int) (Ptr Double) Int] Int)
   "cpde_carp_async_harvest")
+(register cpde-carp-async-create-pipeline-
+  (Fn [(Ptr WGPUContext)
+       (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)
+       (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)
+       Int Int Int Int Int Int Int Int] (Ptr CpdeCarpAsyncSess))
+  "cpde_carp_async_create_pipeline")
+(register cpde-carp-async-clear-ops-
+  (Fn [(Ptr CpdeCarpAsyncSess)] ())
+  "cpde_carp_async_clear_ops")
+(register cpde-carp-async-add-op-
+  (Fn [(Ptr CpdeCarpAsyncSess) Int Int Int Int Int Int Int Int Double Double Double] ())
+  "cpde_carp_async_add_op")
+(register cpde-carp-async-last-has-lifecycle-
+  (Fn [(Ptr CpdeCarpAsyncSess)] Int)
+  "cpde_carp_async_last_has_lifecycle")
+(register cpde-carp-async-submit-pipeline-
+  (Fn [(Ptr WGPUContext) (Ptr CpdeCarpAsyncSess)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Float)
+       (Ptr Float) (Ptr Float) (Ptr Float)
+       Int Double Double Double Int
+       (Ptr Double) Int Double
+       (Ptr Int) Int Int Int] Int)
+  "cpde_carp_async_submit_pipeline")
 
 (deftemplate cpde-bitcast-f32-to-int (Fn [Float] Int)
   "int $NAME(float f)"
@@ -296,45 +319,52 @@
       @"        }\n"
       @"        let sx = lid.x + 1u; let sy = lid.y + 1u; let sz = lid.z + 1u;\n"
       @"        let ic = cpde_aidx(sx, sy, sz);\n"
-      @"        var p_new: f32 = 0.0;\n"
-      @"        if (sm_sol[ic] == 0u || conj_phi) {\n"
-      @"            let m_me = sm_mat[ic];\n"
-      @"            let parity = i32((lid.x + lid.y + lid.z) & 1u);\n"
-      @"            if ((rb_mode >= 0 && parity != rb_mode) || (lut_mode == 1 && cpde_lut_dir(m_me))) {\n"
-      @"                p_new = sm_phi[ic];\n"
-      @"            } else {\n"
-      @"                var sig_me: f32 = cscale;\n"
-      @"                if (lut_mode == 1) { sig_me = sig_me * cpde_lut_sigma(m_me, sm_tmp[ic]); }\n"
-      @"                if (lut_mode == 2) { sig_me = sig_me * cpde_lut_kappa(m_me); }\n"
-      @"                if (lut_mode != 0 && sig_me <= 1e-7 && diag_h <= 1e-8) {\n"
+      @"        if (rb_raw > 1.5) {\n"
+      @"            if (rhs_ch >= 0) {\n"
+      @"                vals[u32(rhs_ch)] = select(0.0, helm_alpha * vals[phi_ch], sm_sol[ic] == 0u || conj_phi);\n"
+      @"            }\n"
+      @"            cpde_util_flush(my_pid, n_ch, tid, vals);\n"
+      @"        } else {\n"
+      @"            var p_new: f32 = 0.0;\n"
+      @"            if (sm_sol[ic] == 0u || conj_phi) {\n"
+      @"                let m_me = sm_mat[ic];\n"
+      @"                let parity = i32((lid.x + lid.y + lid.z) & 1u);\n"
+      @"                if ((rb_mode >= 0 && parity != rb_mode) || (lut_mode == 1 && cpde_lut_dir(m_me))) {\n"
       @"                    p_new = sm_phi[ic];\n"
       @"                } else {\n"
-      @"                    var nb6 = array<u32, 6>(cpde_aidx(sx+1u,sy,sz), cpde_aidx(sx-1u,sy,sz), cpde_aidx(sx,sy+1u,sz), cpde_aidx(sx,sy-1u,sz), cpde_aidx(sx,sy,sz+1u), cpde_aidx(sx,sy,sz-1u));\n"
-      @"                    var w_sum: f32 = 0.0; var p_sum: f32 = 0.0;\n"
-      @"                    for (var d: u32 = 0u; d < 6u; d = d + 1u) {\n"
-      @"                        let inb = nb6[d];\n"
-      @"                        if (sm_sol[inb] == 0u || conj_phi) {\n"
-      @"                            var wf: f32 = cscale;\n"
-      @"                            var ok_f: bool = true;\n"
-      @"                            if (lut_mode != 0) {\n"
-      @"                                let m_nb = sm_mat[inb];\n"
-      @"                                var sig_nb: f32 = cscale;\n"
-      @"                                if (lut_mode == 1) { sig_nb = sig_nb * select(cpde_lut_sigma(m_nb, sm_tmp[inb]), 1.0, cpde_lut_dir(m_nb)); }\n"
-      @"                                else { sig_nb = sig_nb * cpde_lut_kappa(m_nb); }\n"
-      @"                                if (sig_nb <= 1e-7 || sig_me <= 1e-7) { ok_f = false; }\n"
-      @"                                else { wf = (2.0 * sig_me * sig_nb) / (sig_me + sig_nb); }\n"
+      @"                    var sig_me: f32 = cscale;\n"
+      @"                    if (lut_mode == 1) { sig_me = sig_me * cpde_lut_sigma(m_me, sm_tmp[ic]); }\n"
+      @"                    if (lut_mode == 2) { sig_me = sig_me * cpde_lut_kappa(m_me); }\n"
+      @"                    if (lut_mode != 0 && sig_me <= 1e-7 && diag_h <= 1e-8) {\n"
+      @"                        p_new = sm_phi[ic];\n"
+      @"                    } else {\n"
+      @"                        var nb6 = array<u32, 6>(cpde_aidx(sx+1u,sy,sz), cpde_aidx(sx-1u,sy,sz), cpde_aidx(sx,sy+1u,sz), cpde_aidx(sx,sy-1u,sz), cpde_aidx(sx,sy,sz+1u), cpde_aidx(sx,sy,sz-1u));\n"
+      @"                        var w_sum: f32 = 0.0; var p_sum: f32 = 0.0;\n"
+      @"                        for (var d: u32 = 0u; d < 6u; d = d + 1u) {\n"
+      @"                            let inb = nb6[d];\n"
+      @"                            if (sm_sol[inb] == 0u || conj_phi) {\n"
+      @"                                var wf: f32 = cscale;\n"
+      @"                                var ok_f: bool = true;\n"
+      @"                                if (lut_mode != 0) {\n"
+      @"                                    let m_nb = sm_mat[inb];\n"
+      @"                                    var sig_nb: f32 = cscale;\n"
+      @"                                    if (lut_mode == 1) { sig_nb = sig_nb * select(cpde_lut_sigma(m_nb, sm_tmp[inb]), 1.0, cpde_lut_dir(m_nb)); }\n"
+      @"                                    else { sig_nb = sig_nb * cpde_lut_kappa(m_nb); }\n"
+      @"                                    if (sig_nb <= 1e-7 || sig_me <= 1e-7) { ok_f = false; }\n"
+      @"                                    else { wf = (2.0 * sig_me * sig_nb) / (sig_me + sig_nb); }\n"
+      @"                                }\n"
+      @"                                if (ok_f) { w_sum = w_sum + wf; p_sum = p_sum + wf * sm_phi[inb]; }\n"
       @"                            }\n"
-      @"                            if (ok_f) { w_sum = w_sum + wf; p_sum = p_sum + wf * sm_phi[inb]; }\n"
       @"                        }\n"
+      @"                        let p_old = sm_phi[ic]; let denom = diag_h + w_sum;\n"
+      @"                        p_new = p_old;\n"
+      @"                        if (denom > 1e-8) { let pgs = (p_sum + h2 * sm_rhs[ic]) / denom; p_new = (1.0 - omega) * p_old + omega * pgs; }\n"
       @"                    }\n"
-      @"                    let p_old = sm_phi[ic]; let denom = diag_h + w_sum;\n"
-      @"                    p_new = p_old;\n"
-      @"                    if (denom > 1e-8) { let pgs = (p_sum + h2 * sm_rhs[ic]) / denom; p_new = (1.0 - omega) * p_old + omega * pgs; }\n"
       @"                }\n"
       @"            }\n"
+      @"            vals[phi_ch] = p_new;\n"
+      @"            cpde_util_flush(my_pid, n_ch, tid, vals);\n"
       @"        }\n"
-      @"        vals[phi_ch] = p_new;\n"
-      @"        cpde_util_flush(my_pid, n_ch, tid, vals);\n"
       @"    }\n"
       @"    if (tid == 0u && wid.x < n_active) { cpde_meta[wid.x * 2u] = 0.0; }\n"
       @"}\n"
@@ -1722,6 +1752,44 @@
   (defn solve-poisson-mg-resident! [ctx sess g phi-ch rhs-ch temp-ch use-mat-sigma? vcycles smooth-sweeps omega]
     (solve-helmholtz-mg-resident! ctx sess g phi-ch rhs-ch temp-ch (if use-mat-sigma? 1 0) 0.0 1.0 vcycles smooth-sweeps omega))
 
+  ;; 100% VRAM-Resident 2-Level Multigrid Unconditionally-Stable Implicit Backward-Euler Diffusion (`:f32` & `:f16`)!
+  ;; Solves `(1 - div((kappa * dt) * grad)) u^{n+1} = u^n` (`O(u)` RHS avoids `:f16` `65504` overflow at arbitrarily small `dt`!)
+  (defn diffuse-implicit-mg-resident! [ctx sess g u-ch scratch-rhs-ch kappa lut-mode dt vcycles smooth-sweeps omega]
+    (if (<= dt 0.000000001)
+      true
+      (do
+        (flush-dirty-slots! ctx sess g)
+        (let [act (PyramidBlas64.compact-active-bricks (PdeGrid.blas g))
+              na  (Array.length &act)]
+          (if (<= na 0)
+            true
+            (let [b-cfg   @(PdeGpuSession.b-cfg sess)
+                  b-nav   @(PdeGpuSession.b-nav sess)
+                  ep      @(PdeGpuSession.pipe-ellip sess)
+                  ebg-ab  @(PdeGpuSession.ebg-ab sess)
+                  ebg-ba  @(PdeGpuSession.ebg-ba sess)
+                  cscale  (* kappa dt)
+                  cfg-f   (pack-util-cfg g 0.0 na
+                            (Double.from-int @(PdeGrid.n-ch g))
+                            (Double.from-int u-ch)
+                            (Double.from-int scratch-rhs-ch)
+                            -1.0
+                            (Double.from-int lut-mode)
+                            1.0 cscale omega)
+                  nav-u32 (PdeWGPU.pack-nav-u32 g &act)
+                  f-snap  [2.0f]
+                  gp      @(PdeGpuSession.gpu-ping sess)
+                  bg      (if (= gp 0) ebg-ab ebg-ba)]
+              (do
+                (WGPU.write-floats ctx b-cfg &cfg-f)
+                (WGPU.write-floats-offset ctx b-cfg 64l &f-snap)
+                (WGPU.write-buffer- ctx b-nav (cinterop-u32-arr-as-f32-ptr &nav-u32)
+                                    (wbytes (Array.length &nav-u32)))
+                (WGPU.dispatch ctx ep bg na)
+                (PdeGpuSession.set-gpu-ping! sess (if (= gp 0) 1 0))
+                (PdeGrid.flip-ping! g)
+                (solve-helmholtz-mg-resident! ctx sess g u-ch scratch-rhs-ch -1 lut-mode 1.0 cscale vcycles smooth-sweeps omega))))))))
+
   ;; 100% VRAM-Resident 2-Level Multigrid Chorin-Temam Cut-Cell Incompressible Velocity Projection (`:f32` & `:f16`)!
   (defn project-incompressible-mg-resident! [ctx sess g vx-ch vy-ch vz-ch p-ch div-ch dt vcycles smooth-sweeps]
     (do
@@ -1825,6 +1893,43 @@
         (Result.Error @"PdeAsyncSession.create failed")
         (Result.Success cs))))
 
+  (defn create-pipeline [ctx wgsl-src g max-params is-f16? rk-stages readback-fields? has-util?]
+    (let [nch     @(PdeGrid.n-ch g)
+          bdim    (PdeGrid.bdim g)
+          pcap    @(PdeGrid.pool-cap g)
+          rks     (if (>= rk-stages 3) 3 (if (= rk-stages 2) 2 1))
+          cp-wgsl (if (= rks 3) (PdeWGPU.slot-copy-wgsl-ex is-f16? nch) @"")
+          w-ellip (if has-util? (PdeWGPU.elliptic-jacobi-wgsl-ex is-f16?) @"")
+          w-cdiv  (if has-util? (PdeWGPU.chorin-div-wgsl-ex is-f16?) @"")
+          w-cproj (if has-util? (PdeWGPU.chorin-proj-wgsl-ex is-f16?) @"")
+          w-mres  (if has-util? (PdeWGPU.mg-restrict-wgsl-ex is-f16?) @"")
+          w-mcrs  (if has-util? (PdeWGPU.mg-coarse-wgsl-ex is-f16?) @"")
+          w-mpro  (if has-util? (PdeWGPU.mg-prolong-wgsl-ex is-f16?) @"")
+          cs      (cpde-carp-async-create-pipeline-
+                    ctx
+                    (String.cstr wgsl-src)
+                    (String.cstr &cp-wgsl)
+                    (String.cstr &w-ellip)
+                    (String.cstr &w-cdiv)
+                    (String.cstr &w-cproj)
+                    (String.cstr &w-mres)
+                    (String.cstr &w-mcrs)
+                    (String.cstr &w-mpro)
+                    (if has-util? 1 0)
+                    bdim pcap nch max-params
+                    (if is-f16? 1 0)
+                    rks
+                    (if readback-fields? 1 0))]
+      (if (null? cs)
+        (Result.Error @"PdeAsyncSession.create-pipeline failed")
+        (Result.Success cs))))
+
+  (defn clear-ops! [cs]
+    (cpde-carp-async-clear-ops- cs))
+
+  (defn add-op! [cs kind i0 i1 i2 i3 i4 i5 i6 d0 d1 d2]
+    (cpde-carp-async-add-op- cs kind i0 i1 i2 i3 i4 i5 i6 d0 d1 d2))
+
   (defn destroy! [ctx cs]
     (cpde-carp-async-destroy- ctx cs))
 
@@ -1845,7 +1950,7 @@
           us      (PdeGrid.unfolded-slots g)
           is-f16? (> (cpde-carp-async-is-f16- cs) 0)]
       (do
-        (when (and is-f16? force-all?)
+        (when (and is-f16? (or force-all? (> (Array.length us) 0)))
           (PdeGrid.pack-to-f16! g))
         (let [cpu-p (if is-f16?
                       (cinterop-u32-arr-as-f32-ptr (PdeGrid.src-f16 g))
@@ -1877,6 +1982,42 @@
               (ignore (Array.pop-back! us)))
             na)))))
 
+  (defn submit-pipeline! [ctx cs g params-arr dt force-all? epoch]
+    (let [blas    (PdeGrid.blas g)
+          us      (PdeGrid.unfolded-slots g)
+          is-f16? (> (cpde-carp-async-is-f16- cs) 0)]
+      (do
+        (when (and is-f16? (or force-all? (> (Array.length us) 0)))
+          (PdeGrid.pack-to-f16! g))
+        (let [cpu-p (if is-f16?
+                      (cinterop-u32-arr-as-f32-ptr (PdeGrid.src-f16 g))
+                      (cinterop-f32-arr-ptr (PdeGrid.src-buf g)))
+              na    (cpde-carp-async-submit-pipeline-
+                      ctx cs
+                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                      (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                      cpu-p
+                      (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+                      (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                      (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                      @(PdeGrid.wall-mode g)
+                      @(PdeGrid.cell-h g)
+                      @(PdeGrid.wake-eps g)
+                      @(PdeGrid.fold-eps g)
+                      @(PdeGrid.solid-ch-mask g)
+                      (cinterop-f64-arr-ptr params-arr)
+                      (Array.length params-arr)
+                      dt
+                      (cinterop-i32-arr-ptr us)
+                      (Array.length us)
+                      (if force-all? 1 0)
+                      epoch)]
+          (do
+            (while (> (Array.length us) 0)
+              (ignore (Array.pop-back! us)))
+            na)))))
+
   (defn harvest! [cs g expected-epoch]
     (if (not (ready? cs))
       0
@@ -1896,7 +2037,7 @@
                    (cinterop-f64-arr-ptr &pks)
                    mact)]
         (do
-          (when (> na 0)
+          (when (and (> na 0) (> (cpde-carp-async-last-has-lifecycle- cs) 0))
             (do
               (while (> (Array.length &act) na)
                 (ignore (Array.pop-back! &act)))

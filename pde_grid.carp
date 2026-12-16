@@ -727,7 +727,8 @@
                   (Array.aset! hdr (+ hb 0) slo)
                   (Array.aset! hdr (+ hb 1) shi)
                   (Array.aset! hdr (+ hb 4) z)
-                  (Array.aset! hdr (+ hb 5) z))))
+                  (Array.aset! hdr (+ hb 5) z)
+                  (queue-unfolded-slot! g pid))))
 
             ;; Equilibrium Non-Zero State-Palette Folding + Cut-Cell Preserve-Sleep (`fold-eps > 0.0`)!
             (let [nch  @(PdeGrid.n-ch g)
