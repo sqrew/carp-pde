@@ -122,6 +122,22 @@
       (cpde-tree-needs-halo2? (collect-into form list))
       false)))
 
+;; Automatically detect whether any statement/expression uses `(backtrace ...)` / `(advect-sl ...)`,
+;; emitting global `dir[]` wall-clipped RK2 Semi-Lagrangian helpers ONLY when needed (`0` SPIR-V bloat otherwise!).
+(hidden cpde-tree-uses-backtrace?)
+(defndynamic cpde-tree-uses-backtrace? [form]
+  (if (list? form)
+    (if (empty? form)
+      false
+      (let [hd (car form)]
+        (if (or (= hd 'backtrace) (= hd 'advect-sl))
+          true
+          (or (cpde-tree-uses-backtrace? hd)
+              (cpde-tree-uses-backtrace? (cdr form))))))
+    (if (array? form)
+      (cpde-tree-uses-backtrace? (collect-into form list))
+      false)))
+
 ;; -----------------------------------------------------------------------------
 ;; 2. Dual-Target (`'c` and `'wgsl`) Expression & Cut-Cell Stencil Codegen
 ;; -----------------------------------------------------------------------------
@@ -550,6 +566,29 @@
                   (Dynamic.String.concat ["cpde_op_advect2_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, _sx, _sy, _sz, " vxs ", " vys ", " vzs ", _inv_h)"])
                   (Dynamic.String.concat ["cpde_wgsl_advect2(" (str ci) "u, _sx, _sy, _sz, " vxs ", " vys ", " vzs ", _inv_h)"])))
 
+            ;; Unconditional Wall-Safe Semi-Lagrangian Characteristic Backtrace `(backtrace q vx vy vz)` (alias `advect-sl`):
+            ;;   - When `(vx, vy, vz)` are channel names, automatically upgrades to 2-stage RK2 midpoint streamline backtrace!
+            ;;   - When `(vx, vy, vz)` are general expressions, performs wall-clipped streamline backtrace along `-(vx, vy, vz) * dt / h`!
+            (or (= hd 'backtrace) (= hd 'advect-sl))
+              (let [ci   (cpde-require-chan (car args) chans "backtrace")
+                    vx-e (cadr args)
+                    vy-e (caddr args)
+                    vz-e (cadddr args)
+                    vxi  (if (symbol? vx-e) (cpde-index-of vx-e chans) -1)
+                    vyi  (if (symbol? vy-e) (cpde-index-of vy-e chans) -1)
+                    vzi  (if (symbol? vz-e) (cpde-index-of vz-e chans) -1)
+                    vxs  (cpde-emit-expr vx-e chans params locals ai target)
+                    vys  (cpde-emit-expr vy-e chans params locals ai target)
+                    vzs  (cpde-emit-expr vz-e chans params locals ai target)
+                    rk2? (and (> vxi -1) (and (> vyi -1) (> vzi -1)))]
+                (if rk2?
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["CPDE_BT_RK2(" ai ", " (str ci) ", " (str vxi) ", " (str vyi) ", " (str vzi) ", " vxs ", " vys ", " vzs ")"])
+                    (Dynamic.String.concat ["cpde_wgsl_bt_rk2(bdim, hdr_off, wall_mode, bx, by, bz, " ai ", " (str ci) "u, " (str vxi) "u, " (str vyi) "u, " (str vzi) "u, " vxs ", " vys ", " vzs ", _dt * _inv_h)"]))
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["CPDE_BT_VEL(" ai ", " (str ci) ", " vxs ", " vys ", " vzs ")"])
+                    (Dynamic.String.concat ["cpde_wgsl_bt_vel(bdim, hdr_off, wall_mode, bx, by, bz, " ai ", " (str ci) "u, " vxs ", " vys ", " vzs ", _dt * _inv_h)"]))))
+
             (= hd 'nbr)
               (let [ci  (cpde-require-chan (car args) chans "nbr")
                     dxs (str (cadr args))
@@ -975,6 +1014,19 @@
         dil-ox  (if halo2?
                   "                        int _ox = (_lx < 2) ? -1 : 1;\n                        int _oy = (_ly < 2) ? -1 : 1;\n                        int _oz = (_lz < 2) ? -1 : 1;\n"
                   "                        int _ox = (_lx == 0) ? -1 : ((_lx == 3) ? 1 : 0);\n                        int _oy = (_ly == 0) ? -1 : ((_ly == 3) ? 1 : 0);\n                        int _oz = (_lz == 0) ? -1 : ((_lz == 3) ? 1 : 0);\n")
+        uses-bt (cpde-tree-uses-backtrace? stmts)
+        bt-def  (if (not uses-bt)
+                  ""
+                  (if is-f16
+                    (Dynamic.String.concat [
+                      "    #define CPDE_BT_VEL(_ai, _qc, _vx, _vy, _vz) cpde_op_backtrace_vel_f16(dir, headers, src_h, fold_pal, bdim, " (str n-ch) ", wall_mode, _bx * 4 + (((_ai) % _adim) - " (str halo) "), _by * 4 + ((((_ai) / _adim) % _adim) - " (str halo) "), _bz * 4 + (((_ai) / (_adim * _adim)) - " (str halo) "), (_qc), (_vx), (_vy), (_vz), _dt * _inv_h)\n"
+                      "    #define CPDE_BT_RK2(_ai, _qc, _xc, _yc, _zc, _vx, _vy, _vz) cpde_op_backtrace_rk2_f16(dir, headers, src_h, fold_pal, bdim, " (str n-ch) ", wall_mode, _bx * 4 + (((_ai) % _adim) - " (str halo) "), _by * 4 + ((((_ai) / _adim) % _adim) - " (str halo) "), _bz * 4 + (((_ai) / (_adim * _adim)) - " (str halo) "), (_qc), (_xc), (_yc), (_zc), (_vx), (_vy), (_vz), _dt * _inv_h)\n"
+                    ])
+                    (Dynamic.String.concat [
+                      "    #define CPDE_BT_VEL(_ai, _qc, _vx, _vy, _vz) cpde_op_backtrace_vel_f32(dir, headers, src_f, fold_pal, bdim, " (str n-ch) ", wall_mode, _bx * 4 + (((_ai) % _adim) - " (str halo) "), _by * 4 + ((((_ai) / _adim) % _adim) - " (str halo) "), _bz * 4 + (((_ai) / (_adim * _adim)) - " (str halo) "), (_qc), (_vx), (_vy), (_vz), _dt * _inv_h)\n"
+                      "    #define CPDE_BT_RK2(_ai, _qc, _xc, _yc, _zc, _vx, _vy, _vz) cpde_op_backtrace_rk2_f32(dir, headers, src_f, fold_pal, bdim, " (str n-ch) ", wall_mode, _bx * 4 + (((_ai) % _adim) - " (str halo) "), _by * 4 + ((((_ai) / _adim) % _adim) - " (str halo) "), _bz * 4 + (((_ai) / (_adim * _adim)) - " (str halo) "), (_qc), (_xc), (_yc), (_zc), (_vx), (_vy), (_vz), _dt * _inv_h)\n"
+                    ])))
+        bt-und  (if uses-bt "    #undef CPDE_BT_VEL\n    #undef CPDE_BT_RK2\n" "")
         stride  (if is-f16 (* n-pairs 64) (* n-ch 64))]
     (Dynamic.String.concat [
       "$DECL {\n"
@@ -988,6 +1040,7 @@
       "    const float _feps       = (float)fold_eps;\n"
       "    const float _rk_blend   = (float)rk_blend;\n"
       "    (void)params; (void)mat_lut; (void)fold_pal; (void)solid_amb; (void)_solid_mask;\n"
+      bt-def
       p-code
       "    const int _bd2 = bdim * bdim;\n"
       "    double  _gmax_cfl = 0.0;\n"
@@ -1048,6 +1101,7 @@
       "        if (_rk_blend >= 0.0f && out_peaks) out_peaks[_a] = (double)_bpeak;\n"
       "    }\n"
       "    if (out_max_cfl) *out_max_cfl = _gmax_cfl;\n"
+      bt-und
       "}"
     ])))
 
@@ -1072,6 +1126,130 @@
         stor-w  (if is-f16 (cpde-wgsl-out-store-f16 n-ch n-pairs 0) (cpde-wgsl-out-store n-ch 0))
         buf-ty  (if is-f16 "array<u32>" "array<f32>")
         stride  (if is-f16 (* n-pairs 64) (* n-ch 64))
+        uses-bt (cpde-tree-uses-backtrace? stmts)
+        bt-wgsl (if (not uses-bt)
+                  ""
+                  (Dynamic.String.concat [
+                    (if is-f16
+                      "fn cpde_wgsl_bt_read_cell(pid: u32, ch: u32, bit: u32) -> f32 {\n    let npairs = (CPDE_N_CH + 1u) >> 1u;\n    let pr = ch >> 1u;\n    let up = unpack2x16float(cpde_src[(pid * npairs + pr) * 64u + bit]);\n    return select(up.x, up.y, (ch & 1u) != 0u);\n}\n\n"
+                      "fn cpde_wgsl_bt_read_cell(pid: u32, ch: u32, bit: u32) -> f32 {\n    return cpde_src[(pid * CPDE_N_CH + ch) * 64u + bit];\n}\n\n")
+                    "fn cpde_wgsl_is_sol_vox(bdim: u32, hdr_off: u32, wall_mode: i32, vxr: i32, vyr: i32, vzr: i32) -> bool {\n"
+                    "    let gvox = i32(bdim * 4u);\n"
+                    "    let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
+                    "    if (oob && wall_mode != 0) { return wall_mode == 1; }\n"
+                    "    let vx = select(vxr, cpde_wrap_coord(vxr, gvox), wall_mode == 0);\n"
+                    "    let vy = select(vyr, cpde_wrap_coord(vyr, gvox), wall_mode == 0);\n"
+                    "    let vz = select(vzr, cpde_wrap_coord(vzr, gvox), wall_mode == 0);\n"
+                    "    let sl = cpde_nav[(u32(vz >> 2) * bdim + u32(vy >> 2)) * bdim + u32(vx >> 2)];\n"
+                    "    if (sl == 0u) { return false; }\n"
+                    "    if ((sl & CBLAS_FOLD_BIT) != 0u) { return ((sl & CBLAS_PAYLOAD30) & 0x3FFF0000u) == CPDE_SOLID_FOLD_TAG; }\n"
+                    "    let pid = sl & CBLAS_PAYLOAD30;\n"
+                    "    let bit = (u32(vz & 3) << 4u) | (u32(vy & 3) << 2u) | u32(vx & 3);\n"
+                    "    let sw  = cpde_nav[hdr_off + pid * 8u + 2u + (bit >> 5u)];\n"
+                    "    return ((sw >> (bit & 31u)) & 1u) != 0u;\n"
+                    "}\n\n"
+                    "fn cpde_wgsl_clip_ray(bdim: u32, hdr_off: u32, wall_mode: i32, p0: vec3<f32>, disp: vec3<f32>) -> vec3<f32> {\n"
+                    "    var d = disp;\n"
+                    "    var dist = length(d);\n"
+                    "    if (dist <= 1.0e-6) { return p0; }\n"
+                    "    if (dist > 64.0) { d = d * (64.0 / dist); dist = 64.0; }\n"
+                    "    let n_steps = clamp(i32(ceil(dist * 2.0)), 1, 128);\n"
+                    "    let inv_n = 1.0 / f32(n_steps);\n"
+                    "    var s = d * inv_n;\n"
+                    "    var c = p0;\n"
+                    "    for (var k: i32 = 0; k < n_steps; k = k + 1) {\n"
+                    "        if (s.x != 0.0) {\n"
+                    "            let nx = c.x + s.x;\n"
+                    "            if (!cpde_wgsl_is_sol_vox(bdim, hdr_off, wall_mode, i32(floor(nx)), i32(floor(c.y)), i32(floor(c.z)))) { c.x = nx; } else { s.x = 0.0; }\n"
+                    "        }\n"
+                    "        if (s.y != 0.0) {\n"
+                    "            let ny = c.y + s.y;\n"
+                    "            if (!cpde_wgsl_is_sol_vox(bdim, hdr_off, wall_mode, i32(floor(c.x)), i32(floor(ny)), i32(floor(c.z)))) { c.y = ny; } else { s.y = 0.0; }\n"
+                    "        }\n"
+                    "        if (s.z != 0.0) {\n"
+                    "            let nz = c.z + s.z;\n"
+                    "            if (!cpde_wgsl_is_sol_vox(bdim, hdr_off, wall_mode, i32(floor(c.x)), i32(floor(c.y)), i32(floor(nz)))) { c.z = nz; } else { s.z = 0.0; }\n"
+                    "        }\n"
+                    "        if (s.x == 0.0 && s.y == 0.0 && s.z == 0.0) { break; }\n"
+                    "    }\n"
+                    "    return c;\n"
+                    "}\n\n"
+                    "fn cpde_wgsl_bt_sample(bdim: u32, hdr_off: u32, wall_mode: i32, p: vec3<f32>, ch: u32) -> f32 {\n"
+                    "    let gvox = i32(bdim * 4u);\n"
+                    "    let u = p - vec3<f32>(0.5, 0.5, 0.5);\n"
+                    "    let i0 = i32(floor(u.x)); let j0 = i32(floor(u.y)); let k0 = i32(floor(u.z));\n"
+                    "    let fx = u.x - f32(i0); let fy = u.y - f32(j0); let fz = u.z - f32(k0);\n"
+                    "    var w_sum: f32 = 0.0;\n"
+                    "    var v_sum: f32 = 0.0;\n"
+                    "    for (var dz: i32 = 0; dz <= 1; dz = dz + 1) {\n"
+                    "        let wz_w = select(1.0 - fz, fz, dz == 1);\n"
+                    "        let vzr = k0 + dz;\n"
+                    "        for (var dy: i32 = 0; dy <= 1; dy = dy + 1) {\n"
+                    "            let wy_w = wz_w * select(1.0 - fy, fy, dy == 1);\n"
+                    "            let vyr = j0 + dy;\n"
+                    "            for (var dx: i32 = 0; dx <= 1; dx = dx + 1) {\n"
+                    "                let w = wy_w * select(1.0 - fx, fx, dx == 1);\n"
+                    "                if (w > 0.0) {\n"
+                    "                    let vxr = i0 + dx;\n"
+                    "                    let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
+                    "                    if (oob && wall_mode != 0) {\n"
+                    "                        if (wall_mode != 1) { w_sum = w_sum + w; }\n"
+                    "                    } else {\n"
+                    "                        let vx = select(vxr, cpde_wrap_coord(vxr, gvox), wall_mode == 0);\n"
+                    "                        let vy = select(vyr, cpde_wrap_coord(vyr, gvox), wall_mode == 0);\n"
+                    "                        let vz = select(vzr, cpde_wrap_coord(vzr, gvox), wall_mode == 0);\n"
+                    "                        let sl = cpde_nav[(u32(vz >> 2) * bdim + u32(vy >> 2)) * bdim + u32(vx >> 2)];\n"
+                    "                        if (sl == 0u) {\n"
+                    "                            w_sum = w_sum + w;\n"
+                    "                        } else if ((sl & CBLAS_FOLD_BIT) != 0u) {\n"
+                    "                            let pay = sl & CBLAS_PAYLOAD30;\n"
+                    "                            let ftag = pay & 0x3FFF0000u;\n"
+                    "                            if (ftag != CPDE_SOLID_FOLD_TAG) {\n"
+                    "                                w_sum = w_sum + w;\n"
+                    "                                if (ftag == CPDE_STATE_FOLD_TAG) {\n"
+                    "                                    v_sum = v_sum + w * cpde_cfg[CPDE_PAL_OFF + (pay & 0x3Fu) * 8u + ch];\n"
+                    "                                } else if (ch == 0u) {\n"
+                    "                                    v_sum = v_sum + w * (f32(pay & 0xFFFFu) * (1.0 / 256.0));\n"
+                    "                                }\n"
+                    "                            }\n"
+                    "                        } else {\n"
+                    "                            let pid = sl & CBLAS_PAYLOAD30;\n"
+                    "                            let bit = (u32(vz & 3) << 4u) | (u32(vy & 3) << 2u) | u32(vx & 3);\n"
+                    "                            let sw  = cpde_nav[hdr_off + pid * 8u + 2u + (bit >> 5u)];\n"
+                    "                            if (((sw >> (bit & 31u)) & 1u) == 0u) {\n"
+                    "                                w_sum = w_sum + w;\n"
+                    "                                v_sum = v_sum + w * cpde_wgsl_bt_read_cell(pid, ch, bit);\n"
+                    "                            }\n"
+                    "                        }\n"
+                    "                    }\n"
+                    "                }\n"
+                    "            }\n"
+                    "        }\n"
+                    "    }\n"
+                    "    return select(0.0, v_sum / w_sum, w_sum > 1.0e-7);\n"
+                    "}\n\n"
+                    "fn cpde_wgsl_bt_p0(bx: u32, by: u32, bz: u32, ai: u32) -> vec3<f32> {\n"
+                    "    let ax = i32(ai % CPDE_ADIM) - CPDE_HALO;\n"
+                    "    let tp = ai / CPDE_ADIM;\n"
+                    "    let ay = i32(tp % CPDE_ADIM) - CPDE_HALO;\n"
+                    "    let az = i32(tp / CPDE_ADIM) - CPDE_HALO;\n"
+                    "    return vec3<f32>(f32(i32(bx * 4u) + ax) + 0.5, f32(i32(by * 4u) + ay) + 0.5, f32(i32(bz * 4u) + az) + 0.5);\n"
+                    "}\n\n"
+                    "fn cpde_wgsl_bt_vel(bdim: u32, hdr_off: u32, wall_mode: i32, bx: u32, by: u32, bz: u32, ai: u32, q_ch: u32, vx: f32, vy: f32, vz: f32, doh: f32) -> f32 {\n"
+                    "    let p0 = cpde_wgsl_bt_p0(bx, by, bz, ai);\n"
+                    "    let pd = cpde_wgsl_clip_ray(bdim, hdr_off, wall_mode, p0, vec3<f32>(-vx * doh, -vy * doh, -vz * doh));\n"
+                    "    return cpde_wgsl_bt_sample(bdim, hdr_off, wall_mode, pd, q_ch);\n"
+                    "}\n\n"
+                    "fn cpde_wgsl_bt_rk2(bdim: u32, hdr_off: u32, wall_mode: i32, bx: u32, by: u32, bz: u32, ai: u32, q_ch: u32, vx_ch: u32, vy_ch: u32, vz_ch: u32, vx0: f32, vy0: f32, vz0: f32, doh: f32) -> f32 {\n"
+                    "    let p0 = cpde_wgsl_bt_p0(bx, by, bz, ai);\n"
+                    "    let pm = cpde_wgsl_clip_ray(bdim, hdr_off, wall_mode, p0, vec3<f32>(-0.5 * doh * vx0, -0.5 * doh * vy0, -0.5 * doh * vz0));\n"
+                    "    let vmx = cpde_wgsl_bt_sample(bdim, hdr_off, wall_mode, pm, vx_ch);\n"
+                    "    let vmy = cpde_wgsl_bt_sample(bdim, hdr_off, wall_mode, pm, vy_ch);\n"
+                    "    let vmz = cpde_wgsl_bt_sample(bdim, hdr_off, wall_mode, pm, vz_ch);\n"
+                    "    let pd = cpde_wgsl_clip_ray(bdim, hdr_off, wall_mode, p0, vec3<f32>(-doh * vmx, -doh * vmy, -doh * vmz));\n"
+                    "    return cpde_wgsl_bt_sample(bdim, hdr_off, wall_mode, pd, q_ch);\n"
+                    "}\n\n"
+                  ]))
         h2-idx  (if halo2?
                   "            let _ixpp = cpde_apron_idx(_sx + 2u, _sy, _sz); let _ixmm = cpde_apron_idx(_sx - 2u, _sy, _sz);\n            let _iypp = cpde_apron_idx(_sx, _sy + 2u, _sz); let _iymm = cpde_apron_idx(_sx, _sy - 2u, _sz);\n            let _izpp = cpde_apron_idx(_sx, _sy, _sz + 2u); let _izmm = cpde_apron_idx(_sx, _sy, _sz - 2u);\n"
                   "")
@@ -1629,6 +1807,7 @@
       "    }\n"
       "    return min(uc, t);\n"
       "}\n\n"
+      bt-wgsl
       "@compute @workgroup_size(4, 4, 4)\n"
       "fn cs_main(\n"
       "    @builtin(local_invocation_id) lid: vec3<u32>,\n"
@@ -2030,6 +2209,30 @@
               ci))
           (macro-error (Dynamic.String.concat ["defpipeline " op-name " expected channel name, integer, or :none, got: " (str arg)])))))))
 
+(hidden cpde-pipe-ch-list-mask)
+(defndynamic cpde-pipe-ch-list-mask [xs chans op-name]
+  (if (empty? xs)
+    0
+    (let [ci   (cpde-pipe-ch (car xs) chans op-name)
+          rest (cpde-pipe-ch-list-mask (cdr xs) chans op-name)]
+      (if (< ci 0)
+        rest
+        (if (cpde-bit-set? rest ci)
+          rest
+          (+ (cpde-pow2 ci) rest))))))
+
+(hidden cpde-pipe-ch-mask)
+(defndynamic cpde-pipe-ch-mask [arg chans op-name]
+  (if (or (= arg ':all) (= arg 'all))
+    (- (cpde-pow2 (length chans)) 1)
+    (if (number? arg)
+      arg
+      (if (or (list? arg) (array? arg))
+        (cpde-pipe-ch-list-mask (cpde-to-list arg) chans op-name)
+        (if (symbol? arg)
+          (cpde-pow2 (cpde-pipe-ch arg chans op-name))
+          (macro-error (Dynamic.String.concat ["defpipeline " op-name " expected channel vector [ch0 ...], channel name, :all, or integer bitmask, got: " (str arg)])))))))
+
 (hidden cpde-emit-pipe-stage)
 (defndynamic cpde-emit-pipe-stage [st chans solver target]
   (if (not (list? st))
@@ -2115,6 +2318,24 @@
               (list 'ignore (list 'PdeGrid.project-incompressible-pcg! 'g vx-i vy-i vz-i p-i div-i 'dt (list '* vcyc (list '+ swps 6)) 0.0002))
               (list 'ignore (list 'PdeGpuSession.project-incompressible-mg-resident! 'ctx 'sess 'g vx-i vy-i vz-i p-i div-i 'dt vcyc swps))))
 
+        (= hd 'advect-sl!)
+          (let [vx-i  (cpde-pipe-ch (car args)        chans "advect-sl!")
+                vy-i  (cpde-pipe-ch (cadr args)       chans "advect-sl!")
+                vz-i  (cpde-pipe-ch (caddr args)      chans "advect-sl!")
+                cmask (cpde-pipe-ch-mask (cadddr args) chans "advect-sl!")]
+            (if (= target 'cpu)
+              (list 'ignore (list 'PdeGrid.advect-sl-mask-ex! 'g vx-i vy-i vz-i cmask 'dt (list (Symbol.prefix solver 'f16?))))
+              (list 'ignore (list 'PdeGpuSession.advect-sl-resident! 'ctx 'sess 'g vx-i vy-i vz-i cmask 'dt))))
+
+        (= hd 'advect-maccormack!)
+          (let [vx-i  (cpde-pipe-ch (car args)        chans "advect-maccormack!")
+                vy-i  (cpde-pipe-ch (cadr args)       chans "advect-maccormack!")
+                vz-i  (cpde-pipe-ch (caddr args)      chans "advect-maccormack!")
+                cmask (cpde-pipe-ch-mask (cadddr args) chans "advect-maccormack!")]
+            (if (= target 'cpu)
+              (list 'ignore (list 'PdeGrid.advect-maccormack-mask-ex! 'g vx-i vy-i vz-i cmask 'dt (list (Symbol.prefix solver 'f16?))))
+              (list 'ignore (list 'PdeGpuSession.advect-maccormack-resident! 'ctx 'sess 'g vx-i vy-i vz-i cmask 'dt))))
+
         (= hd 'recenter-ale!)
           (let [m-i (cpde-pipe-ch (car args) chans "recenter-ale!")
                 db  (cadr args)]
@@ -2180,7 +2401,9 @@
       (or (= hd 'solve-helmholtz-mg!)
           (or (= hd 'solve-poisson-mg!)
               (or (= hd 'diffuse-implicit-mg!)
-                  (= hd 'project-incompressible-mg!)))))))
+                  (or (= hd 'project-incompressible-mg!)
+                      (or (= hd 'advect-sl!)
+                          (= hd 'advect-maccormack!)))))))))
 
 (hidden cpde-pipe-needs-util?)
 (defndynamic cpde-pipe-needs-util? [stages]
@@ -2281,6 +2504,36 @@
                 swps  (caddr rest4)]
             (cons (list 'PdeAsyncSession.add-op! 'asess 4 vx-i vy-i vz-i p-i div-i vcyc swps 0.0 0.0 0.0) tail))
 
+        (= hd 'advect-sl!)
+          (let [vx-i  (cpde-pipe-ch (car args)        chans "advect-sl!")
+                vy-i  (cpde-pipe-ch (cadr args)       chans "advect-sl!")
+                vz-i  (cpde-pipe-ch (caddr args)      chans "advect-sl!")
+                cmask (cpde-pipe-ch-mask (cadddr args) chans "advect-sl!")]
+            (cons (list 'PdeAsyncSession.add-op! 'asess 5 vx-i vy-i vz-i cmask 0 0 0 0.0 0.0 0.0) tail))
+
+        (= hd 'advect-maccormack!)
+          (let [vx-i  (cpde-pipe-ch (car args)        chans "advect-maccormack!")
+                vy-i  (cpde-pipe-ch (cadr args)       chans "advect-maccormack!")
+                vz-i  (cpde-pipe-ch (caddr args)      chans "advect-maccormack!")
+                cmask (cpde-pipe-ch-mask (cadddr args) chans "advect-maccormack!")]
+            (cons (list 'PdeAsyncSession.add-op! 'asess 6 vx-i vy-i vz-i cmask 0 0 0 0.0 0.0 0.0) tail))
+
+        tail))))
+
+(hidden cpde-emit-async-prewake-ops)
+(defndynamic cpde-emit-async-prewake-ops [stages chans]
+  (if (empty? stages)
+    '()
+    (let [st   (car stages)
+          hd   (car st)
+          args (cdr st)
+          tail (cpde-emit-async-prewake-ops (cdr stages) chans)]
+      (if (or (= hd 'advect-sl!) (= hd 'advect-maccormack!))
+        (let [vx-i  (cpde-pipe-ch (car args)        chans "advect-prewake")
+              vy-i  (cpde-pipe-ch (cadr args)       chans "advect-prewake")
+              vz-i  (cpde-pipe-ch (caddr args)      chans "advect-prewake")
+              cmask (cpde-pipe-ch-mask (cadddr args) chans "advect-prewake")]
+          (cons (list 'ignore (list 'PdeGrid.wake-advect-frontier-mask! 'g vx-i vy-i vz-i cmask 'dt)) tail))
         tail))))
 
 (hidden cpde-emit-async-harvest-ale)
@@ -2339,7 +2592,12 @@
                                has-ale?  (cpde-pipe-has-ale? stages-list)
                                rb-expr   (if has-ale? true 'readback-fields?)
                                reg-ops   (cpde-emit-async-reg-ops stages-list chans)
+                               wake-ops  (cpde-emit-async-prewake-ops stages-list chans)
                                ale-ops   (cpde-emit-async-harvest-ale stages-list chans)
+                               sub-body  (cons 'do
+                                           (cons (list bind-fn 'g)
+                                             (cpde-list-append wake-ops
+                                               (list '(PdeAsyncSession.submit-pipeline! ctx asess g params-arr dt force-all? epoch)))))
                                harv-fn   (if (empty? ale-ops)
                                            '(defn harvest-async! [asess g expected-epoch]
                                               (PdeAsyncSession.harvest! asess g expected-epoch))
@@ -2359,10 +2617,7 @@
                                      '(Result.Error e) '(Result.Error e)
                                      '(Result.Success asess)
                                        (cons 'do (cpde-list-append reg-ops (list '(Result.Success asess))))))))
-                             (list 'defn 'submit-async! (array 'ctx 'asess 'g 'params-arr 'dt 'force-all? 'epoch)
-                               (list 'do
-                                 (list bind-fn 'g)
-                                 '(PdeAsyncSession.submit-pipeline! ctx asess g params-arr dt force-all? epoch)))
+                             (list 'defn 'submit-async! (array 'ctx 'asess 'g 'params-arr 'dt 'force-all? 'epoch) sub-body)
                              harv-fn
                              '(defn async-ready? [asess] (PdeAsyncSession.ready? asess))
                              '(defn async-in-flight? [asess] (PdeAsyncSession.in-flight? asess))

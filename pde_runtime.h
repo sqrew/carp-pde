@@ -4112,4 +4112,925 @@ static inline void cpde_channel_com_c(
     }
 }
 
+/* ============================================================================
+ * UNCONDITIONAL WALL-SAFE SEMI-LAGRANGIAN & CLAMPED MACCORMACK (BFECC) ENGINE
+ *
+ * Properties:
+ *   - Unconditionally stable at `CFL >> 1` (e.g. `CFL = 5..15` in a single step)
+ *     by walking global `O(1)` `dir[]` sparse `4x4x4` brick pointers directly.
+ *   - 3-axis `<= 0.5`-voxel wall-sliding streamline ray clipper (`cpde_clip_ray_vox`)
+ *     guarantees `0.0` cross-bulkhead teleportation across 1-voxel walls or
+ *     pinched diagonal corners while allowing tangential free-slip wall gliding.
+ *   - Cut-cell open-corner-renormalized trilinear stencil (`CpdeCharStencil`)
+ *     excludes solid corners (`0.0` wall drag), supports `CPDE_STATE_FOLD_TAG`
+ *     (`fold_pal`), `CPDE_SOLID_FOLD_TAG`, `0`-byte vacuum bricks, `:f32`, and
+ *     `:storage :f16` (`pack2x16float`).
+ *   - 2-Pass Clamped MacCormack (Selle et al. 2008) cancels `O(dx^2 / dt)`
+ *     trilinear numerical diffusion, clamps strictly to the 8-corner departure
+ *     `[u_min, u_max]` (`0.0` overshoot / undershoot), and reverts cleanly to
+ *     1st-order Semi-Lagrangian whenever forward or reverse rays touch a wall.
+ * ============================================================================ */
+
+static inline bool cpde_is_solid_char_vox(
+    const uint32_t* dir, const uint32_t* headers,
+    int bdim, int wall_mode, int vx_raw, int vy_raw, int vz_raw
+) {
+    const int gvox = bdim * 4;
+    bool oob = (vx_raw < 0 || vx_raw >= gvox ||
+                vy_raw < 0 || vy_raw >= gvox ||
+                vz_raw < 0 || vz_raw >= gvox);
+    if (oob) {
+        if (wall_mode != 0) return (wall_mode == 1);
+    }
+    int vx = (wall_mode == 0) ? cpde_wrap_coord(vx_raw, gvox) : vx_raw;
+    int vy = (wall_mode == 0) ? cpde_wrap_coord(vy_raw, gvox) : vy_raw;
+    int vz = (wall_mode == 0) ? cpde_wrap_coord(vz_raw, gvox) : vz_raw;
+    uint32_t sl = dir[((vz >> 2) * bdim + (vy >> 2)) * bdim + (vx >> 2)];
+    if (sl == 0u) return false;
+    if ((sl & CPDE_FOLD_BIT) != 0u) {
+        return (((sl & CPDE_PAYLOAD30) & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG);
+    }
+    uint32_t pid = sl & CPDE_PAYLOAD30;
+    int bit = cpde_local_bit(vx & 3, vy & 3, vz & 3);
+    return cpde_hdr_bit(&headers[(size_t)pid * 8u], 2, bit);
+}
+
+static inline float cpde_read_f16_chan_cell(const uint32_t* buf_h, int n_ch, uint32_t pid, int ch, int bit) {
+    int npairs = (n_ch + 1) >> 1;
+    int pr = ch >> 1;
+    float v0, v1;
+    cinterop_unpack2x16(buf_h[((size_t)pid * (size_t)npairs + (size_t)pr) * 64u + (size_t)bit], &v0, &v1);
+    return ((ch & 1) != 0) ? v1 : v0;
+}
+
+/* Wall-sliding `<= 0.5`-voxel sub-stepped streamline clipper starting at open cell center `p0`.
+ * By induction, `(floorf(out_px), floorf(out_py), floorf(out_pz))` is ALWAYS an open voxel! */
+static inline void cpde_clip_ray_vox(
+    const uint32_t* dir, const uint32_t* headers,
+    int bdim, int wall_mode,
+    float p0x, float p0y, float p0z,
+    float dx, float dy, float dz,
+    float* out_px, float* out_py, float* out_pz,
+    bool* out_hit_wall
+) {
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (dist <= 1.0e-6f) {
+        *out_px = p0x; *out_py = p0y; *out_pz = p0z;
+        *out_hit_wall = false;
+        return;
+    }
+    if (dist > 64.0f) {
+        float sc = 64.0f / dist;
+        dx *= sc; dy *= sc; dz *= sc;
+        dist = 64.0f;
+    }
+    int n_steps = (int)ceilf(dist * 2.0f);
+    if (n_steps < 1) n_steps = 1;
+    if (n_steps > 128) n_steps = 128;
+    float inv_n = 1.0f / (float)n_steps;
+    float sx = dx * inv_n, sy = dy * inv_n, sz = dz * inv_n;
+    float cx = p0x, cy = p0y, cz = p0z;
+    bool hit = false;
+
+    for (int s = 0; s < n_steps; s++) {
+        if (sx != 0.0f) {
+            float nx = cx + sx;
+            int ivx = (int)floorf(nx), ivy = (int)floorf(cy), ivz = (int)floorf(cz);
+            if (!cpde_is_solid_char_vox(dir, headers, bdim, wall_mode, ivx, ivy, ivz)) {
+                cx = nx;
+            } else {
+                hit = true; sx = 0.0f;
+            }
+        }
+        if (sy != 0.0f) {
+            float ny = cy + sy;
+            int ivx = (int)floorf(cx), ivy = (int)floorf(ny), ivz = (int)floorf(cz);
+            if (!cpde_is_solid_char_vox(dir, headers, bdim, wall_mode, ivx, ivy, ivz)) {
+                cy = ny;
+            } else {
+                hit = true; sy = 0.0f;
+            }
+        }
+        if (sz != 0.0f) {
+            float nz = cz + sz;
+            int ivx = (int)floorf(cx), ivy = (int)floorf(cy), ivz = (int)floorf(nz);
+            if (!cpde_is_solid_char_vox(dir, headers, bdim, wall_mode, ivx, ivy, ivz)) {
+                cz = nz;
+            } else {
+                hit = true; sz = 0.0f;
+            }
+        }
+        if (sx == 0.0f && sy == 0.0f && sz == 0.0f) break;
+    }
+    *out_px = cx; *out_py = cy; *out_pz = cz;
+    *out_hit_wall = hit;
+}
+
+static inline int cpde_fdiv4(int v) {
+    return (v >= 0) ? (v >> 2) : -(((-v - 1) >> 2) + 1);
+}
+
+/* Pre-decoded 8-corner open-cell trilinear stencil at voxel-space point `(px, py, pz)`:
+ *   `kind[k]`: `0` = zero vacuum / ignored solid (`w == 0`), `1` = unfolded `pid[k], bit[k], awake[k]`,
+ *              `2` = `CPDE_STATE_FOLD_TAG` palette `pid[k] = pal_id`, `3` = legacy ch0 fold `leg_v0[k]`. */
+typedef struct CpdeCharStencil {
+    float    w[8];
+    uint32_t pid[8];
+    uint8_t  bit[8];
+    uint8_t  kind[8];
+    uint8_t  awake[8];
+    float    leg_v0[8];
+    bool     near_bdy;
+} CpdeCharStencil;
+
+static inline void cpde_build_char_stencil(
+    const uint32_t* dir, const uint32_t* headers,
+    int bdim, int wall_mode,
+    float px, float py, float pz,
+    CpdeCharStencil* st
+) {
+    const int gvox = bdim * 4;
+    float ux = px - 0.5f, uy = py - 0.5f, uz = pz - 0.5f;
+    int i0 = (int)floorf(ux), j0 = (int)floorf(uy), k0 = (int)floorf(uz);
+    float fx = ux - (float)i0, fy = uy - (float)j0, fz = uz - (float)k0;
+
+    float w_sum = 0.0f;
+    bool near_bdy = false;
+    int k = 0;
+    for (int dz = 0; dz <= 1; dz++) {
+        float wz_w = dz ? fz : (1.0f - fz);
+        int vz_r = k0 + dz;
+        for (int dy = 0; dy <= 1; dy++) {
+            float wy_w = wz_w * (dy ? fy : (1.0f - fy));
+            int vy_r = j0 + dy;
+            for (int dx = 0; dx <= 1; dx++, k++) {
+                float w = wy_w * (dx ? fx : (1.0f - fx));
+                st->w[k] = 0.0f;
+                st->pid[k] = 0u;
+                st->bit[k] = 0u;
+                st->kind[k] = 0u;
+                st->awake[k] = 0u;
+                st->leg_v0[k] = 0.0f;
+
+                int vx_r = i0 + dx;
+                bool oob = (vx_r < 0 || vx_r >= gvox ||
+                            vy_r < 0 || vy_r >= gvox ||
+                            vz_r < 0 || vz_r >= gvox);
+                if (oob && wall_mode != 0) {
+                    near_bdy = true;
+                    if (wall_mode == 1) continue; /* Solid wall excluded from fluid average */
+                    if (w > 0.0f) {
+                        st->w[k] = w;
+                        w_sum += w;
+                    }
+                    continue;
+                }
+                int vx = (wall_mode == 0) ? cpde_wrap_coord(vx_r, gvox) : vx_r;
+                int vy = (wall_mode == 0) ? cpde_wrap_coord(vy_r, gvox) : vy_r;
+                int vz = (wall_mode == 0) ? cpde_wrap_coord(vz_r, gvox) : vz_r;
+                uint32_t sl = dir[((vz >> 2) * bdim + (vy >> 2)) * bdim + (vx >> 2)];
+                if (sl == 0u) {
+                    if (w > 0.0f) {
+                        st->w[k] = w;
+                        w_sum += w;
+                    }
+                } else if ((sl & CPDE_FOLD_BIT) != 0u) {
+                    uint32_t pay = sl & CPDE_PAYLOAD30;
+                    uint32_t tag = pay & CPDE_FOLD_TAG_MASK;
+                    if (tag == CPDE_SOLID_FOLD_TAG) {
+                        near_bdy = true;
+                        continue;
+                    }
+                    if (w > 0.0f) {
+                        st->w[k] = w;
+                        w_sum += w;
+                        if (tag == CPDE_STATE_FOLD_TAG) {
+                            st->kind[k] = 2u;
+                            st->pid[k]  = pay & 0x3Fu;
+                        } else {
+                            st->kind[k]   = 3u;
+                            st->leg_v0[k] = (float)(pay & 0xFFFFu) * (1.0f / 256.0f);
+                        }
+                    }
+                } else {
+                    uint32_t pid = sl & CPDE_PAYLOAD30;
+                    const uint32_t* hdr8 = &headers[(size_t)pid * 8u];
+                    int bit = cpde_local_bit(vx & 3, vy & 3, vz & 3);
+                    if (cpde_hdr_bit(hdr8, 2, bit)) {
+                        near_bdy = true;
+                        continue;
+                    }
+                    if (w > 0.0f) {
+                        st->w[k]     = w;
+                        st->pid[k]   = pid;
+                        st->bit[k]   = (uint8_t)bit;
+                        st->kind[k]  = 1u;
+                        st->awake[k] = ((hdr8[4] | hdr8[5]) != 0u) ? 1u : 0u;
+                        w_sum += w;
+                    }
+                }
+            }
+        }
+    }
+    st->near_bdy = near_bdy;
+    if (w_sum > 1.0e-7f) {
+        float inv_w = 1.0f / w_sum;
+        for (int c = 0; c < 8; c++) st->w[c] *= inv_w;
+    }
+}
+
+static inline float cpde_eval_char_stencil_f32(
+    const CpdeCharStencil* st, const float* buf_f, const float* fold_pal,
+    int n_ch, int ch, float* out_min, float* out_max
+) {
+    float acc = 0.0f;
+    float vmin = 1.0e30f, vmax = -1.0e30f;
+    bool any = false;
+    for (int k = 0; k < 8; k++) {
+        float w = st->w[k];
+        if (w <= 0.0f) continue;
+        float v = 0.0f;
+        uint8_t kd = st->kind[k];
+        if (kd == 1u) {
+            v = buf_f[((size_t)st->pid[k] * (size_t)n_ch + (size_t)ch) * 64u + (size_t)st->bit[k]];
+        } else if (kd == 2u) {
+            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * CPDE_MAX_CH + (size_t)ch];
+        } else if (kd == 3u) {
+            if (ch == 0) v = st->leg_v0[k];
+        }
+        acc += w * v;
+        if (!any) { vmin = vmax = v; any = true; }
+        else {
+            if (v < vmin) vmin = v;
+            if (v > vmax) vmax = v;
+        }
+    }
+    if (!any) { vmin = vmax = 0.0f; }
+    if (out_min) *out_min = vmin;
+    if (out_max) *out_max = vmax;
+    return acc;
+}
+
+/* MacCormack Pass 2 `hat` sampler with automatic fallback to `src_f` for preserve-slept (`awake == 0`) bricks! */
+static inline float cpde_eval_char_stencil_hat_f32(
+    const CpdeCharStencil* st, const float* hat_f, const float* src_f, const float* fold_pal,
+    int n_ch, int ch
+) {
+    float acc = 0.0f;
+    for (int k = 0; k < 8; k++) {
+        float w = st->w[k];
+        if (w <= 0.0f) continue;
+        float v = 0.0f;
+        uint8_t kd = st->kind[k];
+        if (kd == 1u) {
+            const float* bf = (st->awake[k] != 0u) ? hat_f : src_f;
+            v = bf[((size_t)st->pid[k] * (size_t)n_ch + (size_t)ch) * 64u + (size_t)st->bit[k]];
+        } else if (kd == 2u) {
+            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * CPDE_MAX_CH + (size_t)ch];
+        } else if (kd == 3u) {
+            if (ch == 0) v = st->leg_v0[k];
+        }
+        acc += w * v;
+    }
+    return acc;
+}
+
+static inline float cpde_eval_char_stencil_f16(
+    const CpdeCharStencil* st, const uint32_t* buf_h, const float* fold_pal,
+    int n_ch, int ch, float* out_min, float* out_max
+) {
+    float acc = 0.0f;
+    float vmin = 1.0e30f, vmax = -1.0e30f;
+    bool any = false;
+    for (int k = 0; k < 8; k++) {
+        float w = st->w[k];
+        if (w <= 0.0f) continue;
+        float v = 0.0f;
+        uint8_t kd = st->kind[k];
+        if (kd == 1u) {
+            v = cpde_read_f16_chan_cell(buf_h, n_ch, st->pid[k], ch, (int)st->bit[k]);
+        } else if (kd == 2u) {
+            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * CPDE_MAX_CH + (size_t)ch];
+        } else if (kd == 3u) {
+            if (ch == 0) v = st->leg_v0[k];
+        }
+        acc += w * v;
+        if (!any) { vmin = vmax = v; any = true; }
+        else {
+            if (v < vmin) vmin = v;
+            if (v > vmax) vmax = v;
+        }
+    }
+    if (!any) { vmin = vmax = 0.0f; }
+    if (out_min) *out_min = vmin;
+    if (out_max) *out_max = vmax;
+    return acc;
+}
+
+static inline float cpde_eval_char_stencil_hat_f16(
+    const CpdeCharStencil* st, const uint32_t* hat_h, const uint32_t* src_h, const float* fold_pal,
+    int n_ch, int ch
+) {
+    float acc = 0.0f;
+    for (int k = 0; k < 8; k++) {
+        float w = st->w[k];
+        if (w <= 0.0f) continue;
+        float v = 0.0f;
+        uint8_t kd = st->kind[k];
+        if (kd == 1u) {
+            const uint32_t* bh = (st->awake[k] != 0u) ? hat_h : src_h;
+            v = cpde_read_f16_chan_cell(bh, n_ch, st->pid[k], ch, (int)st->bit[k]);
+        } else if (kd == 2u) {
+            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * CPDE_MAX_CH + (size_t)ch];
+        } else if (kd == 3u) {
+            if (ch == 0) v = st->leg_v0[k];
+        }
+        acc += w * v;
+    }
+    return acc;
+}
+
+/* Inline `defpde` `(backtrace q vx vy vz)` C99 primitives (`:f32` & `:storage :f16`)! */
+static inline float cpde_op_backtrace_vel_f32(
+    const uint32_t* dir, const uint32_t* headers, const float* src_f, const float* fold_pal,
+    int bdim, int n_ch, int wall_mode,
+    int gx, int gy, int gz,
+    int q_ch, float vx, float vy, float vz, float dt_over_h
+) {
+    float p0x = (float)gx + 0.5f, p0y = (float)gy + 0.5f, p0z = (float)gz + 0.5f;
+    float px, py, pz;
+    bool hit = false;
+    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                      -vx * dt_over_h, -vy * dt_over_h, -vz * dt_over_h,
+                      &px, &py, &pz, &hit);
+    CpdeCharStencil st;
+    cpde_build_char_stencil(dir, headers, bdim, wall_mode, px, py, pz, &st);
+    return cpde_eval_char_stencil_f32(&st, src_f, fold_pal, n_ch, q_ch, NULL, NULL);
+}
+
+static inline float cpde_op_backtrace_vel_f16(
+    const uint32_t* dir, const uint32_t* headers, const uint32_t* src_h, const float* fold_pal,
+    int bdim, int n_ch, int wall_mode,
+    int gx, int gy, int gz,
+    int q_ch, float vx, float vy, float vz, float dt_over_h
+) {
+    float p0x = (float)gx + 0.5f, p0y = (float)gy + 0.5f, p0z = (float)gz + 0.5f;
+    float px, py, pz;
+    bool hit = false;
+    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                      -vx * dt_over_h, -vy * dt_over_h, -vz * dt_over_h,
+                      &px, &py, &pz, &hit);
+    CpdeCharStencil st;
+    cpde_build_char_stencil(dir, headers, bdim, wall_mode, px, py, pz, &st);
+    return cpde_eval_char_stencil_f16(&st, src_h, fold_pal, n_ch, q_ch, NULL, NULL);
+}
+
+static inline float cpde_op_backtrace_rk2_f32(
+    const uint32_t* dir, const uint32_t* headers, const float* src_f, const float* fold_pal,
+    int bdim, int n_ch, int wall_mode,
+    int gx, int gy, int gz,
+    int q_ch, int vx_ch, int vy_ch, int vz_ch,
+    float vx0, float vy0, float vz0, float dt_over_h
+) {
+    float p0x = (float)gx + 0.5f, p0y = (float)gy + 0.5f, p0z = (float)gz + 0.5f;
+    float pmx, pmy, pmz;
+    bool hm = false;
+    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                      -0.5f * dt_over_h * vx0, -0.5f * dt_over_h * vy0, -0.5f * dt_over_h * vz0,
+                      &pmx, &pmy, &pmz, &hm);
+    CpdeCharStencil stm;
+    cpde_build_char_stencil(dir, headers, bdim, wall_mode, pmx, pmy, pmz, &stm);
+    float vmx = cpde_eval_char_stencil_f32(&stm, src_f, fold_pal, n_ch, vx_ch, NULL, NULL);
+    float vmy = cpde_eval_char_stencil_f32(&stm, src_f, fold_pal, n_ch, vy_ch, NULL, NULL);
+    float vmz = cpde_eval_char_stencil_f32(&stm, src_f, fold_pal, n_ch, vz_ch, NULL, NULL);
+    float px, py, pz;
+    bool hf = false;
+    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                      -dt_over_h * vmx, -dt_over_h * vmy, -dt_over_h * vmz,
+                      &px, &py, &pz, &hf);
+    CpdeCharStencil st;
+    cpde_build_char_stencil(dir, headers, bdim, wall_mode, px, py, pz, &st);
+    return cpde_eval_char_stencil_f32(&st, src_f, fold_pal, n_ch, q_ch, NULL, NULL);
+}
+
+static inline float cpde_op_backtrace_rk2_f16(
+    const uint32_t* dir, const uint32_t* headers, const uint32_t* src_h, const float* fold_pal,
+    int bdim, int n_ch, int wall_mode,
+    int gx, int gy, int gz,
+    int q_ch, int vx_ch, int vy_ch, int vz_ch,
+    float vx0, float vy0, float vz0, float dt_over_h
+) {
+    float p0x = (float)gx + 0.5f, p0y = (float)gy + 0.5f, p0z = (float)gz + 0.5f;
+    float pmx, pmy, pmz;
+    bool hm = false;
+    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                      -0.5f * dt_over_h * vx0, -0.5f * dt_over_h * vy0, -0.5f * dt_over_h * vz0,
+                      &pmx, &pmy, &pmz, &hm);
+    CpdeCharStencil stm;
+    cpde_build_char_stencil(dir, headers, bdim, wall_mode, pmx, pmy, pmz, &stm);
+    float vmx = cpde_eval_char_stencil_f16(&stm, src_h, fold_pal, n_ch, vx_ch, NULL, NULL);
+    float vmy = cpde_eval_char_stencil_f16(&stm, src_h, fold_pal, n_ch, vy_ch, NULL, NULL);
+    float vmz = cpde_eval_char_stencil_f16(&stm, src_h, fold_pal, n_ch, vz_ch, NULL, NULL);
+    float px, py, pz;
+    bool hf = false;
+    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                      -dt_over_h * vmx, -dt_over_h * vmy, -dt_over_h * vmz,
+                      &px, &py, &pz, &hf);
+    CpdeCharStencil st;
+    cpde_build_char_stencil(dir, headers, bdim, wall_mode, px, py, pz, &st);
+    return cpde_eval_char_stencil_f16(&st, src_h, fold_pal, n_ch, q_ch, NULL, NULL);
+}
+
+/* High-CFL Downstream Brick-Corridor Scanner:
+ * For active bricks containing open voxels with non-quiescent values and displacement `|v| * dt / h > 0.25`,
+ * marches forward along `+v * dt / h` (clipping against solid obstacles so bricks behind sealed 1-voxel walls
+ * are NEVER woken!) and marks all traversed + 6-face-adjacent downstream bricks in `out_brick_marks[0..bdim^3)`. */
+static inline int cpde_scan_advect_frontier_c(
+    const uint32_t* dir, const uint32_t* headers,
+    const float* src_f, const uint32_t* src_h,
+    int bdim, int n_ch, int wall_mode,
+    const int* active_bricks, int n_active,
+    int vx_ch, int vy_ch, int vz_ch, int adv_mask,
+    double cell_h, double dt, double wake_eps,
+    uint8_t* out_brick_marks
+) {
+    if (!dir || !headers || (!src_f && !src_h) || !out_brick_marks || bdim <= 0 || cell_h <= 1e-12 || fabs(dt) <= 1e-12) return 0;
+    if (vx_ch < 0 || vx_ch >= n_ch || vy_ch < 0 || vy_ch >= n_ch || vz_ch < 0 || vz_ch >= n_ch) return 0;
+    const int nb   = bdim * bdim * bdim;
+    const int bd2  = bdim * bdim;
+    const int gvox = bdim * 4;
+    memset(out_brick_marks, 0, (size_t)nb);
+
+    const float doh  = (float)(dt / cell_h);
+    const float weps = (float)wake_eps;
+    int n_marked = 0;
+
+    for (int a = 0; a < n_active; a++) {
+        int bi = active_bricks[a];
+        uint32_t sl = dir[bi];
+        if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) continue;
+        uint32_t pid = sl & CPDE_PAYLOAD30;
+        const uint32_t* hdr8 = &headers[(size_t)pid * 8u];
+        int bz = bi / bd2, rem = bi - bz * bd2;
+        int by = rem / bdim, bx = rem - by * bdim;
+        size_t sbase = (size_t)pid * (size_t)n_ch * 64u;
+
+        for (int lz = 0; lz < 4; lz++) {
+            for (int ly = 0; ly < 4; ly++) {
+                for (int lx = 0; lx < 4; lx++) {
+                    int bit = cpde_local_bit(lx, ly, lz);
+                    if (cpde_hdr_bit(hdr8, 2, bit)) continue;
+
+                    float pk = 0.0f;
+                    for (int c = 0; c < n_ch; c++) {
+                        if (((adv_mask >> c) & 1) == 0) continue;
+                        float cv = src_h
+                            ? cpde_read_f16_chan_cell(src_h, n_ch, pid, c, bit)
+                            : src_f[sbase + (size_t)c * 64u + (size_t)bit];
+                        float av = fabsf(cv);
+                        if (av > pk) pk = av;
+                    }
+                    if (pk <= weps) continue;
+
+                    float vx = src_h ? cpde_read_f16_chan_cell(src_h, n_ch, pid, vx_ch, bit) : src_f[sbase + (size_t)vx_ch * 64u + (size_t)bit];
+                    float vy = src_h ? cpde_read_f16_chan_cell(src_h, n_ch, pid, vy_ch, bit) : src_f[sbase + (size_t)vy_ch * 64u + (size_t)bit];
+                    float vz = src_h ? cpde_read_f16_chan_cell(src_h, n_ch, pid, vz_ch, bit) : src_f[sbase + (size_t)vz_ch * 64u + (size_t)bit];
+                    float dx = vx * doh, dy = vy * doh, dz = vz * doh;
+                    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (dist <= 0.25f) continue;
+                    if (dist > 64.0f) {
+                        float sc = 64.0f / dist;
+                        dx *= sc; dy *= sc; dz *= sc; dist = 64.0f;
+                    }
+
+                    int n_st = (int)ceilf(dist);
+                    if (n_st < 1) n_st = 1;
+                    float inv_s = 1.0f / (float)n_st;
+                    float sx = dx * inv_s, sy = dy * inv_s, sz = dz * inv_s;
+                    float cx = (float)(bx * 4 + lx) + 0.5f;
+                    float cy = (float)(by * 4 + ly) + 0.5f;
+                    float cz = (float)(bz * 4 + lz) + 0.5f;
+
+                    for (int s = 0; s < n_st; s++) {
+                        float nx = cx + sx, ny = cy + sy, nz = cz + sz;
+                        int ivx = (int)floorf(nx), ivy = (int)floorf(ny), ivz = (int)floorf(nz);
+                        if (cpde_is_solid_char_vox(dir, headers, bdim, wall_mode, ivx, ivy, ivz)) break;
+                        cx = nx; cy = ny; cz = nz;
+
+                        bool oob = (ivx < 0 || ivx >= gvox || ivy < 0 || ivy >= gvox || ivz < 0 || ivz >= gvox);
+                        if (oob && wall_mode != 0) break;
+                        int wvx = (wall_mode == 0) ? cpde_wrap_coord(ivx, gvox) : ivx;
+                        int wvy = (wall_mode == 0) ? cpde_wrap_coord(ivy, gvox) : ivy;
+                        int wvz = (wall_mode == 0) ? cpde_wrap_coord(ivz, gvox) : ivz;
+                        int hbx = wvx >> 2, hby = wvy >> 2, hbz = wvz >> 2;
+
+                        const int ox7[7] = {0, 1, -1, 0, 0, 0, 0};
+                        const int oy7[7] = {0, 0, 0, 1, -1, 0, 0};
+                        const int oz7[7] = {0, 0, 0, 0, 0, 1, -1};
+                        for (int d = 0; d < 7; d++) {
+                            int mbx = hbx + ox7[d], mby = hby + oy7[d], mbz = hbz + oz7[d];
+                            if (wall_mode == 0) {
+                                mbx = cpde_wrap_coord(mbx, bdim);
+                                mby = cpde_wrap_coord(mby, bdim);
+                                mbz = cpde_wrap_coord(mbz, bdim);
+                            } else if (mbx < 0 || mbx >= bdim || mby < 0 || mby >= bdim || mbz < 0 || mbz >= bdim) {
+                                continue;
+                            }
+                            /* Only pad 6 neighbors if the neighbor brick is NOT a folded solid wall */
+                            int mbi = (mbz * bdim + mby) * bdim + mbx;
+                            uint32_t msl = dir[mbi];
+                            if ((msl & CPDE_FOLD_BIT) != 0u &&
+                                ((msl & CPDE_PAYLOAD30) & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG) {
+                                continue;
+                            }
+                            if (!out_brick_marks[mbi]) {
+                                out_brick_marks[mbi] = 1u;
+                                n_marked++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return n_marked;
+}
+
+/* Encode wall-clipped high-CFL downstream brick corridor reach into non-negative 30-bit `dil_mask` (`bits < 30`,
+ * guaranteeing IEEE-754 `bitcast<f32>` is NEVER `NaN`/`Inf`):
+ *   - 18 standard `3x3x3` face+edge bits (`13 + cx + cy*3 + cz*9`), PLUS
+ *   - 6 independent signed long-range (`>= 2` bricks) corridor bits:
+ *     `bit 27 = +X`, `bit 28 = -X`, `bit 29 = +Y`, `bit 13 = -Y`, `bit 24 = +Z`, `bit 26 = -Z`. */
+static inline int cpde_adv_corridor_dil(
+    const uint32_t* dir, const uint32_t* headers,
+    int bdim, int wall_mode, int bx, int by, int bz,
+    float p0x, float p0y, float p0z,
+    float ddx, float ddy, float ddz,
+    int dil_mask
+) {
+    if (ddx * ddx + ddy * ddy + ddz * ddz <= 0.0625f) return dil_mask;
+    float pnx, pny, pnz;
+    bool hn = false;
+    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z, ddx, ddy, ddz, &pnx, &pny, &pnz, &hn);
+    int dbx = cpde_fdiv4((int)floorf(pnx)) - bx;
+    int dby = cpde_fdiv4((int)floorf(pny)) - by;
+    int dbz = cpde_fdiv4((int)floorf(pnz)) - bz;
+    int cx  = (dbx < -1) ? -1 : ((dbx > 1) ? 1 : dbx);
+    int cy  = (dby < -1) ? -1 : ((dby > 1) ? 1 : dby);
+    int cz  = (dbz < -1) ? -1 : ((dbz > 1) ? 1 : dbz);
+    if (cx != 0) dil_mask |= (1 << (13 + cx));
+    if (cy != 0) dil_mask |= (1 << (13 + cy * 3));
+    if (cz != 0) dil_mask |= (1 << (13 + cz * 9));
+    if (cx != 0 && cy != 0) dil_mask |= (1 << (13 + cx + cy * 3));
+    if (cx != 0 && cz != 0) dil_mask |= (1 << (13 + cx + cz * 9));
+    if (cy != 0 && cz != 0) dil_mask |= (1 << (13 + cy * 3 + cz * 9));
+    if (dbx >= 2)  dil_mask |= (1 << 27);
+    if (dbx <= -2) dil_mask |= (1 << 28);
+    if (dby >= 2)  dil_mask |= (1 << 29);
+    if (dby <= -2) dil_mask |= (1 << 13);
+    if (dbz >= 2)  dil_mask |= (1 << 24);
+    if (dbz <= -2) dil_mask |= (1 << 26);
+    return dil_mask;
+}
+
+/* Unified `:f32` Characteristic Advection Pass (`pass_mode`: `0` = 1-pass RK2 Semi-Lagrangian `src -> dst`,
+ * `1` = MacCormack Pass 1 `src -> dst`, `2` = Clamped MacCormack Pass 2 `(src, hat) -> dst`).
+ * Returns peak characteristic speed `max(|v|)`. */
+static inline double cpde_advect_char_f32_c(
+    const uint32_t* dir, const uint32_t* headers,
+    const float* src_f, const float* hat_f, float* dst_f,
+    const float* fold_pal, const float* solid_amb, int solid_mask,
+    int bdim, int n_ch, int wall_mode,
+    const int* active_bricks, int n_active,
+    int vx_ch, int vy_ch, int vz_ch, int adv_mask, int pass_mode,
+    double cell_h, double dt, double wake_eps, double fold_eps,
+    int* out_dil, double* out_peaks
+) {
+    if (!dir || !headers || !src_f || !dst_f || bdim <= 0 || cell_h <= 1e-12) return 0.0;
+    const int   bd2   = bdim * bdim;
+    const float doh   = (float)(dt / cell_h);
+    const float weps  = (float)wake_eps;
+    const float feps  = (float)fold_eps;
+    double max_spd    = 0.0;
+
+    for (int a = 0; a < n_active; a++) {
+        int bi = active_bricks[a];
+        uint32_t sl = dir[bi];
+        if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) {
+            if (out_dil) out_dil[a] = 0;
+            if (out_peaks) out_peaks[a] = 0.0;
+            continue;
+        }
+        uint32_t pid = sl & CPDE_PAYLOAD30;
+        const uint32_t* hdr8 = &headers[(size_t)pid * 8u];
+        int bz = bi / bd2, rem = bi - bz * bd2;
+        int by = rem / bdim, bx = rem - by * bdim;
+        size_t sbase = (size_t)pid * (size_t)n_ch * 64u;
+        int dil_mask = 0;
+        float bpeak  = 0.0f;
+
+        for (int lz = 0; lz < 4; lz++) {
+            for (int ly = 0; ly < 4; ly++) {
+                for (int lx = 0; lx < 4; lx++) {
+                    const bool  do_life = (pass_mode == 0 || pass_mode == 3);
+                    const float dir_sgn = (pass_mode == 2) ? 1.0f : -1.0f;
+                    int bit = cpde_local_bit(lx, ly, lz);
+                    if (cpde_hdr_bit(hdr8, 2, bit)) {
+                        for (int c = 0; c < n_ch; c++) {
+                            bool conj = ((solid_mask >> c) & 1) != 0;
+                            float fv = conj ? src_f[sbase + (size_t)c * 64u + (size_t)bit] : 0.0f;
+                            dst_f[sbase + (size_t)c * 64u + (size_t)bit] = fv;
+                            if (conj && do_life) {
+                                float amb = solid_amb ? solid_amb[c] : 0.0f;
+                                float da  = fabsf(fv - amb);
+                                if (da > bpeak) bpeak = da;
+                            }
+                        }
+                        continue;
+                    }
+
+                    float vx0 = src_f[sbase + (size_t)vx_ch * 64u + (size_t)bit];
+                    float vy0 = src_f[sbase + (size_t)vy_ch * 64u + (size_t)bit];
+                    float vz0 = src_f[sbase + (size_t)vz_ch * 64u + (size_t)bit];
+                    double spd = sqrt((double)vx0 * (double)vx0 + (double)vy0 * (double)vy0 + (double)vz0 * (double)vz0);
+                    if (spd > max_spd) max_spd = spd;
+
+                    float p0x = (float)(bx * 4 + lx) + 0.5f;
+                    float p0y = (float)(by * 4 + ly) + 0.5f;
+                    float p0z = (float)(bz * 4 + lz) + 0.5f;
+
+                    /* Unified RK2 Midpoint Characteristic Trace (`-v*dt/h` for modes `0,1,3`; `+v*dt/h` for mode `2`) */
+                    float pmx, pmy, pmz, pdx, pdy, pdz;
+                    bool hm = false, hf = false;
+                    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                                      0.5f * dir_sgn * doh * vx0, 0.5f * dir_sgn * doh * vy0, 0.5f * dir_sgn * doh * vz0,
+                                      &pmx, &pmy, &pmz, &hm);
+                    CpdeCharStencil stm;
+                    cpde_build_char_stencil(dir, headers, bdim, wall_mode, pmx, pmy, pmz, &stm);
+                    float vmx = cpde_eval_char_stencil_f32(&stm, src_f, fold_pal, n_ch, vx_ch, NULL, NULL);
+                    float vmy = cpde_eval_char_stencil_f32(&stm, src_f, fold_pal, n_ch, vy_ch, NULL, NULL);
+                    float vmz = cpde_eval_char_stencil_f32(&stm, src_f, fold_pal, n_ch, vz_ch, NULL, NULL);
+
+                    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                                      dir_sgn * doh * vmx, dir_sgn * doh * vmy, dir_sgn * doh * vmz,
+                                      &pdx, &pdy, &pdz, &hf);
+                    CpdeCharStencil st_char;
+                    cpde_build_char_stencil(dir, headers, bdim, wall_mode, pdx, pdy, pdz, &st_char);
+                    bool near_wall = hm || hf || st_char.near_bdy;
+
+                    float cell_pk = 0.0f;
+                    float adv_pk  = 0.0f;
+                    float fin_v[CPDE_MAX_CH];
+                    for (int c = 0; c < CPDE_MAX_CH; c++) fin_v[c] = 0.0f;
+                    for (int c = 0; c < n_ch; c++) {
+                        float u_old = src_f[sbase + (size_t)c * 64u + (size_t)bit];
+                        float fin = u_old;
+                        float umin = u_old, umax = u_old;
+                        bool is_adv = ((adv_mask >> c) & 1) != 0;
+                        if (is_adv) {
+                            if (pass_mode <= 1) {
+                                fin = cpde_eval_char_stencil_f32(&st_char, src_f, fold_pal, n_ch, c, &umin, &umax);
+                            } else if (pass_mode == 2) {
+                                if (near_wall) {
+                                    fin = u_old;
+                                } else {
+                                    float u_chk = cpde_eval_char_stencil_hat_f32(&st_char, hat_f, src_f, fold_pal, n_ch, c);
+                                    fin = u_old + 0.5f * (u_old - u_chk);
+                                }
+                            } else {
+                                float u_sl = cpde_eval_char_stencil_f32(&st_char, src_f, fold_pal, n_ch, c, &umin, &umax);
+                                if (near_wall) {
+                                    fin = u_sl;
+                                } else {
+                                    float u_bf = cpde_eval_char_stencil_hat_f32(&st_char, hat_f, src_f, fold_pal, n_ch, c);
+                                    fin = cpde_clamp(u_bf, umin, umax);
+                                }
+                            }
+                        }
+                        fin_v[c] = fin;
+                        dst_f[sbase + (size_t)c * 64u + (size_t)bit] = fin;
+
+                        if (do_life) {
+                            float av = (feps <= 0.0f)
+                                ? fabsf(fin)
+                                : (8.0f * fabsf(fin - u_old) + (umax - umin));
+                            if (av > cell_pk) cell_pk = av;
+                            if (is_adv && av > adv_pk) adv_pk = av;
+                        }
+                    }
+
+                    if (do_life) {
+                        if (cell_pk > bpeak) bpeak = cell_pk;
+                        if (cell_pk > weps) {
+                            int ox = (lx == 0) ? -1 : ((lx == 3) ? 1 : 0);
+                            int oy = (ly == 0) ? -1 : ((ly == 3) ? 1 : 0);
+                            int oz = (lz == 0) ? -1 : ((lz == 3) ? 1 : 0);
+                            if (ox != 0) dil_mask |= (1 << (13 + ox));
+                            if (oy != 0) dil_mask |= (1 << (13 + oy * 3));
+                            if (oz != 0) dil_mask |= (1 << (13 + oz * 9));
+                            if (ox != 0 && oy != 0) dil_mask |= (1 << (13 + ox + oy * 3));
+                            if (ox != 0 && oz != 0) dil_mask |= (1 << (13 + ox + oz * 9));
+                            if (oy != 0 && oz != 0) dil_mask |= (1 << (13 + oy * 3 + oz * 9));
+                        }
+                        if (adv_pk > weps) {
+                            dil_mask = cpde_adv_corridor_dil(
+                                dir, headers, bdim, wall_mode, bx, by, bz,
+                                p0x, p0y, p0z,
+                                doh * fin_v[vx_ch], doh * fin_v[vy_ch], doh * fin_v[vz_ch],
+                                dil_mask);
+                        }
+                    }
+                }
+            }
+        }
+        if (pass_mode == 0 || pass_mode == 3) {
+            if (out_dil)   out_dil[a]   = dil_mask;
+            if (out_peaks) out_peaks[a] = (double)bpeak;
+        }
+    }
+    return max_spd;
+}
+
+/* Unified `:storage :f16` (`pack2x16float`) Characteristic Advection Pass (`0` = SL, `1` = MC Pass 1, `2` = MC Pass 2)! */
+static inline double cpde_advect_char_f16_c(
+    const uint32_t* dir, const uint32_t* headers,
+    const uint32_t* src_h, const uint32_t* hat_h, uint32_t* dst_h,
+    const float* fold_pal, const float* solid_amb, int solid_mask,
+    int bdim, int n_ch, int wall_mode,
+    const int* active_bricks, int n_active,
+    int vx_ch, int vy_ch, int vz_ch, int adv_mask, int pass_mode,
+    double cell_h, double dt, double wake_eps, double fold_eps,
+    int* out_dil, double* out_peaks
+) {
+    if (!dir || !headers || !src_h || !dst_h || bdim <= 0 || cell_h <= 1e-12) return 0.0;
+    const int   bd2    = bdim * bdim;
+    const int   npairs = (n_ch + 1) >> 1;
+    const float doh    = (float)(dt / cell_h);
+    const float weps   = (float)wake_eps;
+    const float feps   = (float)fold_eps;
+    double max_spd     = 0.0;
+
+    for (int a = 0; a < n_active; a++) {
+        int bi = active_bricks[a];
+        uint32_t sl = dir[bi];
+        if (sl == 0u || (sl & CPDE_FOLD_BIT) != 0u) {
+            if (out_dil) out_dil[a] = 0;
+            if (out_peaks) out_peaks[a] = 0.0;
+            continue;
+        }
+        uint32_t pid = sl & CPDE_PAYLOAD30;
+        const uint32_t* hdr8 = &headers[(size_t)pid * 8u];
+        int bz = bi / bd2, rem = bi - bz * bd2;
+        int by = rem / bdim, bx = rem - by * bdim;
+        size_t hbase = (size_t)pid * (size_t)npairs * 64u;
+        int dil_mask = 0;
+        float bpeak  = 0.0f;
+
+        for (int lz = 0; lz < 4; lz++) {
+            for (int ly = 0; ly < 4; ly++) {
+                for (int lx = 0; lx < 4; lx++) {
+                    const bool  do_life = (pass_mode == 0 || pass_mode == 3);
+                    const float dir_sgn = (pass_mode == 2) ? 1.0f : -1.0f;
+                    int bit = cpde_local_bit(lx, ly, lz);
+                    float u_old[CPDE_MAX_CH];
+                    for (int pr = 0; pr < npairs; pr++) {
+                        float v0, v1;
+                        cinterop_unpack2x16(src_h[hbase + (size_t)pr * 64u + (size_t)bit], &v0, &v1);
+                        u_old[pr * 2] = v0;
+                        if (pr * 2 + 1 < n_ch) u_old[pr * 2 + 1] = v1;
+                    }
+
+                    if (cpde_hdr_bit(hdr8, 2, bit)) {
+                        float svals[CPDE_MAX_CH];
+                        for (int c = 0; c < CPDE_MAX_CH; c++) svals[c] = 0.0f;
+                        for (int c = 0; c < n_ch; c++) {
+                            bool conj = ((solid_mask >> c) & 1) != 0;
+                            svals[c] = conj ? u_old[c] : 0.0f;
+                            if (conj && do_life) {
+                                float amb = solid_amb ? solid_amb[c] : 0.0f;
+                                float da  = fabsf(svals[c] - amb);
+                                if (da > bpeak) bpeak = da;
+                            }
+                        }
+                        for (int pr = 0; pr < npairs; pr++) {
+                            int c0 = pr * 2, c1 = c0 + 1;
+                            dst_h[hbase + (size_t)pr * 64u + (size_t)bit] =
+                                cinterop_pack2x16(svals[c0], (c1 < n_ch) ? svals[c1] : 0.0f);
+                        }
+                        continue;
+                    }
+
+                    float vx0 = u_old[vx_ch], vy0 = u_old[vy_ch], vz0 = u_old[vz_ch];
+                    double spd = sqrt((double)vx0 * (double)vx0 + (double)vy0 * (double)vy0 + (double)vz0 * (double)vz0);
+                    if (spd > max_spd) max_spd = spd;
+
+                    float p0x = (float)(bx * 4 + lx) + 0.5f;
+                    float p0y = (float)(by * 4 + ly) + 0.5f;
+                    float p0z = (float)(bz * 4 + lz) + 0.5f;
+
+                    float pmx, pmy, pmz, pdx, pdy, pdz;
+                    bool hm = false, hf = false;
+                    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                                      0.5f * dir_sgn * doh * vx0, 0.5f * dir_sgn * doh * vy0, 0.5f * dir_sgn * doh * vz0,
+                                      &pmx, &pmy, &pmz, &hm);
+                    CpdeCharStencil stm;
+                    cpde_build_char_stencil(dir, headers, bdim, wall_mode, pmx, pmy, pmz, &stm);
+                    float vmx = cpde_eval_char_stencil_f16(&stm, src_h, fold_pal, n_ch, vx_ch, NULL, NULL);
+                    float vmy = cpde_eval_char_stencil_f16(&stm, src_h, fold_pal, n_ch, vy_ch, NULL, NULL);
+                    float vmz = cpde_eval_char_stencil_f16(&stm, src_h, fold_pal, n_ch, vz_ch, NULL, NULL);
+
+                    cpde_clip_ray_vox(dir, headers, bdim, wall_mode, p0x, p0y, p0z,
+                                      dir_sgn * doh * vmx, dir_sgn * doh * vmy, dir_sgn * doh * vmz,
+                                      &pdx, &pdy, &pdz, &hf);
+                    CpdeCharStencil st_char;
+                    cpde_build_char_stencil(dir, headers, bdim, wall_mode, pdx, pdy, pdz, &st_char);
+                    bool near_wall = hm || hf || st_char.near_bdy;
+
+                    float fin_v[CPDE_MAX_CH];
+                    float sprd_v[CPDE_MAX_CH];
+                    for (int c = 0; c < CPDE_MAX_CH; c++) { fin_v[c] = 0.0f; sprd_v[c] = 0.0f; }
+
+                    for (int c = 0; c < n_ch; c++) {
+                        float fin = u_old[c];
+                        float umin = fin, umax = fin;
+                        if (((adv_mask >> c) & 1) != 0) {
+                            if (pass_mode <= 1) {
+                                fin = cpde_eval_char_stencil_f16(&st_char, src_h, fold_pal, n_ch, c, &umin, &umax);
+                            } else if (pass_mode == 2) {
+                                if (near_wall) {
+                                    fin = u_old[c];
+                                } else {
+                                    float u_chk = cpde_eval_char_stencil_hat_f16(&st_char, hat_h, src_h, fold_pal, n_ch, c);
+                                    fin = u_old[c] + 0.5f * (u_old[c] - u_chk);
+                                }
+                            } else {
+                                float u_sl = cpde_eval_char_stencil_f16(&st_char, src_h, fold_pal, n_ch, c, &umin, &umax);
+                                if (near_wall) {
+                                    fin = u_sl;
+                                } else {
+                                    float u_bf = cpde_eval_char_stencil_hat_f16(&st_char, hat_h, src_h, fold_pal, n_ch, c);
+                                    fin = cpde_clamp(u_bf, umin, umax);
+                                }
+                            }
+                        }
+                        fin_v[c]  = fin;
+                        sprd_v[c] = umax - umin;
+                    }
+
+                    float cell_pk = 0.0f;
+                    float adv_pk  = 0.0f;
+                    float qfin_v[CPDE_MAX_CH];
+                    for (int c = 0; c < CPDE_MAX_CH; c++) qfin_v[c] = 0.0f;
+                    for (int pr = 0; pr < npairs; pr++) {
+                        int c0 = pr * 2, c1 = c0 + 1;
+                        uint32_t pkw = cinterop_pack2x16(fin_v[c0], (c1 < n_ch) ? fin_v[c1] : 0.0f);
+                        dst_h[hbase + (size_t)pr * 64u + (size_t)bit] = pkw;
+                        if (do_life) {
+                            float q0, q1;
+                            cinterop_unpack2x16(pkw, &q0, &q1);
+                            qfin_v[c0] = q0;
+                            float a0 = (feps <= 0.0f) ? fabsf(q0) : (8.0f * fabsf(q0 - u_old[c0]) + sprd_v[c0]);
+                            if (a0 > cell_pk) cell_pk = a0;
+                            if (((adv_mask >> c0) & 1) != 0 && a0 > adv_pk) adv_pk = a0;
+                            if (c1 < n_ch) {
+                                qfin_v[c1] = q1;
+                                float a1 = (feps <= 0.0f) ? fabsf(q1) : (8.0f * fabsf(q1 - u_old[c1]) + sprd_v[c1]);
+                                if (a1 > cell_pk) cell_pk = a1;
+                                if (((adv_mask >> c1) & 1) != 0 && a1 > adv_pk) adv_pk = a1;
+                            }
+                        }
+                    }
+
+                    if (do_life) {
+                        if (cell_pk > bpeak) bpeak = cell_pk;
+                        if (cell_pk > weps) {
+                            int ox = (lx == 0) ? -1 : ((lx == 3) ? 1 : 0);
+                            int oy = (ly == 0) ? -1 : ((ly == 3) ? 1 : 0);
+                            int oz = (lz == 0) ? -1 : ((lz == 3) ? 1 : 0);
+                            if (ox != 0) dil_mask |= (1 << (13 + ox));
+                            if (oy != 0) dil_mask |= (1 << (13 + oy * 3));
+                            if (oz != 0) dil_mask |= (1 << (13 + oz * 9));
+                            if (ox != 0 && oy != 0) dil_mask |= (1 << (13 + ox + oy * 3));
+                            if (ox != 0 && oz != 0) dil_mask |= (1 << (13 + ox + oz * 9));
+                            if (oy != 0 && oz != 0) dil_mask |= (1 << (13 + oy * 3 + oz * 9));
+                        }
+                        if (adv_pk > weps) {
+                            dil_mask = cpde_adv_corridor_dil(
+                                dir, headers, bdim, wall_mode, bx, by, bz,
+                                p0x, p0y, p0z,
+                                doh * qfin_v[vx_ch], doh * qfin_v[vy_ch], doh * qfin_v[vz_ch],
+                                dil_mask);
+                        }
+                    }
+                }
+            }
+        }
+        if (pass_mode == 0 || pass_mode == 3) {
+            if (out_dil)   out_dil[a]   = dil_mask;
+            if (out_peaks) out_peaks[a] = (double)bpeak;
+        }
+    }
+    return max_spd;
+}
+
 #endif /* CARP_PDE_RUNTIME_H */

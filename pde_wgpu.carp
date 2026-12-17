@@ -46,7 +46,7 @@
 (register cpde-carp-async-create-pipeline-
   (Fn [(Ptr WGPUContext)
        (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)
-       (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)
+       (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)
        Int Int Int Int Int Int Int Int] (Ptr CpdeCarpAsyncSess))
   "cpde_carp_async_create_pipeline")
 (register cpde-carp-async-clear-ops-
@@ -71,7 +71,7 @@
   "int $NAME(float f)"
   "$DECL { uint32_t u; memcpy(&u, &f, sizeof(uint32_t)); return (int)u; }")
 
-;; Pre-compiled pipeline bundle shareable across `N` `PdeGpuSession` instances (`1x` WGSL compile instead of `8N`!)
+;; Pre-compiled pipeline bundle shareable across `N` `PdeGpuSession` instances (`1x` WGSL compile instead of `9N`!)
 (deftype PdeGpuPipelines [
   pipeline    WGPUComputePipeline
   pipe-copy   WGPUComputePipeline
@@ -81,11 +81,12 @@
   pipe-mg-res WGPUComputePipeline
   pipe-mg-crs WGPUComputePipeline
   pipe-mg-pro WGPUComputePipeline
+  pipe-adv    WGPUComputePipeline
   is-f16      Bool
   n-ch        Int
 ])
 
-;; Persistent VRAM-resident ping-pong (+ optional `SSP-RK3` stage-0 & 2-level Galerkin Multigrid) compute session!
+;; Persistent VRAM-resident ping-pong (+ optional `SSP-RK3` stage-0, 2-level Galerkin Multigrid & Clamped MacCormack) compute session!
 (deftype PdeGpuSession [
   pipeline     WGPUComputePipeline
   b-cfg        WGPUBuffer
@@ -120,6 +121,16 @@
   pipe-mg-pro  WGPUComputePipeline
   prbg-ab      WGPUBindGroup
   prbg-ba      WGPUBindGroup
+  pipe-adv     WGPUComputePipeline
+  abg-sl-ab    WGPUBindGroup
+  abg-sl-ba    WGPUBindGroup
+  b-mc-hat     WGPUBuffer
+  abg-mc1-ac   WGPUBindGroup
+  abg-mc1-bc   WGPUBindGroup
+  abg-mc2-acb  WGPUBindGroup
+  abg-mc2-bca  WGPUBindGroup
+  mc-c-ready   Bool
+  owns-mc-hat  Bool
   owns-pipes   Bool
   is-f16       Bool
   is-rk2       Bool
@@ -902,6 +913,400 @@
       @"    if (tid == 0u && n_active == 0xFFFFFFFFu) { cpde_meta[0] = 0.0; }\n"
       @"}\n"
     ]))
+
+  ;; 8. Channel-agnostic `:f32`/`:f16` `@workgroup_size(4,4,4)` GPU Unconditional Wall-Safe
+  ;;    RK2 Semi-Lagrangian & 2-Pass Clamped MacCormack (BFECC) Characteristic Advection Shader!
+  ;;    6-binding layout: `[cpde_cfg, cpde_nav, cpde_src, cpde_hat, cpde_dst, cpde_meta]`
+  ;;      `pass_mode == 0`: 1-pass RK2 Semi-Lagrangian (`cpde_src -> cpde_dst` + `cpde_meta`)
+  ;;      `pass_mode == 1`: MacCormack Pass 1 forward predictor (`cpde_src -> cpde_dst`)
+  ;;      `pass_mode == 2`: Clamped MacCormack Pass 2 (`(cpde_src, cpde_hat) -> cpde_dst` + `cpde_meta`)
+  (defn advect-char-wgsl-ex [is-f16?]
+    (let [buf-ty (if is-f16? @"array<u32>" @"array<f32>")
+          io-fns (if is-f16?
+                   @"fn cpde_adv_read_src(pid: u32, n_ch: u32, ch: u32, bit: u32) -> f32 {\n    let npairs = (n_ch + 1u) >> 1u; let pr = ch >> 1u;\n    let up = unpack2x16float(cpde_src[(pid * npairs + pr) * 64u + bit]);\n    return select(up.x, up.y, (ch & 1u) != 0u);\n}\nfn cpde_adv_read_hat(pid: u32, n_ch: u32, ch: u32, bit: u32) -> f32 {\n    let npairs = (n_ch + 1u) >> 1u; let pr = ch >> 1u;\n    let up = unpack2x16float(cpde_hat[(pid * npairs + pr) * 64u + bit]);\n    return select(up.x, up.y, (ch & 1u) != 0u);\n}\nfn cpde_adv_flush(pid: u32, n_ch: u32, bit: u32, vals: array<f32, 8>) {\n    let npairs = (n_ch + 1u) >> 1u;\n    let base = pid * npairs * 64u + bit;\n    for (var pr: u32 = 0u; pr < npairs; pr = pr + 1u) {\n        let c0 = pr * 2u;\n        let v0 = vals[c0];\n        let v1 = select(0.0, vals[c0 + 1u], (c0 + 1u) < n_ch);\n        cpde_dst[base + pr * 64u] = pack2x16float(vec2<f32>(v0, v1));\n    }\n}\nfn cpde_adv_quant(v: f32) -> f32 { return unpack2x16float(pack2x16float(vec2<f32>(v, 0.0))).x; }\n\n"
+                   @"fn cpde_adv_read_src(pid: u32, n_ch: u32, ch: u32, bit: u32) -> f32 {\n    return cpde_src[(pid * n_ch + ch) * 64u + bit];\n}\nfn cpde_adv_read_hat(pid: u32, n_ch: u32, ch: u32, bit: u32) -> f32 {\n    return cpde_hat[(pid * n_ch + ch) * 64u + bit];\n}\nfn cpde_adv_flush(pid: u32, n_ch: u32, bit: u32, vals: array<f32, 8>) {\n    let base = pid * n_ch * 64u + bit;\n    for (var c: u32 = 0u; c < n_ch; c = c + 1u) {\n        cpde_dst[base + c * 64u] = vals[c];\n    }\n}\nfn cpde_adv_quant(v: f32) -> f32 { return v; }\n\n")]
+      (String.concat &[
+        (BlasWGSL.common-bitmask-wgsl)
+        @"const CPDE_SOLID_FOLD_TAG: u32 = 0x3FFF0000u;\nconst CPDE_STATE_FOLD_TAG: u32 = 0x3FFE0000u;\nconst CPDE_PAL_OFF: u32 = 1044u;\nconst CPDE_AMB_OFF: u32 = 1556u;\nconst CPDE_EXT_OFF: u32 = 1564u;\n\n"
+        @"@group(0) @binding(0) var<storage, read> cpde_cfg: array<f32>;\n"
+        @"@group(0) @binding(1) var<storage, read> cpde_nav: array<u32>;\n"
+        @"@group(0) @binding(2) var<storage, read> cpde_src: " (String.copy &buf-ty) @";\n"
+        @"@group(0) @binding(3) var<storage, read> cpde_hat: " (String.copy &buf-ty) @";\n"
+        @"@group(0) @binding(4) var<storage, read_write> cpde_dst: " buf-ty @";\n"
+        @"@group(0) @binding(5) var<storage, read_write> cpde_meta: array<f32>;\n\n"
+        @"var<workgroup> sm_dil:  array<u32, 64>;\nvar<workgroup> sm_peak: array<f32, 64>;\n\n"
+        @"fn cpde_wrap(coord: i32, n: i32) -> i32 { let r = coord % n; return select(r, r + n, r < 0); }\n\n"
+        io-fns
+        @"fn cpde_adv_is_sol(bdim: u32, hdr_off: u32, wall_mode: i32, vxr: i32, vyr: i32, vzr: i32) -> bool {\n"
+        @"    let gvox = i32(bdim * 4u);\n"
+        @"    let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
+        @"    if (oob && wall_mode != 0) { return wall_mode == 1; }\n"
+        @"    let vx = select(vxr, cpde_wrap(vxr, gvox), wall_mode == 0);\n"
+        @"    let vy = select(vyr, cpde_wrap(vyr, gvox), wall_mode == 0);\n"
+        @"    let vz = select(vzr, cpde_wrap(vzr, gvox), wall_mode == 0);\n"
+        @"    let sl = cpde_nav[(u32(vz >> 2) * bdim + u32(vy >> 2)) * bdim + u32(vx >> 2)];\n"
+        @"    if (sl == 0u) { return false; }\n"
+        @"    if ((sl & CBLAS_FOLD_BIT) != 0u) { return ((sl & CBLAS_PAYLOAD30) & 0x3FFF0000u) == CPDE_SOLID_FOLD_TAG; }\n"
+        @"    let pid = sl & CBLAS_PAYLOAD30;\n"
+        @"    let bit = (u32(vz & 3) << 4u) | (u32(vy & 3) << 2u) | u32(vx & 3);\n"
+        @"    let sw  = cpde_nav[hdr_off + pid * 8u + 2u + (bit >> 5u)];\n"
+        @"    return ((sw >> (bit & 31u)) & 1u) != 0u;\n"
+        @"}\n\n"
+        @"struct ClipRes { p: vec3<f32>, hit: bool };\n"
+        @"fn cpde_adv_clip_ray(bdim: u32, hdr_off: u32, wall_mode: i32, p0: vec3<f32>, disp: vec3<f32>) -> ClipRes {\n"
+        @"    var d = disp;\n"
+        @"    var dist = length(d);\n"
+        @"    if (dist <= 1.0e-6) { return ClipRes(p0, false); }\n"
+        @"    if (dist > 64.0) { d = d * (64.0 / dist); dist = 64.0; }\n"
+        @"    let n_steps = clamp(i32(ceil(dist * 2.0)), 1, 128);\n"
+        @"    let inv_n = 1.0 / f32(n_steps);\n"
+        @"    var s = d * inv_n;\n"
+        @"    var c = p0;\n"
+        @"    var hit: bool = false;\n"
+        @"    for (var k: i32 = 0; k < n_steps; k = k + 1) {\n"
+        @"        if (s.x != 0.0) {\n"
+        @"            let nx = c.x + s.x;\n"
+        @"            if (!cpde_adv_is_sol(bdim, hdr_off, wall_mode, i32(floor(nx)), i32(floor(c.y)), i32(floor(c.z)))) { c.x = nx; }\n"
+        @"            else { hit = true; s.x = 0.0; }\n"
+        @"        }\n"
+        @"        if (s.y != 0.0) {\n"
+        @"            let ny = c.y + s.y;\n"
+        @"            if (!cpde_adv_is_sol(bdim, hdr_off, wall_mode, i32(floor(c.x)), i32(floor(ny)), i32(floor(c.z)))) { c.y = ny; }\n"
+        @"            else { hit = true; s.y = 0.0; }\n"
+        @"        }\n"
+        @"        if (s.z != 0.0) {\n"
+        @"            let nz = c.z + s.z;\n"
+        @"            if (!cpde_adv_is_sol(bdim, hdr_off, wall_mode, i32(floor(c.x)), i32(floor(c.y)), i32(floor(nz)))) { c.z = nz; }\n"
+        @"            else { hit = true; s.z = 0.0; }\n"
+        @"        }\n"
+        @"        if (s.x == 0.0 && s.y == 0.0 && s.z == 0.0) { break; }\n"
+        @"    }\n"
+        @"    return ClipRes(c, hit);\n"
+        @"}\n\n"
+        @"fn cpde_adv_sample_vel3(bdim: u32, hdr_off: u32, wall_mode: i32, n_ch: u32, p: vec3<f32>, vxc: u32, vyc: u32, vzc: u32) -> vec3<f32> {\n"
+        @"    let gvox = i32(bdim * 4u);\n"
+        @"    let u = p - vec3<f32>(0.5, 0.5, 0.5);\n"
+        @"    let i0 = i32(floor(u.x)); let j0 = i32(floor(u.y)); let k0 = i32(floor(u.z));\n"
+        @"    let fx = u.x - f32(i0); let fy = u.y - f32(j0); let fz = u.z - f32(k0);\n"
+        @"    var w_sum: f32 = 0.0;\n"
+        @"    var v_sum = vec3<f32>(0.0, 0.0, 0.0);\n"
+        @"    for (var dz: i32 = 0; dz <= 1; dz = dz + 1) {\n"
+        @"        let wz_w = select(1.0 - fz, fz, dz == 1);\n"
+        @"        let vzr = k0 + dz;\n"
+        @"        for (var dy: i32 = 0; dy <= 1; dy = dy + 1) {\n"
+        @"            let wy_w = wz_w * select(1.0 - fy, fy, dy == 1);\n"
+        @"            let vyr = j0 + dy;\n"
+        @"            for (var dx: i32 = 0; dx <= 1; dx = dx + 1) {\n"
+        @"                let w = wy_w * select(1.0 - fx, fx, dx == 1);\n"
+        @"                if (w > 0.0) {\n"
+        @"                    let vxr = i0 + dx;\n"
+        @"                    let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
+        @"                    if (oob && wall_mode != 0) {\n"
+        @"                        if (wall_mode != 1) { w_sum = w_sum + w; }\n"
+        @"                    } else {\n"
+        @"                        let vx = select(vxr, cpde_wrap(vxr, gvox), wall_mode == 0);\n"
+        @"                        let vy = select(vyr, cpde_wrap(vyr, gvox), wall_mode == 0);\n"
+        @"                        let vz = select(vzr, cpde_wrap(vzr, gvox), wall_mode == 0);\n"
+        @"                        let sl = cpde_nav[(u32(vz >> 2) * bdim + u32(vy >> 2)) * bdim + u32(vx >> 2)];\n"
+        @"                        if (sl == 0u) {\n"
+        @"                            w_sum = w_sum + w;\n"
+        @"                        } else if ((sl & CBLAS_FOLD_BIT) != 0u) {\n"
+        @"                            let pay = sl & CBLAS_PAYLOAD30; let ftag = pay & 0x3FFF0000u;\n"
+        @"                            if (ftag != CPDE_SOLID_FOLD_TAG) {\n"
+        @"                                w_sum = w_sum + w;\n"
+        @"                                if (ftag == CPDE_STATE_FOLD_TAG) {\n"
+        @"                                    let pb = CPDE_PAL_OFF + (pay & 0x3Fu) * 8u;\n"
+        @"                                    v_sum = v_sum + w * vec3<f32>(cpde_cfg[pb + vxc], cpde_cfg[pb + vyc], cpde_cfg[pb + vzc]);\n"
+        @"                                }\n"
+        @"                            }\n"
+        @"                        } else {\n"
+        @"                            let pid = sl & CBLAS_PAYLOAD30;\n"
+        @"                            let bit = (u32(vz & 3) << 4u) | (u32(vy & 3) << 2u) | u32(vx & 3);\n"
+        @"                            let sw  = cpde_nav[hdr_off + pid * 8u + 2u + (bit >> 5u)];\n"
+        @"                            if (((sw >> (bit & 31u)) & 1u) == 0u) {\n"
+        @"                                w_sum = w_sum + w;\n"
+        @"                                v_sum = v_sum + w * vec3<f32>(cpde_adv_read_src(pid, n_ch, vxc, bit), cpde_adv_read_src(pid, n_ch, vyc, bit), cpde_adv_read_src(pid, n_ch, vzc, bit));\n"
+        @"                            }\n"
+        @"                        }\n"
+        @"                    }\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    return select(vec3<f32>(0.0, 0.0, 0.0), v_sum / w_sum, w_sum > 1.0e-7);\n"
+        @"}\n\n"
+        @"struct AdvStencil { w: array<f32, 8>, tag: array<u32, 8>, near_bdy: bool };\n"
+        @"fn cpde_adv_build_stencil(bdim: u32, hdr_off: u32, wall_mode: i32, p: vec3<f32>) -> AdvStencil {\n"
+        @"    let gvox = i32(bdim * 4u);\n"
+        @"    let u = p - vec3<f32>(0.5, 0.5, 0.5);\n"
+        @"    let i0 = i32(floor(u.x)); let j0 = i32(floor(u.y)); let k0 = i32(floor(u.z));\n"
+        @"    let fx = u.x - f32(i0); let fy = u.y - f32(j0); let fz = u.z - f32(k0);\n"
+        @"    var cw = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);\n"
+        @"    var ct = array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);\n"
+        @"    var w_sum: f32 = 0.0;\n"
+        @"    var near_bdy: bool = false;\n"
+        @"    var k: u32 = 0u;\n"
+        @"    for (var dz: i32 = 0; dz <= 1; dz = dz + 1) {\n"
+        @"        let wz_w = select(1.0 - fz, fz, dz == 1);\n"
+        @"        let vzr = k0 + dz;\n"
+        @"        for (var dy: i32 = 0; dy <= 1; dy = dy + 1) {\n"
+        @"            let wy_w = wz_w * select(1.0 - fy, fy, dy == 1);\n"
+        @"            let vyr = j0 + dy;\n"
+        @"            for (var dx: i32 = 0; dx <= 1; dx = dx + 1) {\n"
+        @"                let w = wy_w * select(1.0 - fx, fx, dx == 1);\n"
+        @"                let vxr = i0 + dx;\n"
+        @"                let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
+        @"                if (oob && wall_mode != 0) {\n"
+        @"                    near_bdy = true;\n"
+        @"                    if (wall_mode != 1 && w > 0.0) { cw[k] = w; w_sum = w_sum + w; }\n"
+        @"                } else {\n"
+        @"                    let vx = select(vxr, cpde_wrap(vxr, gvox), wall_mode == 0);\n"
+        @"                    let vy = select(vyr, cpde_wrap(vyr, gvox), wall_mode == 0);\n"
+        @"                    let vz = select(vzr, cpde_wrap(vzr, gvox), wall_mode == 0);\n"
+        @"                    let sl = cpde_nav[(u32(vz >> 2) * bdim + u32(vy >> 2)) * bdim + u32(vx >> 2)];\n"
+        @"                    if (sl == 0u) {\n"
+        @"                        if (w > 0.0) { cw[k] = w; w_sum = w_sum + w; }\n"
+        @"                    } else if ((sl & CBLAS_FOLD_BIT) != 0u) {\n"
+        @"                        let pay = sl & CBLAS_PAYLOAD30; let ftag = pay & 0x3FFF0000u;\n"
+        @"                        if (ftag == CPDE_SOLID_FOLD_TAG) {\n"
+        @"                            near_bdy = true;\n"
+        @"                        } else if (w > 0.0) {\n"
+        @"                            cw[k] = w; w_sum = w_sum + w;\n"
+        @"                            if (ftag == CPDE_STATE_FOLD_TAG) { ct[k] = 0x20000000u | (pay & 0x3Fu); }\n"
+        @"                            else { ct[k] = 0x10000000u | (pay & 0xFFFFu); }\n"
+        @"                        }\n"
+        @"                    } else {\n"
+        @"                        let pid = sl & CBLAS_PAYLOAD30;\n"
+        @"                        let bit = (u32(vz & 3) << 4u) | (u32(vy & 3) << 2u) | u32(vx & 3);\n"
+        @"                        let hb  = hdr_off + pid * 8u;\n"
+        @"                        let sw  = cpde_nav[hb + 2u + (bit >> 5u)];\n"
+        @"                        if (((sw >> (bit & 31u)) & 1u) != 0u) {\n"
+        @"                            near_bdy = true;\n"
+        @"                        } else if (w > 0.0) {\n"
+        @"                            let awk = select(0u, 0x40000000u, (cpde_nav[hb + 4u] | cpde_nav[hb + 5u]) != 0u);\n"
+        @"                            cw[k] = w; ct[k] = 0x80000000u | awk | (bit << 22u) | (pid & 0x3FFFFFu); w_sum = w_sum + w;\n"
+        @"                        }\n"
+        @"                    }\n"
+        @"                }\n"
+        @"                k = k + 1u;\n"
+        @"            }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    if (w_sum > 1.0e-7) {\n"
+        @"        let inv_w = 1.0 / w_sum;\n"
+        @"        for (var c: u32 = 0u; c < 8u; c = c + 1u) { cw[c] = cw[c] * inv_w; }\n"
+        @"    }\n"
+        @"    return AdvStencil(cw, ct, near_bdy);\n"
+        @"}\n\n"
+        @"fn cpde_adv_fdiv4(v: i32) -> i32 {\n"
+        @"    return select(-(((-v - 1) >> 2) + 1), v >> 2, v >= 0);\n"
+        @"}\n\n"
+        @"fn cpde_adv_eval_src(st: AdvStencil, n_ch: u32, ch: u32) -> vec3<f32> {\n"
+        @"    var acc: f32 = 0.0; var vmin: f32 = 1.0e30; var vmax: f32 = -1.0e30; var any_c: bool = false;\n"
+        @"    for (var k: u32 = 0u; k < 8u; k = k + 1u) {\n"
+        @"        let w = st.w[k];\n"
+        @"        if (w > 0.0) {\n"
+        @"            let tg = st.tag[k];\n"
+        @"            var v: f32 = 0.0;\n"
+        @"            if ((tg & 0x80000000u) != 0u) {\n"
+        @"                v = cpde_adv_read_src(tg & 0x3FFFFFu, n_ch, ch, (tg >> 22u) & 63u);\n"
+        @"            } else if ((tg & 0x20000000u) != 0u) {\n"
+        @"                v = cpde_cfg[CPDE_PAL_OFF + (tg & 63u) * 8u + ch];\n"
+        @"            } else if ((tg & 0x10000000u) != 0u && ch == 0u) {\n"
+        @"                v = f32(tg & 0xFFFFu) * (1.0 / 256.0);\n"
+        @"            }\n"
+        @"            acc = acc + w * v;\n"
+        @"            if (!any_c) { vmin = v; vmax = v; any_c = true; }\n"
+        @"            else { vmin = min(vmin, v); vmax = max(vmax, v); }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    if (!any_c) { vmin = 0.0; vmax = 0.0; }\n"
+        @"    return vec3<f32>(acc, vmin, vmax);\n"
+        @"}\n\n"
+        @"fn cpde_adv_eval_hat(st: AdvStencil, n_ch: u32, ch: u32) -> f32 {\n"
+        @"    var acc: f32 = 0.0;\n"
+        @"    for (var k: u32 = 0u; k < 8u; k = k + 1u) {\n"
+        @"        let w = st.w[k];\n"
+        @"        if (w > 0.0) {\n"
+        @"            let tg = st.tag[k];\n"
+        @"            var v: f32 = 0.0;\n"
+        @"            if ((tg & 0x80000000u) != 0u) {\n"
+        @"                let cpid = tg & 0x3FFFFFu;\n"
+        @"                let cbit = (tg >> 22u) & 63u;\n"
+        @"                if ((tg & 0x40000000u) != 0u) {\n"
+        @"                    v = cpde_adv_read_hat(cpid, n_ch, ch, cbit);\n"
+        @"                } else {\n"
+        @"                    v = cpde_adv_read_src(cpid, n_ch, ch, cbit);\n"
+        @"                }\n"
+        @"            } else if ((tg & 0x20000000u) != 0u) {\n"
+        @"                v = cpde_cfg[CPDE_PAL_OFF + (tg & 63u) * 8u + ch];\n"
+        @"            } else if ((tg & 0x10000000u) != 0u && ch == 0u) {\n"
+        @"                v = f32(tg & 0xFFFFu) * (1.0 / 256.0);\n"
+        @"            }\n"
+        @"            acc = acc + w * v;\n"
+        @"        }\n"
+        @"    }\n"
+        @"    return acc;\n"
+        @"}\n\n"
+        @"@compute @workgroup_size(4, 4, 4)\n"
+        @"fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
+        @"    let bdim       = u32(cpde_cfg[0] + 0.5);\n"
+        @"    let wall_mode  = i32(cpde_cfg[1] + 0.5);\n"
+        @"    let cell_h     = cpde_cfg[2];\n"
+        @"    let dt         = cpde_cfg[3];\n"
+        @"    let weps       = cpde_cfg[4];\n"
+        @"    let n_active   = u32(cpde_cfg[5] + 0.5);\n"
+        @"    let pool_cap   = u32(cpde_cfg[6] + 0.5);\n"
+        @"    let n_ch       = u32(cpde_cfg[8] + 0.5);\n"
+        @"    let vx_ch      = u32(cpde_cfg[9] + 0.5);\n"
+        @"    let vy_ch      = u32(cpde_cfg[10] + 0.5);\n"
+        @"    let vz_ch      = u32(cpde_cfg[11] + 0.5);\n"
+        @"    let adv_mask   = u32(cpde_cfg[12] + 0.5);\n"
+        @"    let pass_mode  = i32(cpde_cfg[13] + 0.5);\n"
+        @"    let merge_meta = cpde_cfg[14] > 0.5;\n"
+        @"    let feps       = cpde_cfg[CPDE_EXT_OFF];\n"
+        @"    let solid_mask = u32(cpde_cfg[CPDE_EXT_OFF + 1u] + 0.5);\n"
+        @"    let doh        = dt / cell_h;\n"
+        @"    let hdr_off    = bdim * bdim * bdim;\n"
+        @"    let act_off    = hdr_off + pool_cap * 40u;\n"
+        @"    let tid        = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
+        @"    var my_bi: u32 = 0u; var my_pid: u32 = 0u; var valid: bool = false;\n"
+        @"    if (wid.x < n_active) {\n"
+        @"        my_bi = cpde_nav[act_off + wid.x];\n"
+        @"        let sl = cpde_nav[my_bi];\n"
+        @"        if (sl != 0u && (sl & CBLAS_FOLD_BIT) == 0u) { my_pid = sl & CBLAS_PAYLOAD30; valid = true; }\n"
+        @"    }\n"
+        @"    let bd2 = bdim * bdim; let bz = my_bi / bd2; let rem = my_bi - bz * bd2; let by = rem / bdim; let bx = rem - by * bdim;\n"
+        @"    let do_life    = (pass_mode == 0 || pass_mode == 3);\n"
+        @"    let dir_sgn    = select(-1.0, 1.0, pass_mode == 2);\n"
+        @"    var my_dil:  u32 = 0u;\n"
+        @"    var my_peak: f32 = 0.0;\n"
+        @"    if (valid) {\n"
+        @"        var u_old = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);\n"
+        @"        var vals  = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);\n"
+        @"        for (var c: u32 = 0u; c < n_ch; c = c + 1u) { u_old[c] = cpde_adv_read_src(my_pid, n_ch, c, tid); }\n"
+        @"        let sw = cpde_nav[hdr_off + my_pid * 8u + 2u + (tid >> 5u)];\n"
+        @"        let is_sol = ((sw >> (tid & 31u)) & 1u) != 0u;\n"
+        @"        if (is_sol) {\n"
+        @"            for (var c: u32 = 0u; c < n_ch; c = c + 1u) {\n"
+        @"                let conj = ((solid_mask >> c) & 1u) != 0u;\n"
+        @"                vals[c] = select(0.0, u_old[c], conj);\n"
+        @"                if (conj && do_life) {\n"
+        @"                    my_peak = max(my_peak, abs(cpde_adv_quant(vals[c]) - cpde_cfg[CPDE_AMB_OFF + c]));\n"
+        @"                }\n"
+        @"            }\n"
+        @"            cpde_adv_flush(my_pid, n_ch, tid, vals);\n"
+        @"        } else {\n"
+        @"            let v0 = vec3<f32>(u_old[vx_ch], u_old[vy_ch], u_old[vz_ch]);\n"
+        @"            let p0 = vec3<f32>(f32(bx * 4u + lid.x) + 0.5, f32(by * 4u + lid.y) + 0.5, f32(bz * 4u + lid.z) + 0.5);\n"
+        @"            let cm = cpde_adv_clip_ray(bdim, hdr_off, wall_mode, p0, 0.5 * dir_sgn * doh * v0);\n"
+        @"            let vm = cpde_adv_sample_vel3(bdim, hdr_off, wall_mode, n_ch, cm.p, vx_ch, vy_ch, vz_ch);\n"
+        @"            let cf = cpde_adv_clip_ray(bdim, hdr_off, wall_mode, p0, dir_sgn * doh * vm);\n"
+        @"            let st_char = cpde_adv_build_stencil(bdim, hdr_off, wall_mode, cf.p);\n"
+        @"            let near_wall = cm.hit || cf.hit || st_char.near_bdy;\n"
+        @"            var adv_pk: f32 = 0.0;\n"
+        @"            for (var c: u32 = 0u; c < n_ch; c = c + 1u) {\n"
+        @"                var fin = u_old[c];\n"
+        @"                var sprd: f32 = 0.0;\n"
+        @"                let is_adv = ((adv_mask >> c) & 1u) != 0u;\n"
+        @"                if (is_adv) {\n"
+        @"                    if (pass_mode <= 1) {\n"
+        @"                        let r3 = cpde_adv_eval_src(st_char, n_ch, c);\n"
+        @"                        sprd = r3.z - r3.y;\n"
+        @"                        fin  = r3.x;\n"
+        @"                    } else if (pass_mode == 2) {\n"
+        @"                        if (near_wall) {\n"
+        @"                            fin = u_old[c];\n"
+        @"                        } else {\n"
+        @"                            let u_chk = cpde_adv_eval_hat(st_char, n_ch, c);\n"
+        @"                            fin = u_old[c] + 0.5 * (u_old[c] - u_chk);\n"
+        @"                        }\n"
+        @"                    } else {\n"
+        @"                        let r3 = cpde_adv_eval_src(st_char, n_ch, c);\n"
+        @"                        sprd = r3.z - r3.y;\n"
+        @"                        if (near_wall) {\n"
+        @"                            fin = r3.x;\n"
+        @"                        } else {\n"
+        @"                            let u_bf = cpde_adv_eval_hat(st_char, n_ch, c);\n"
+        @"                            fin = clamp(u_bf, r3.y, r3.z);\n"
+        @"                        }\n"
+        @"                    }\n"
+        @"                }\n"
+        @"                vals[c] = fin;\n"
+        @"                if (do_life) {\n"
+        @"                    let qfin = cpde_adv_quant(fin);\n"
+        @"                    let av = select(8.0 * abs(qfin - u_old[c]) + sprd, abs(qfin), feps <= 0.0);\n"
+        @"                    my_peak = max(my_peak, av);\n"
+        @"                    if (is_adv) { adv_pk = max(adv_pk, av); }\n"
+        @"                }\n"
+        @"            }\n"
+        @"            cpde_adv_flush(my_pid, n_ch, tid, vals);\n"
+        @"            if (do_life && my_peak > weps) {\n"
+        @"                let ox: i32 = select(select(0, 1, lid.x == 3u), -1, lid.x == 0u);\n"
+        @"                let oy: i32 = select(select(0, 1, lid.y == 3u), -1, lid.y == 0u);\n"
+        @"                let oz: i32 = select(select(0, 1, lid.z == 3u), -1, lid.z == 0u);\n"
+        @"                if (ox != 0) { my_dil = my_dil | (1u << u32(13 + ox)); }\n"
+        @"                if (oy != 0) { my_dil = my_dil | (1u << u32(13 + oy * 3)); }\n"
+        @"                if (oz != 0) { my_dil = my_dil | (1u << u32(13 + oz * 9)); }\n"
+        @"                if (ox != 0 && oy != 0) { my_dil = my_dil | (1u << u32(13 + ox + oy * 3)); }\n"
+        @"                if (ox != 0 && oz != 0) { my_dil = my_dil | (1u << u32(13 + ox + oz * 9)); }\n"
+        @"                if (oy != 0 && oz != 0) { my_dil = my_dil | (1u << u32(13 + oy * 3 + oz * 9)); }\n"
+        @"            }\n"
+        @"            if (do_life && adv_pk > weps) {\n"
+        @"                let v_fin = vec3<f32>(cpde_adv_quant(vals[vx_ch]), cpde_adv_quant(vals[vy_ch]), cpde_adv_quant(vals[vz_ch]));\n"
+        @"                let disp  = doh * v_fin;\n"
+        @"                if (dot(disp, disp) > 0.0625) {\n"
+        @"                    let cf_n = cpde_adv_clip_ray(bdim, hdr_off, wall_mode, p0, disp);\n"
+        @"                    let dbx  = cpde_adv_fdiv4(i32(floor(cf_n.p.x))) - i32(bx);\n"
+        @"                    let dby  = cpde_adv_fdiv4(i32(floor(cf_n.p.y))) - i32(by);\n"
+        @"                    let dbz  = cpde_adv_fdiv4(i32(floor(cf_n.p.z))) - i32(bz);\n"
+        @"                    let cx   = clamp(dbx, -1, 1);\n"
+        @"                    let cy   = clamp(dby, -1, 1);\n"
+        @"                    let cz   = clamp(dbz, -1, 1);\n"
+        @"                    if (cx != 0) { my_dil = my_dil | (1u << u32(13 + cx)); }\n"
+        @"                    if (cy != 0) { my_dil = my_dil | (1u << u32(13 + cy * 3)); }\n"
+        @"                    if (cz != 0) { my_dil = my_dil | (1u << u32(13 + cz * 9)); }\n"
+        @"                    if (cx != 0 && cy != 0) { my_dil = my_dil | (1u << u32(13 + cx + cy * 3)); }\n"
+        @"                    if (cx != 0 && cz != 0) { my_dil = my_dil | (1u << u32(13 + cx + cz * 9)); }\n"
+        @"                    if (cy != 0 && cz != 0) { my_dil = my_dil | (1u << u32(13 + cy * 3 + cz * 9)); }\n"
+        @"                    if (dbx >= 2)  { my_dil = my_dil | (1u << 27u); }\n"
+        @"                    if (dbx <= -2) { my_dil = my_dil | (1u << 28u); }\n"
+        @"                    if (dby >= 2)  { my_dil = my_dil | (1u << 29u); }\n"
+        @"                    if (dby <= -2) { my_dil = my_dil | (1u << 13u); }\n"
+        @"                    if (dbz >= 2)  { my_dil = my_dil | (1u << 24u); }\n"
+        @"                    if (dbz <= -2) { my_dil = my_dil | (1u << 26u); }\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    sm_dil[tid]  = my_dil;\n"
+        @"    sm_peak[tid] = my_peak;\n"
+        @"    workgroupBarrier();\n"
+        @"    if (tid < 32u) { sm_dil[tid] = sm_dil[tid] | sm_dil[tid + 32u]; sm_peak[tid] = max(sm_peak[tid], sm_peak[tid + 32u]); }\n"
+        @"    workgroupBarrier();\n"
+        @"    if (tid < 16u) { sm_dil[tid] = sm_dil[tid] | sm_dil[tid + 16u]; sm_peak[tid] = max(sm_peak[tid], sm_peak[tid + 16u]); }\n"
+        @"    workgroupBarrier();\n"
+        @"    if (tid < 8u)  { sm_dil[tid] = sm_dil[tid] | sm_dil[tid + 8u];  sm_peak[tid] = max(sm_peak[tid], sm_peak[tid + 8u]); }\n"
+        @"    workgroupBarrier();\n"
+        @"    if (tid < 4u)  { sm_dil[tid] = sm_dil[tid] | sm_dil[tid + 4u];  sm_peak[tid] = max(sm_peak[tid], sm_peak[tid + 4u]); }\n"
+        @"    workgroupBarrier();\n"
+        @"    if (tid < 2u)  { sm_dil[tid] = sm_dil[tid] | sm_dil[tid + 2u];  sm_peak[tid] = max(sm_peak[tid], sm_peak[tid + 2u]); }\n"
+        @"    workgroupBarrier();\n"
+        @"    if (tid == 0u && wid.x < n_active && do_life) {\n"
+        @"        var fdil: u32 = sm_dil[0] | sm_dil[1];\n"
+        @"        var fpk:  f32 = max(sm_peak[0], sm_peak[1]);\n"
+        @"        if (merge_meta) {\n"
+        @"            fdil = fdil | bitcast<u32>(cpde_meta[wid.x * 2u]);\n"
+        @"            fpk  = max(fpk, cpde_meta[wid.x * 2u + 1u]);\n"
+        @"        }\n"
+        @"        cpde_meta[wid.x * 2u]      = bitcast<f32>(fdil);\n"
+        @"        cpde_meta[wid.x * 2u + 1u] = fpk;\n"
+        @"    }\n"
+        @"}\n"
+      ])))
+
+  (defn advect-char-wgsl []
+    (advect-char-wgsl-ex false))
 )
 
 (defmodule PdeGpuPipelines
@@ -912,7 +1317,8 @@
           w-copy  (PdeWGPU.slot-copy-wgsl-ex is-f16? nch)
           w-mres  (PdeWGPU.mg-restrict-wgsl-ex is-f16?)
           w-mcrs  (PdeWGPU.mg-coarse-wgsl-ex is-f16?)
-          w-mpro  (PdeWGPU.mg-prolong-wgsl-ex is-f16?)]
+          w-mpro  (PdeWGPU.mg-prolong-wgsl-ex is-f16?)
+          w-adv   (PdeWGPU.advect-char-wgsl-ex is-f16?)]
       (match (WGPU.create-pipeline ctx wgsl-src "cs_main")
         (Result.Error e) (Result.Error e)
         (Result.Success pipe)
@@ -947,11 +1353,18 @@
                                           (WGPU.free-pipeline p-prj) (WGPU.free-pipeline p-div) (WGPU.free-pipeline p-ell)
                                           (WGPU.free-pipeline pipe) (Result.Error e))
                                     (Result.Success p-mpro)
-                                      (Result.Success
-                                        (PdeGpuPipelines.init pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro is-f16? nch))))))))))))
+                                      (match (WGPU.create-pipeline ctx &w-adv "cs_main")
+                                        (Result.Error e)
+                                          (do (WGPU.free-pipeline p-mpro) (WGPU.free-pipeline p-mcrs) (WGPU.free-pipeline p-mres)
+                                              (WGPU.free-pipeline p-copy) (WGPU.free-pipeline p-prj) (WGPU.free-pipeline p-div)
+                                              (WGPU.free-pipeline p-ell) (WGPU.free-pipeline pipe) (Result.Error e))
+                                        (Result.Success p-adv)
+                                          (Result.Success
+                                            (PdeGpuPipelines.init pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv is-f16? nch)))))))))))))
 
   (defn destroy! [pipes]
     (do
+      (WGPU.free-pipeline @(PdeGpuPipelines.pipe-adv pipes))
       (WGPU.free-pipeline @(PdeGpuPipelines.pipe-mg-pro pipes))
       (WGPU.free-pipeline @(PdeGpuPipelines.pipe-mg-crs pipes))
       (WGPU.free-pipeline @(PdeGpuPipelines.pipe-mg-res pipes))
@@ -991,6 +1404,15 @@
   (defn destroy! [sess]
     (let [owns? @(PdeGpuSession.owns-pipes sess)]
       (do
+        (WGPU.free-bind-group @(PdeGpuSession.abg-mc2-bca sess))
+        (WGPU.free-bind-group @(PdeGpuSession.abg-mc2-acb sess))
+        (WGPU.free-bind-group @(PdeGpuSession.abg-mc1-bc sess))
+        (WGPU.free-bind-group @(PdeGpuSession.abg-mc1-ac sess))
+        (WGPU.free-bind-group @(PdeGpuSession.abg-sl-ba sess))
+        (WGPU.free-bind-group @(PdeGpuSession.abg-sl-ab sess))
+        (when @(PdeGpuSession.owns-mc-hat sess)
+          (WGPU.free-buffer @(PdeGpuSession.b-mc-hat sess)))
+        (when owns? (WGPU.free-pipeline @(PdeGpuSession.pipe-adv sess)))
         (WGPU.free-bind-group @(PdeGpuSession.prbg-ba sess))
         (WGPU.free-bind-group @(PdeGpuSession.prbg-ab sess))
         (when owns? (WGPU.free-pipeline @(PdeGpuSession.pipe-mg-pro sess)))
@@ -1025,7 +1447,82 @@
         (WGPU.free-buffer @(PdeGpuSession.b-cfg sess))
         (when owns? (WGPU.free-pipeline @(PdeGpuSession.pipeline sess))))))
 
-  (defn- create-mg-bgs [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro
+  (defn- create-adv-bgs [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
+                         b-cfg b-nav b-pa b-pb b-pc b-meta
+                         bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb cbg-ac cbg-bc
+                         ebg-ab ebg-ba dbg-ab dbg-ba pbg-ab pbg-ba
+                         rbg-ab rbg-ba crs-bg prbg-ab prbg-ba
+                         owns-pipes? is-f16? rks stride fwords zslot]
+    (let [abufs-sl-ab  [b-cfg b-nav b-pa b-pa b-pb b-meta]
+          abufs-sl-ba  [b-cfg b-nav b-pb b-pb b-pa b-meta]
+          abufs-mc1-ac [b-cfg b-nav b-pa b-pb b-pc b-meta]
+          abufs-mc1-bc [b-cfg b-nav b-pb b-pa b-pc b-meta]
+          abufs-mc2-a  [b-cfg b-nav b-pa b-pc b-pb b-meta]
+          abufs-mc2-b  [b-cfg b-nav b-pb b-pc b-pa b-meta]
+          cleanup (fn []
+                    (do (WGPU.free-bind-group prbg-ba) (WGPU.free-bind-group prbg-ab)
+                        (WGPU.free-bind-group crs-bg)
+                        (WGPU.free-bind-group rbg-ba) (WGPU.free-bind-group rbg-ab)
+                        (WGPU.free-bind-group pbg-ba) (WGPU.free-bind-group pbg-ab)
+                        (WGPU.free-bind-group dbg-ba) (WGPU.free-bind-group dbg-ab)
+                        (WGPU.free-bind-group ebg-ba) (WGPU.free-bind-group ebg-ab)
+                        (WGPU.free-bind-group cbg-bc) (WGPU.free-bind-group cbg-ac)
+                        (WGPU.free-bind-group bg-cb) (WGPU.free-bind-group bg-ac)
+                        (WGPU.free-bind-group bg-ca) (WGPU.free-bind-group bg-bc)
+                        (WGPU.free-bind-group bg-ba) (WGPU.free-bind-group bg-ab)
+                        (WGPU.free-buffer b-meta) (WGPU.free-buffer b-pc)
+                        (WGPU.free-buffer b-pb) (WGPU.free-buffer b-pa)
+                        (WGPU.free-buffer b-nav) (WGPU.free-buffer b-cfg)
+                        (when owns-pipes?
+                          (do (WGPU.free-pipeline p-adv) (WGPU.free-pipeline p-mpro)
+                              (WGPU.free-pipeline p-mcrs) (WGPU.free-pipeline p-mres)
+                              (WGPU.free-pipeline p-copy) (WGPU.free-pipeline p-prj)
+                              (WGPU.free-pipeline p-div) (WGPU.free-pipeline p-ell)
+                              (WGPU.free-pipeline pipe)))))]
+      (match (WGPU.create-bind-group ctx p-adv &abufs-sl-ab)
+        (Result.Error e) (do (cleanup) (Result.Error e))
+        (Result.Success abg-sl-ab)
+          (match (WGPU.create-bind-group ctx p-adv &abufs-sl-ba)
+            (Result.Error e) (do (WGPU.free-bind-group abg-sl-ab) (cleanup) (Result.Error e))
+            (Result.Success abg-sl-ba)
+              (match (WGPU.create-bind-group ctx p-adv &abufs-mc1-ac)
+                (Result.Error e)
+                  (do (WGPU.free-bind-group abg-sl-ba) (WGPU.free-bind-group abg-sl-ab) (cleanup) (Result.Error e))
+                (Result.Success abg-mc1-ac)
+                  (match (WGPU.create-bind-group ctx p-adv &abufs-mc1-bc)
+                    (Result.Error e)
+                      (do (WGPU.free-bind-group abg-mc1-ac) (WGPU.free-bind-group abg-sl-ba)
+                          (WGPU.free-bind-group abg-sl-ab) (cleanup) (Result.Error e))
+                    (Result.Success abg-mc1-bc)
+                      (match (WGPU.create-bind-group ctx p-adv &abufs-mc2-a)
+                        (Result.Error e)
+                          (do (WGPU.free-bind-group abg-mc1-bc) (WGPU.free-bind-group abg-mc1-ac)
+                              (WGPU.free-bind-group abg-sl-ba) (WGPU.free-bind-group abg-sl-ab)
+                              (cleanup) (Result.Error e))
+                        (Result.Success abg-mc2-acb)
+                          (match (WGPU.create-bind-group ctx p-adv &abufs-mc2-b)
+                            (Result.Error e)
+                              (do (WGPU.free-bind-group abg-mc2-acb) (WGPU.free-bind-group abg-mc1-bc)
+                                  (WGPU.free-bind-group abg-mc1-ac) (WGPU.free-bind-group abg-sl-ba)
+                                  (WGPU.free-bind-group abg-sl-ab) (cleanup) (Result.Error e))
+                            (Result.Success abg-mc2-bca)
+                              (Result.Success
+                                (PdeGpuSession.init
+                                  pipe b-cfg b-nav b-pa b-pb b-pc b-meta
+                                  bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb
+                                  p-copy cbg-ac cbg-bc
+                                  p-ell ebg-ab ebg-ba
+                                  p-div dbg-ab dbg-ba
+                                  p-prj pbg-ab pbg-ba
+                                  p-mres rbg-ab rbg-ba
+                                  p-mcrs crs-bg
+                                  p-mpro prbg-ab prbg-ba
+                                  p-adv abg-sl-ab abg-sl-ba b-pc
+                                  abg-mc1-ac abg-mc1-bc abg-mc2-acb abg-mc2-bca
+                                  (= rks 3) false
+                                  owns-pipes? is-f16? (= rks 2) rks 0 stride fwords zslot))))))))))
+
+  (defn- create-mg-bgs [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
                         b-cfg b-nav b-pa b-pb b-pc b-meta
                         bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb cbg-ac cbg-bc
                         ebg-ab ebg-ba dbg-ab dbg-ba pbg-ab pbg-ba
@@ -1044,10 +1541,11 @@
                         (WGPU.free-buffer b-pb) (WGPU.free-buffer b-pa)
                         (WGPU.free-buffer b-nav) (WGPU.free-buffer b-cfg)
                         (when owns-pipes?
-                          (do (WGPU.free-pipeline p-mpro) (WGPU.free-pipeline p-mcrs)
-                              (WGPU.free-pipeline p-mres) (WGPU.free-pipeline p-copy)
-                              (WGPU.free-pipeline p-prj) (WGPU.free-pipeline p-div)
-                              (WGPU.free-pipeline p-ell) (WGPU.free-pipeline pipe)))))]
+                          (do (WGPU.free-pipeline p-adv) (WGPU.free-pipeline p-mpro)
+                              (WGPU.free-pipeline p-mcrs) (WGPU.free-pipeline p-mres)
+                              (WGPU.free-pipeline p-copy) (WGPU.free-pipeline p-prj)
+                              (WGPU.free-pipeline p-div) (WGPU.free-pipeline p-ell)
+                              (WGPU.free-pipeline pipe)))))]
       (match (WGPU.create-bind-group ctx p-mres &bufs-ab)
         (Result.Error e) (do (cleanup) (Result.Error e))
         (Result.Success rbg-ab)
@@ -1065,24 +1563,18 @@
                     (Result.Success prbg-ab)
                       (match (WGPU.create-bind-group ctx p-mpro &bufs-ba)
                         (Result.Error e)
-                          (do (WGPU.free-bind-group prbg-ab) (WGPU.free-bind-group crs-bg)
-                              (WGPU.free-bind-group rbg-ba) (WGPU.free-bind-group rbg-ab)
-                              (cleanup) (Result.Error e))
+                           (do (WGPU.free-bind-group prbg-ab) (WGPU.free-bind-group crs-bg)
+                               (WGPU.free-bind-group rbg-ba) (WGPU.free-bind-group rbg-ab)
+                               (cleanup) (Result.Error e))
                         (Result.Success prbg-ba)
-                          (Result.Success
-                            (PdeGpuSession.init
-                              pipe b-cfg b-nav b-pa b-pb b-pc b-meta
-                              bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb
-                              p-copy cbg-ac cbg-bc
-                              p-ell ebg-ab ebg-ba
-                              p-div dbg-ab dbg-ba
-                              p-prj pbg-ab pbg-ba
-                              p-mres rbg-ab rbg-ba
-                              p-mcrs crs-bg
-                              p-mpro prbg-ab prbg-ba
-                              owns-pipes? is-f16? (= rks 2) rks 0 stride fwords zslot)))))))))
+                          (create-adv-bgs ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
+                                          b-cfg b-nav b-pa b-pb b-pc b-meta
+                                          bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb cbg-ac cbg-bc
+                                          ebg-ab ebg-ba dbg-ab dbg-ba pbg-ab pbg-ba
+                                          rbg-ab rbg-ba crs-bg prbg-ab prbg-ba
+                                          owns-pipes? is-f16? rks stride fwords zslot))))))))
 
-  (defn- create-util-bgs [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro
+  (defn- create-util-bgs [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
                           b-cfg b-nav b-pa b-pb b-pc b-meta
                           bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb cbg-ac cbg-bc
                           owns-pipes? is-f16? rks stride fwords zslot]
@@ -1097,10 +1589,11 @@
                         (WGPU.free-buffer b-pb) (WGPU.free-buffer b-pa)
                         (WGPU.free-buffer b-nav) (WGPU.free-buffer b-cfg)
                         (when owns-pipes?
-                          (do (WGPU.free-pipeline p-mpro) (WGPU.free-pipeline p-mcrs)
-                              (WGPU.free-pipeline p-mres) (WGPU.free-pipeline p-copy)
-                              (WGPU.free-pipeline p-prj) (WGPU.free-pipeline p-div)
-                              (WGPU.free-pipeline p-ell) (WGPU.free-pipeline pipe)))))]
+                          (do (WGPU.free-pipeline p-adv) (WGPU.free-pipeline p-mpro)
+                              (WGPU.free-pipeline p-mcrs) (WGPU.free-pipeline p-mres)
+                              (WGPU.free-pipeline p-copy) (WGPU.free-pipeline p-prj)
+                              (WGPU.free-pipeline p-div) (WGPU.free-pipeline p-ell)
+                              (WGPU.free-pipeline pipe)))))]
       (match (WGPU.create-bind-group ctx p-ell &bufs-ab)
         (Result.Error e) (do (cleanup) (Result.Error e))
         (Result.Success ebg-ab)
@@ -1128,13 +1621,13 @@
                                   (WGPU.free-bind-group dbg-ab) (WGPU.free-bind-group ebg-ba)
                                   (WGPU.free-bind-group ebg-ab) (cleanup) (Result.Error e))
                             (Result.Success pbg-ba)
-                              (create-mg-bgs ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro
+                              (create-mg-bgs ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
                                              b-cfg b-nav b-pa b-pb b-pc b-meta
                                              bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb cbg-ac cbg-bc
                                              ebg-ab ebg-ba dbg-ab dbg-ba pbg-ab pbg-ba
                                              owns-pipes? is-f16? rks stride fwords zslot)))))))))
 
-  (defn- create-step-bgs [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro
+  (defn- create-step-bgs [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
                           b-cfg b-nav b-pa b-pb b-pc b-meta
                           owns-pipes? is-f16? rks stride fwords zslot]
     (let [bufs-ab [b-cfg b-nav b-pa b-pb b-meta]
@@ -1148,10 +1641,11 @@
                         (WGPU.free-buffer b-pb) (WGPU.free-buffer b-pa)
                         (WGPU.free-buffer b-nav) (WGPU.free-buffer b-cfg)
                         (when owns-pipes?
-                          (do (WGPU.free-pipeline p-mpro) (WGPU.free-pipeline p-mcrs)
-                              (WGPU.free-pipeline p-mres) (WGPU.free-pipeline p-copy)
-                              (WGPU.free-pipeline p-prj) (WGPU.free-pipeline p-div)
-                              (WGPU.free-pipeline p-ell) (WGPU.free-pipeline pipe)))))]
+                          (do (WGPU.free-pipeline p-adv) (WGPU.free-pipeline p-mpro)
+                              (WGPU.free-pipeline p-mcrs) (WGPU.free-pipeline p-mres)
+                              (WGPU.free-pipeline p-copy) (WGPU.free-pipeline p-prj)
+                              (WGPU.free-pipeline p-div) (WGPU.free-pipeline p-ell)
+                              (WGPU.free-pipeline pipe)))))]
       (match (WGPU.create-bind-group ctx pipe &bufs-ab)
         (Result.Error e) (do (cleanup) (Result.Error e))
         (Result.Success bg-ab)
@@ -1193,12 +1687,12 @@
                                           (WGPU.free-bind-group bg-bc) (WGPU.free-bind-group bg-ba)
                                           (WGPU.free-bind-group bg-ab) (cleanup) (Result.Error e))
                                     (Result.Success cbg-bc)
-                                      (create-util-bgs ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro
+                                      (create-util-bgs ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
                                                        b-cfg b-nav b-pa b-pb b-pc b-meta
                                                        bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb cbg-ac cbg-bc
                                                        owns-pipes? is-f16? rks stride fwords zslot)))))))))))
 
-  (defn- create-buffers-for-pipes [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro owns-pipes? g max-params is-f16? rk-stages]
+  (defn- create-buffers-for-pipes [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv owns-pipes? g max-params is-f16? rk-stages]
     (let [blas    (PdeGrid.blas g)
           ndir    (Array.length (PyramidBlas64.dir blas))
           nhdr    (Array.length (PyramidBlas64.headers blas))
@@ -1215,10 +1709,11 @@
           zslot   (Array.replicate stride &0.0f)
           free-p  (fn []
                     (when owns-pipes?
-                      (do (WGPU.free-pipeline p-mpro) (WGPU.free-pipeline p-mcrs)
-                          (WGPU.free-pipeline p-mres) (WGPU.free-pipeline p-copy)
-                          (WGPU.free-pipeline p-prj) (WGPU.free-pipeline p-div)
-                          (WGPU.free-pipeline p-ell) (WGPU.free-pipeline pipe))))]
+                      (do (WGPU.free-pipeline p-adv) (WGPU.free-pipeline p-mpro)
+                          (WGPU.free-pipeline p-mcrs) (WGPU.free-pipeline p-mres)
+                          (WGPU.free-pipeline p-copy) (WGPU.free-pipeline p-prj)
+                          (WGPU.free-pipeline p-div) (WGPU.free-pipeline p-ell)
+                          (WGPU.free-pipeline pipe))))]
       (match (WGPU.create-buffer ctx cwords)
         (Result.Error e) (do (free-p) (Result.Error e))
         (Result.Success b-cfg)
@@ -1243,7 +1738,7 @@
                               (do (WGPU.free-buffer b-pc) (WGPU.free-buffer b-pb) (WGPU.free-buffer b-pa)
                                   (WGPU.free-buffer b-nav) (WGPU.free-buffer b-cfg) (free-p) (Result.Error e))
                             (Result.Success b-meta)
-                              (create-step-bgs ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro
+                              (create-step-bgs ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
                                                b-cfg b-nav b-pa b-pb b-pc b-meta
                                                owns-pipes? is-f16? rks stride fwords zslot)))))))))
 
@@ -1259,6 +1754,7 @@
       @(PdeGpuPipelines.pipe-mg-res pipes)
       @(PdeGpuPipelines.pipe-mg-crs pipes)
       @(PdeGpuPipelines.pipe-mg-pro pipes)
+      @(PdeGpuPipelines.pipe-adv pipes)
       false g max-params @(PdeGpuPipelines.is-f16 pipes) rk-stages))
 
   ;; Compile `wgsl-src` + utility pipelines ONCE and pre-allocate persistent VRAM storage & bind groups!
@@ -1277,6 +1773,7 @@
           @(PdeGpuPipelines.pipe-mg-res &pipes)
           @(PdeGpuPipelines.pipe-mg-crs &pipes)
           @(PdeGpuPipelines.pipe-mg-pro &pipes)
+          @(PdeGpuPipelines.pipe-adv &pipes)
           true g max-params is-f16? rk-stages)))
 
   (defn create-ex [ctx wgsl-src g max-params is-f16? is-rk2?]
@@ -1893,6 +2390,158 @@
         (do
           (flush-dirty-slots! ctx sess g)
           sh))))
+
+  ;; Lazily allocate the full-sized MacCormack `b-mc-hat` scratch buffer & 4 bind groups on first MacCormack call
+  ;; when `rk-stages < 3` (`0` extra VRAM bytes for `:rk3` sessions OR sessions that only use 1-pass `advect-sl`!)
+  (defn- ensure-mc-hat! [ctx sess]
+    (if @(PdeGpuSession.mc-c-ready sess)
+      true
+      (let [fw      @(PdeGpuSession.field-words sess)
+            p-adv   @(PdeGpuSession.pipe-adv sess)
+            b-cfg   @(PdeGpuSession.b-cfg sess)
+            b-nav   @(PdeGpuSession.b-nav sess)
+            b-pa    @(PdeGpuSession.b-ping-a sess)
+            b-pb    @(PdeGpuSession.b-ping-b sess)
+            b-meta  @(PdeGpuSession.b-meta sess)]
+        (match (WGPU.create-buffer ctx fw)
+          (Result.Error _) false
+          (Result.Success b-hat)
+            (let [b-mc1-ac [b-cfg b-nav b-pa b-pb  b-hat b-meta]
+                  b-mc1-bc [b-cfg b-nav b-pb b-pa  b-hat b-meta]
+                  b-mc2-a  [b-cfg b-nav b-pa b-hat b-pb  b-meta]
+                  b-mc2-b  [b-cfg b-nav b-pb b-hat b-pa  b-meta]]
+              (match (WGPU.create-bind-group ctx p-adv &b-mc1-ac)
+                (Result.Error _) (do (WGPU.free-buffer b-hat) false)
+                (Result.Success ng-1a)
+                  (match (WGPU.create-bind-group ctx p-adv &b-mc1-bc)
+                    (Result.Error _) (do (WGPU.free-bind-group ng-1a) (WGPU.free-buffer b-hat) false)
+                    (Result.Success ng-1b)
+                      (match (WGPU.create-bind-group ctx p-adv &b-mc2-a)
+                        (Result.Error _)
+                          (do (WGPU.free-bind-group ng-1b) (WGPU.free-bind-group ng-1a)
+                              (WGPU.free-buffer b-hat) false)
+                        (Result.Success ng-2a)
+                          (match (WGPU.create-bind-group ctx p-adv &b-mc2-b)
+                            (Result.Error _)
+                              (do (WGPU.free-bind-group ng-2a) (WGPU.free-bind-group ng-1b)
+                                  (WGPU.free-bind-group ng-1a) (WGPU.free-buffer b-hat) false)
+                            (Result.Success ng-2b)
+                              (do
+                                (WGPU.free-bind-group @(PdeGpuSession.abg-mc2-bca sess))
+                                (WGPU.free-bind-group @(PdeGpuSession.abg-mc2-acb sess))
+                                (WGPU.free-bind-group @(PdeGpuSession.abg-mc1-bc sess))
+                                (WGPU.free-bind-group @(PdeGpuSession.abg-mc1-ac sess))
+                                (when @(PdeGpuSession.owns-mc-hat sess)
+                                  (WGPU.free-buffer @(PdeGpuSession.b-mc-hat sess)))
+                                (PdeGpuSession.set-b-mc-hat! sess b-hat)
+                                (PdeGpuSession.set-abg-mc1-ac! sess ng-1a)
+                                (PdeGpuSession.set-abg-mc1-bc! sess ng-1b)
+                                (PdeGpuSession.set-abg-mc2-acb! sess ng-2a)
+                                (PdeGpuSession.set-abg-mc2-bca! sess ng-2b)
+                                (PdeGpuSession.set-owns-mc-hat! sess true)
+                                (PdeGpuSession.set-mc-c-ready! sess true)
+                                true))))))))))
+
+  ;; 100% VRAM-Resident Unconditionally-Stable 1-Pass RK2 Wall-Safe Semi-Lagrangian Advection (`:f32` & `:storage :f16`)!
+  (defn advect-sl-resident-noblock! [ctx sess g vx-ch vy-ch vz-ch adv-mask dt]
+    (let [nch   @(PdeGrid.n-ch g)
+          eff-m (Int.bit-and adv-mask (- (Int.bit-shift-left 1 nch) 1))]
+      (if (or (= eff-m 0) (<= (Double.abs dt) 0.000000000001))
+        true
+        (do
+          (ignore (PdeGrid.wake-advect-frontier-mask! g vx-ch vy-ch vz-ch eff-m dt))
+          (flush-dirty-slots! ctx sess g)
+          (let [act (PyramidBlas64.compact-active-bricks (PdeGrid.blas g))
+                na  (Array.length &act)]
+            (if (<= na 0)
+              true
+              (let [b-cfg   @(PdeGpuSession.b-cfg sess)
+                    b-nav   @(PdeGpuSession.b-nav sess)
+                    p-adv   @(PdeGpuSession.pipe-adv sess)
+                    gp      @(PdeGpuSession.gpu-ping sess)
+                    bg      (if (= gp 0) @(PdeGpuSession.abg-sl-ab sess) @(PdeGpuSession.abg-sl-ba sess))
+                    cfg-f   (pack-util-cfg g dt na
+                              (Double.from-int nch)
+                              (Double.from-int vx-ch)
+                              (Double.from-int vy-ch)
+                              (Double.from-int vz-ch)
+                              (Double.from-int eff-m)
+                              0.0 0.0 0.0)
+                    nav-u32 (PdeWGPU.pack-nav-u32 g &act)]
+                (do
+                  (WGPU.write-floats ctx b-cfg &cfg-f)
+                  (WGPU.write-buffer- ctx b-nav (cinterop-u32-arr-as-f32-ptr &nav-u32)
+                                      (wbytes (Array.length &nav-u32)))
+                  (WGPU.dispatch ctx p-adv bg na)
+                  (PdeGpuSession.set-gpu-ping! sess (if (= gp 0) 1 0))
+                  (PdeGrid.flip-ping! g)
+                  true))))))))
+
+  (defn advect-sl-resident! [ctx sess g vx-ch vy-ch vz-ch adv-mask dt]
+    (let [ok (advect-sl-resident-noblock! ctx sess g vx-ch vy-ch vz-ch adv-mask dt)]
+      (do
+        (when ok (sync-lifecycle-from-gpu! ctx sess g))
+        ok)))
+
+  (defn advect-sl-chs-resident! [ctx sess g vx-ch vy-ch vz-ch chs-arr dt]
+    (advect-sl-resident! ctx sess g vx-ch vy-ch vz-ch (PdeGrid.channels-to-mask g chs-arr) dt))
+
+  ;; 100% VRAM-Resident Unconditionally-Stable 2-Pass Clamped MacCormack (BFECC) Wall-Safe Advection (`:f32` & `:f16`)!
+  (defn advect-maccormack-resident-noblock! [ctx sess g vx-ch vy-ch vz-ch adv-mask dt]
+    (let [nch   @(PdeGrid.n-ch g)
+          eff-m (Int.bit-and adv-mask (- (Int.bit-shift-left 1 nch) 1))]
+      (if (or (= eff-m 0) (<= (Double.abs dt) 0.000000000001))
+        true
+        (if (not (ensure-mc-hat! ctx sess))
+          false
+          (do
+            (ignore (PdeGrid.wake-advect-frontier-mask! g vx-ch vy-ch vz-ch eff-m dt))
+            (flush-dirty-slots! ctx sess g)
+            (let [act (PyramidBlas64.compact-active-bricks (PdeGrid.blas g))
+                  na  (Array.length &act)]
+              (if (<= na 0)
+                true
+                (let [b-cfg   @(PdeGpuSession.b-cfg sess)
+                      b-nav   @(PdeGpuSession.b-nav sess)
+                      p-adv   @(PdeGpuSession.pipe-adv sess)
+                      gp      @(PdeGpuSession.gpu-ping sess)
+                      bg1     (if (= gp 0) @(PdeGpuSession.abg-sl-ab sess)   @(PdeGpuSession.abg-sl-ba sess))
+                      bg2     (if (= gp 0) @(PdeGpuSession.abg-mc1-ac sess)  @(PdeGpuSession.abg-mc1-bc sess))
+                      bg3     (if (= gp 0) @(PdeGpuSession.abg-mc2-acb sess) @(PdeGpuSession.abg-mc2-bca sess))
+                      cfg-f   (pack-util-cfg g dt na
+                                (Double.from-int nch)
+                                (Double.from-int vx-ch)
+                                (Double.from-int vy-ch)
+                                (Double.from-int vz-ch)
+                                (Double.from-int eff-m)
+                                1.0 0.0 0.0)
+                      nav-u32 (PdeWGPU.pack-nav-u32 g &act)
+                      f-pass2 [2.0f]
+                      f-pass3 [3.0f]]
+                  (do
+                    (WGPU.write-floats ctx b-cfg &cfg-f)
+                    (WGPU.write-buffer- ctx b-nav (cinterop-u32-arr-as-f32-ptr &nav-u32)
+                                        (wbytes (Array.length &nav-u32)))
+                    ;; Pass 1: Forward RK2 Semi-Lagrangian `src -> dst` (`U_hat`)
+                    (WGPU.dispatch ctx p-adv bg1 na)
+                    ;; Pass 2: Reverse RK2 Anti-Diffused Departure Field `(src, dst) -> hat` (`U_bar^n`)
+                    (WGPU.write-floats-offset ctx b-cfg 52l &f-pass2)
+                    (WGPU.dispatch ctx p-adv bg2 na)
+                    ;; Pass 3: Clamped Forward RK2 Transport `(src, hat) -> dst`
+                    (WGPU.write-floats-offset ctx b-cfg 52l &f-pass3)
+                    (WGPU.dispatch ctx p-adv bg3 na)
+                    (PdeGpuSession.set-gpu-ping! sess (if (= gp 0) 1 0))
+                    (PdeGrid.flip-ping! g)
+                    true)))))))))
+
+  (defn advect-maccormack-resident! [ctx sess g vx-ch vy-ch vz-ch adv-mask dt]
+    (let [ok (advect-maccormack-resident-noblock! ctx sess g vx-ch vy-ch vz-ch adv-mask dt)]
+      (do
+        (when ok (sync-lifecycle-from-gpu! ctx sess g))
+        ok)))
+
+  (defn advect-maccormack-chs-resident! [ctx sess g vx-ch vy-ch vz-ch chs-arr dt]
+    (advect-maccormack-resident! ctx sess g vx-ch vy-ch vz-ch (PdeGrid.channels-to-mask g chs-arr) dt))
 )
 
 (defmodule PdeWGPU
@@ -1952,6 +2601,7 @@
           w-mres  (if has-util? (PdeWGPU.mg-restrict-wgsl-ex is-f16?) @"")
           w-mcrs  (if has-util? (PdeWGPU.mg-coarse-wgsl-ex is-f16?) @"")
           w-mpro  (if has-util? (PdeWGPU.mg-prolong-wgsl-ex is-f16?) @"")
+          w-adv   (if has-util? (PdeWGPU.advect-char-wgsl-ex is-f16?) @"")
           cs      (cpde-carp-async-create-pipeline-
                     ctx
                     (String.cstr wgsl-src)
@@ -1962,6 +2612,7 @@
                     (String.cstr &w-mres)
                     (String.cstr &w-mcrs)
                     (String.cstr &w-mpro)
+                    (String.cstr &w-adv)
                     (if has-util? 1 0)
                     bdim pcap nch max-params
                     (if is-f16? 1 0)

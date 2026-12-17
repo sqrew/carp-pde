@@ -182,6 +182,44 @@
               int bd, int nch, int mch, double ox, double oy, double oz, double h, double* out4)"
   "$DECL { cpde_channel_com_c(dir, hdr, sf, fpal, sp, bd, nch, mch, ox, oy, oz, h, out4); }")
 
+(deftemplate cpde-scan-advect-frontier-f32-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) Int Int Int
+       (Ptr Int) Int Int Int Int Int Double Double Double (Ptr Byte)] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, float* sf, int bd, int nch, int wm,
+             int* act, int na, int vxc, int vyc, int vzc, int amask,
+             double h, double dt, double weps, uint8_t* marks)"
+  "$DECL { return cpde_scan_advect_frontier_c(dir, hdr, sf, NULL, bd, nch, wm, act, na, vxc, vyc, vzc, amask, h, dt, weps, marks); }")
+
+(deftemplate cpde-advect-char-f32-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Float)
+       (Ptr Float) (Ptr Float) Int
+       Int Int Int (Ptr Int) Int
+       Int Int Int Int Int
+       Double Double Double Double
+       (Ptr Int) (Ptr Double)] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* hf, float* df,
+                float* fpal, float* samb, int smask,
+                int bd, int nch, int wm, int* act, int na,
+                int vxc, int vyc, int vzc, int amask, int pmode,
+                double h, double dt, double weps, double feps,
+                int* odil, double* opks)"
+  "$DECL { return cpde_advect_char_f32_c(dir, hdr, sf, hf, df, fpal, samb, smask, bd, nch, wm, act, na, vxc, vyc, vzc, amask, pmode, h, dt, weps, feps, odil, opks); }")
+
+(deftemplate cpde-advect-char-f16-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Uint32)
+       (Ptr Float) (Ptr Float) Int
+       Int Int Int (Ptr Int) Int
+       Int Int Int Int Int
+       Double Double Double Double
+       (Ptr Int) (Ptr Double)] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* sh, uint32_t* hh, uint32_t* dh,
+                float* fpal, float* samb, int smask,
+                int bd, int nch, int wm, int* act, int na,
+                int vxc, int vyc, int vzc, int amask, int pmode,
+                double h, double dt, double weps, double feps,
+                int* odil, double* opks)"
+  "$DECL { return cpde_advect_char_f16_c(dir, hdr, sh, hh, dh, fpal, samb, smask, bd, nch, wm, act, na, vxc, vyc, vzc, amask, pmode, h, dt, weps, feps, odil, opks); }")
+
 (deftype PdeGrid [
   pool           RingPool
   blas           PyramidBlas64
@@ -843,7 +881,7 @@
           gen  (+ @(PdeGrid.step-gen g) 1)]
       (do
         (PdeGrid.set-step-gen! g gen)
-        ;; 1. Dilate 18 face+edge frontier neighbors where border `|u| > wake_eps`
+        ;; 1. Dilate 18 face+edge frontier neighbors (`|u| > wake_eps`) + high-CFL downstream advection corridors!
         (for [k 0 na]
           (let [dm27 @(Array.unsafe-nth dil k)]
             (when (not (= dm27 0))
@@ -858,8 +896,29 @@
                     (for [dy -1 2]
                       (for [dx -1 2]
                         (let [bit (+ (* (+ dz 1) 9) (+ (* (+ dy 1) 3) (+ dx 1)))]
-                          (when (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 bit)) 0))
-                            (wake-brick-at! g (+ bx dx) (+ by dy) (+ bz dz) gen)))))))))))
+                          (when (and (not (= bit 13))
+                                     (and (not (= bit 24))
+                                     (and (not (= bit 26))
+                                          (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 bit)) 0)))))
+                            (wake-brick-at! g (+ bx dx) (+ by dy) (+ bz dz) gen))))))
+                  (let [px? (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 27)) 0))
+                        nx? (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 28)) 0))
+                        py? (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 29)) 0))
+                        ny? (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 13)) 0))
+                        pz? (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 24)) 0))
+                        nz? (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 26)) 0))]
+                    (when (or px? (or nx? (or py? (or ny? (or pz? nz?)))))
+                      (let [x0 (if nx? -3 (if (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 12)) 0)) -1 0))
+                            x1 (if px?  4 (if (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 14)) 0))  2 1))
+                            y0 (if ny? -3 (if (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 10)) 0)) -1 0))
+                            y1 (if py?  4 (if (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 16)) 0))  2 1))
+                            z0 (if nz? -3 (if (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 4))  0)) -1 0))
+                            z1 (if pz?  4 (if (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 22)) 0))  2 1))]
+                        (for [dz z0 z1]
+                          (for [dy y0 y1]
+                            (for [dx x0 x1]
+                              (when (or (> (Int.abs dx) 1) (or (> (Int.abs dy) 1) (> (Int.abs dz) 1)))
+                                (wake-brick-at! g (+ bx dx) (+ by dy) (+ bz dz) gen)))))))))))))
         ;; 2. Put quiescent bricks (`peak <= sleep_eps` and not freshly woken) back to sleep / fold / free!
         (for [k 0 na]
           (let [bi @(Array.unsafe-nth act k)
@@ -2242,4 +2301,280 @@
       (do
         (ignore (shift-bricks! g sbx sby sbz))
         (Vector3.init sbx sby sbz))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Unconditional High-CFL Wall-Safe Semi-Lagrangian & Clamped MacCormack (BFECC)
+  ;; Characteristic Backtrace Advection (`CFL >> 1`, `0.0` Cross-Wall Leak!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert an `(Array Int)` of channel indices (e.g. `&[0 3 4 5 6]`) into a channel bitmask
+  (defn channels-to-mask [g chs-arr]
+    (let [nch  @(PdeGrid.n-ch g)
+          mask 0]
+      (do
+        (for [k 0 (Array.length chs-arr)]
+          (let [c @(Array.unsafe-nth chs-arr k)]
+            (when (and (>= c 0) (< c nch))
+              (set! mask (Int.bit-or mask (Int.bit-shift-left 1 c))))))
+        mask)))
+
+  ;; Wake downstream sparse `4x4x4` frontier bricks along active velocity trajectories `+v * dt / h`
+  ;; (clipping against solid obstacles so bricks behind sealed 1-voxel bulkheads stay `0`-slot asleep!).
+  (defn wake-advect-frontier-mask! [g vx-ch vy-ch vz-ch adv-mask dt]
+    (let [blas (PdeGrid.blas g)
+          act  (PyramidBlas64.compact-active-bricks blas)
+          na   (Array.length &act)]
+      (if (or (<= na 0) (<= (Double.abs dt) 0.000000000001))
+        0
+        (let [bd    @(PyramidBlas64.bdim blas)
+              nb    (* (* bd bd) bd)
+              bz-b  (byte-z)
+              marks (Array.replicate nb &bz-b)
+              nch   @(PdeGrid.n-ch g)
+              eff-m (if (= adv-mask 0) (- (Int.bit-shift-left 1 nch) 1) adv-mask)
+              nmrk  (cpde-scan-advect-frontier-f32-c
+                      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                      (cinterop-f32-arr-ptr (src-buf g))
+                      bd nch @(PdeGrid.wall-mode g)
+                      (cinterop-i32-arr-ptr &act) na
+                      vx-ch vy-ch vz-ch eff-m
+                      @(PdeGrid.cell-h g) dt @(PdeGrid.wake-eps g)
+                      (cinterop-u8-arr-ptr &marks))]
+          (if (<= nmrk 0)
+            0
+            (let [gen  (+ @(PdeGrid.step-gen g) 1)
+                  bd2  (* bd bd)
+                  wcnt 0]
+              (do
+                (PdeGrid.set-step-gen! g gen)
+                (for [bi 0 nb]
+                  (when (not (= (Byte.to-int @(Array.unsafe-nth &marks bi)) 0))
+                    (let [bz  (/ bi bd2)
+                          rem (- bi (* bz bd2))
+                          by  (/ rem bd)
+                          bx  (- rem (* by bd))]
+                      (do
+                        (wake-brick-at! g bx by bz gen)
+                        (set! wcnt (+ wcnt 1))))))
+                wcnt)))))))
+
+  (defn wake-advect-frontier! [g vx-ch vy-ch vz-ch dt]
+    (wake-advect-frontier-mask! g vx-ch vy-ch vz-ch 0 dt))
+
+  ;; Unconditionally-Stable 1-Pass RK2 Wall-Safe Semi-Lagrangian Advection (`:f32` or `:storage :f16`!)
+  ;; Returns peak flow speed `max(|v|)`.
+  (defn advect-sl-mask-ex! [g vx-ch vy-ch vz-ch adv-mask dt is-f16?]
+    (let [nch   @(PdeGrid.n-ch g)
+          eff-m (Int.bit-and adv-mask (- (Int.bit-shift-left 1 nch) 1))]
+      (if (or (= eff-m 0) (<= (Double.abs dt) 0.000000000001))
+        0.0
+        (do
+          (ignore (wake-advect-frontier-mask! g vx-ch vy-ch vz-ch eff-m dt))
+          (let [blas (PdeGrid.blas g)
+                act  (PyramidBlas64.compact-active-bricks blas)
+                na   (Array.length &act)]
+            (if (<= na 0)
+              0.0
+              (let [bd    @(PyramidBlas64.bdim blas)
+                    wm    @(PdeGrid.wall-mode g)
+                    h     @(PdeGrid.cell-h g)
+                    weps  @(PdeGrid.wake-eps g)
+                    feps  @(PdeGrid.fold-eps g)
+                    smask @(PdeGrid.solid-ch-mask g)
+                    dil   (Array.replicate na &0)
+                    peaks (Array.replicate na &0.0)
+                    mspd  0.0]
+                (do
+                  (if is-f16?
+                    (do
+                      (pack-to-f16! g)
+                      (set! mspd
+                        (cpde-advect-char-f16-c
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                          (cinterop-u32-arr-ptr (src-f16 g))
+                          (cinterop-u32-arr-ptr (src-f16 g))
+                          (cinterop-u32-arr-ptr (dst-f16 g))
+                          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                          smask bd nch wm
+                          (cinterop-i32-arr-ptr &act) na
+                          vx-ch vy-ch vz-ch eff-m 0
+                          h dt weps feps
+                          (cinterop-i32-arr-ptr &dil)
+                          (cinterop-f64-arr-ptr &peaks)))
+                      (flip-ping! g)
+                      (unpack-from-f16! g))
+                    (do
+                      (set! mspd
+                        (cpde-advect-char-f32-c
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                          (cinterop-f32-arr-ptr (src-buf g))
+                          (cinterop-f32-arr-ptr (src-buf g))
+                          (cinterop-f32-arr-ptr (dst-buf g))
+                          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                          smask bd nch wm
+                          (cinterop-i32-arr-ptr &act) na
+                          vx-ch vy-ch vz-ch eff-m 0
+                          h dt weps feps
+                          (cinterop-i32-arr-ptr &dil)
+                          (cinterop-f64-arr-ptr &peaks)))
+                      (flip-ping! g)))
+                  (apply-lifecycle! g &act &dil &peaks)
+                  mspd))))))))
+
+  (defn advect-sl-mask! [g vx-ch vy-ch vz-ch adv-mask dt]
+    (advect-sl-mask-ex! g vx-ch vy-ch vz-ch adv-mask dt false))
+
+  (defn advect-sl! [g vx-ch vy-ch vz-ch chs-arr dt]
+    (advect-sl-mask-ex! g vx-ch vy-ch vz-ch (channels-to-mask g chs-arr) dt false))
+
+  ;; Unconditionally-Stable 2-Pass Clamped MacCormack (BFECC) Wall-Safe Advection (`:f32` or `:storage :f16`!)
+  ;; Cancels `O(dx^2 / dt)` trilinear blur, clamps strictly to 8-corner departure `[u_min, u_max]` (`0.0` overshoot!),
+  ;; and reverts cleanly to 1st-order Semi-Lagrangian near solid cut-cell boundaries (`0.0` wall ringing / leakage!).
+  (defn advect-maccormack-mask-ex! [g vx-ch vy-ch vz-ch adv-mask dt is-f16?]
+    (let [nch   @(PdeGrid.n-ch g)
+          eff-m (Int.bit-and adv-mask (- (Int.bit-shift-left 1 nch) 1))]
+      (if (or (= eff-m 0) (<= (Double.abs dt) 0.000000000001))
+        0.0
+        (do
+          (ignore (wake-advect-frontier-mask! g vx-ch vy-ch vz-ch eff-m dt))
+          (let [blas (PdeGrid.blas g)
+                act  (PyramidBlas64.compact-active-bricks blas)
+                na   (Array.length &act)]
+            (if (<= na 0)
+              0.0
+              (let [bd    @(PyramidBlas64.bdim blas)
+                    wm    @(PdeGrid.wall-mode g)
+                    h     @(PdeGrid.cell-h g)
+                    weps  @(PdeGrid.wake-eps g)
+                    feps  @(PdeGrid.fold-eps g)
+                    smask @(PdeGrid.solid-ch-mask g)
+                    dil   (Array.replicate na &0)
+                    peaks (Array.replicate na &0.0)
+                    empty-i (the (Array Int) [])
+                    empty-d (the (Array Double) [])
+                    mspd  0.0]
+                (do
+                  (if is-f16?
+                    (let [nh (Array.length (PdeGrid.f16-a g))
+                          uz (u32-z)]
+                      (do
+                        (when (< (Array.length (PdeGrid.f16-c g)) nh)
+                          (PdeGrid.set-f16-c! g (Array.replicate nh &uz)))
+                        (pack-to-f16! g)
+                        ;; Pass 1: Forward RK2 Semi-Lagrangian `src-f16 -> dst-f16` (`U_hat`)
+                        (ignore
+                          (cpde-advect-char-f16-c
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (cinterop-u32-arr-ptr (src-f16 g))
+                            (cinterop-u32-arr-ptr (src-f16 g))
+                            (cinterop-u32-arr-ptr (dst-f16 g))
+                            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                            (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                            smask bd nch wm
+                            (cinterop-i32-arr-ptr &act) na
+                            vx-ch vy-ch vz-ch eff-m 1
+                            h dt weps feps
+                            (cinterop-i32-arr-ptr &empty-i)
+                            (cinterop-f64-arr-ptr &empty-d)))
+                        ;; Pass 2: Reverse RK2 Anti-Diffused Departure Field `(src-f16, dst-f16) -> f16-c` (`U_bar^n`)
+                        (ignore
+                          (cpde-advect-char-f16-c
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (cinterop-u32-arr-ptr (src-f16 g))
+                            (cinterop-u32-arr-ptr (dst-f16 g))
+                            (cinterop-u32-arr-ptr (PdeGrid.f16-c g))
+                            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                            (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                            smask bd nch wm
+                            (cinterop-i32-arr-ptr &act) na
+                            vx-ch vy-ch vz-ch eff-m 2
+                            h dt weps feps
+                            (cinterop-i32-arr-ptr &empty-i)
+                            (cinterop-f64-arr-ptr &empty-d)))
+                        ;; Pass 3: Clamped Forward RK2 Transport `(src-f16, f16-c) -> dst-f16`
+                        (set! mspd
+                          (cpde-advect-char-f16-c
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (cinterop-u32-arr-ptr (src-f16 g))
+                            (cinterop-u32-arr-ptr (PdeGrid.f16-c g))
+                            (cinterop-u32-arr-ptr (dst-f16 g))
+                            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                            (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                            smask bd nch wm
+                            (cinterop-i32-arr-ptr &act) na
+                            vx-ch vy-ch vz-ch eff-m 3
+                            h dt weps feps
+                            (cinterop-i32-arr-ptr &dil)
+                            (cinterop-f64-arr-ptr &peaks)))
+                        (flip-ping! g)
+                        (unpack-from-f16! g)))
+                    (let [nf (Array.length (PdeGrid.buf-a g))]
+                      (do
+                        (when (< (Array.length (PdeGrid.buf-c g)) nf)
+                          (PdeGrid.set-buf-c! g (Array.replicate nf &0.0f)))
+                        ;; Pass 1: Forward RK2 Semi-Lagrangian `src-buf -> dst-buf` (`U_hat`)
+                        (ignore
+                          (cpde-advect-char-f32-c
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (cinterop-f32-arr-ptr (src-buf g))
+                            (cinterop-f32-arr-ptr (src-buf g))
+                            (cinterop-f32-arr-ptr (dst-buf g))
+                            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                            (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                            smask bd nch wm
+                            (cinterop-i32-arr-ptr &act) na
+                            vx-ch vy-ch vz-ch eff-m 1
+                            h dt weps feps
+                            (cinterop-i32-arr-ptr &empty-i)
+                            (cinterop-f64-arr-ptr &empty-d)))
+                        ;; Pass 2: Reverse RK2 Anti-Diffused Departure Field `(src-buf, dst-buf) -> buf-c` (`U_bar^n`)
+                        (ignore
+                          (cpde-advect-char-f32-c
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (cinterop-f32-arr-ptr (src-buf g))
+                            (cinterop-f32-arr-ptr (dst-buf g))
+                            (cinterop-f32-arr-ptr (PdeGrid.buf-c g))
+                            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                            (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                            smask bd nch wm
+                            (cinterop-i32-arr-ptr &act) na
+                            vx-ch vy-ch vz-ch eff-m 2
+                            h dt weps feps
+                            (cinterop-i32-arr-ptr &empty-i)
+                            (cinterop-f64-arr-ptr &empty-d)))
+                        ;; Pass 3: Clamped Forward RK2 Transport `(src-buf, buf-c) -> dst-buf`
+                        (set! mspd
+                          (cpde-advect-char-f32-c
+                            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                            (cinterop-f32-arr-ptr (src-buf g))
+                            (cinterop-f32-arr-ptr (PdeGrid.buf-c g))
+                            (cinterop-f32-arr-ptr (dst-buf g))
+                            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                            (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                            smask bd nch wm
+                            (cinterop-i32-arr-ptr &act) na
+                            vx-ch vy-ch vz-ch eff-m 3
+                            h dt weps feps
+                            (cinterop-i32-arr-ptr &dil)
+                            (cinterop-f64-arr-ptr &peaks)))
+                        (flip-ping! g))))
+                  (apply-lifecycle! g &act &dil &peaks)
+                  mspd))))))))
+
+  (defn advect-maccormack-mask! [g vx-ch vy-ch vz-ch adv-mask dt]
+    (advect-maccormack-mask-ex! g vx-ch vy-ch vz-ch adv-mask dt false))
+
+  (defn advect-maccormack! [g vx-ch vy-ch vz-ch chs-arr dt]
+    (advect-maccormack-mask-ex! g vx-ch vy-ch vz-ch (channels-to-mask g chs-arr) dt false))
 )

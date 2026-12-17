@@ -342,6 +342,35 @@
   (step-pde! 1)
   (project-incompressible-mg! vx vy vz p divscratch 3 3))
 
+(defpde BacktraceSwirlPde
+  [:channels [q s vx vy vz]
+   :params   [src-gain]]
+  (next! q (+ (backtrace q vx vy vz) (* dt src-gain)))
+  (next! s (advect-sl s (* 0.5 vx) (* 0.5 vy) (* 0.5 vz))))
+
+(defpde PureAdvectBasePde
+  [:channels [q vx vy vz]])
+
+(defpipeline PureMacCormackPipe
+  [:channels [q vx vy vz]
+   :solver   PureAdvectBasePde]
+  (advect-maccormack! vx vy vz [q]))
+
+(defpde MacCormackFluidF16Pde
+  [:channels [q vx vy vz p divscratch]
+   :params   [damp]
+   :storage  :f16]
+  (decay! vx damp)
+  (decay! vy damp)
+  (decay! vz damp))
+
+(defpipeline MacCormackFluidF16Pipe
+  [:channels [q vx vy vz p divscratch]
+   :solver   MacCormackFluidF16Pde]
+  (advect-maccormack! vx vy vz [q vx vy vz])
+  (step-pde! 1)
+  (project-incompressible-mg! vx vy vz p divscratch 2 3))
+
 (defn assert-wgsl-compiles [ctx state wgsl label]
   (match (WGPU.create-pipeline ctx wgsl "cs_main")
     (Result.Error e)
@@ -2850,6 +2879,278 @@
                                                          (and (< div-gpu (* 0.35 div0))
                                                               (< (/ (Double.abs (- m1-gpu m0-gpu)) m0-gpu) 0.02)))
                                                     "SmoothSphereFlowPipe async (SSP-RK3 div-muscl + 2-level GPU MG Chorin) collapses divergence & conserves beta-mass in SDF sphere!")))))))))
+
+                      ;; ---------------------------------------------------------------------
+                      ;; 21. Unconditional High-CFL Wall-Safe Semi-Lagrangian & Clamped MacCormack (BFECC):
+                      ;;     - `CFL = 6.5` single-step multi-brick jump across unallocated downstream vacuum bricks!
+                      ;;     - MacCormack peak sharpness > 1st-order Semi-Lagrangian with `0.0` overshoot / undershoot!
+                      ;;     - `CFL = 9.4` oblique jet against a 1-voxel bulkhead (`0.000000` cross-wall leak + free-slip glide!)
+                      ;;     - Inline `(defpde ... (backtrace q vx vy vz))` RK2 vortex swirl (`CFL = 3.6`, CPU <-> RX 580)
+                      ;;     - Single-encoder async `PureMacCormackPipe` & `:storage :f16` `MacCormackFluidF16Pipe` on RX 580!
+                      ;; ---------------------------------------------------------------------
+                      (let [w-bt   (BacktraceSwirlPde.wgsl)
+                            w-advf (PdeWGPU.advect-char-wgsl-ex false)
+                            w-advh (PdeWGPU.advect-char-wgsl-ex true)]
+                        (do
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-bt "Dawn/Tint compiles defpde (backtrace / advect-sl) RK2 WGSL shader"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-advf "Dawn/Tint compiles 6-binding :f32 Semi-Lagrangian & MacCormack WGSL shader"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-advh "Dawn/Tint compiles 6-binding :f16 Semi-Lagrangian & MacCormack WGSL shader"))))
+
+                      ;; 21A. High-CFL (`CFL = 6.5` per step -> `52.0` voxels / `13` bricks in 8 steps across periodic seam!)
+                      ;;      Sparse Frontier Waking, Monotonicity `[0, 1]`, Sharpness & CPU <-> RX 580 Parity!
+                      (let [g-sl     (PdeGrid.new 4 32 512 1.0 0 0.0002 0.00005)
+                            g-mc-cpu (PdeGrid.new 4 32 512 1.0 0 0.0002 0.00005)
+                            g-mc-gpu (PdeGrid.new 4 32 512 1.0 0 0.0002 0.00005)
+                            chs-q    [0]
+                            w-base   (PureAdvectBasePde.wgsl)]
+                        (do
+                          ;; 3D Gaussian pulse (`exp(-0.18 * r^2)`, peak `1.0`) centered at `(6.5, 11.5, 21.5)` (`vx=6, vy=11, vz=21`)
+                          ;; advected by 3D diagonal wind `(6.25, 1.25, -1.25)` (`dt = 1.0 => CFL = 6.50` per step across 3 axes!
+                          ;; After 8 steps (`52` voxels = `13` bricks total travel, wrapping across the `x=32 -> 0` periodic seam!),
+                          ;; center lands dead-on `(24.5, 21.5, 11.5)` = voxel `(24, 21, 11)`!).
+                          (for [vz 4 28]
+                            (for [vy 4 28]
+                              (for [vx 0 32]
+                                (let [dx (- (+ (Double.from-int vx) 0.5) 6.5)
+                                      dy (- (+ (Double.from-int vy) 0.5) 11.5)
+                                      dz (- (+ (Double.from-int vz) 0.5) 21.5)
+                                      r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                                      q0 (if (< r2 25.0) (Double.exp (* -0.18 r2)) 0.0)]
+                                  (do
+                                    (PdeGrid.set-val! &g-sl     1 vx vy vz 6.25)
+                                    (PdeGrid.set-val! &g-mc-cpu 1 vx vy vz 6.25)
+                                    (PdeGrid.set-val! &g-mc-gpu 1 vx vy vz 6.25)
+                                    (PdeGrid.set-val! &g-sl     2 vx vy vz 1.25)
+                                    (PdeGrid.set-val! &g-mc-cpu 2 vx vy vz 1.25)
+                                    (PdeGrid.set-val! &g-mc-gpu 2 vx vy vz 1.25)
+                                    (PdeGrid.set-val! &g-sl     3 vx vy vz -1.25)
+                                    (PdeGrid.set-val! &g-mc-cpu 3 vx vy vz -1.25)
+                                    (PdeGrid.set-val! &g-mc-gpu 3 vx vy vz -1.25)
+                                    (when (> q0 0.0005)
+                                      (do
+                                        (PdeGrid.set-val! &g-sl     0 vx vy vz q0)
+                                        (PdeGrid.set-val! &g-mc-cpu 0 vx vy vz q0)
+                                        (PdeGrid.set-val! &g-mc-gpu 0 vx vy vz q0))))))))
+                          (let [m0 (PdeGrid.sum-channel &g-mc-cpu 0)]
+                            (do
+                              (for [st 0 8]
+                                (do
+                                  (ignore (PdeGrid.advect-sl! &g-sl 1 2 3 &chs-q 1.0))
+                                  (ignore (PdeGrid.advect-maccormack! &g-mc-cpu 1 2 3 &chs-q 1.0))))
+                              (match (PdeGpuSession.create ctx3 &w-base &g-mc-gpu 1 false)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create RX 580 PdeGpuSession for CFL=6.5 MacCormack test"))
+                                (Result.Success mcsess)
+                                  (do
+                                    (PdeGpuSession.upload-fields! ctx3 &mcsess &g-mc-gpu)
+                                    (for [st 0 8]
+                                      (ignore (PdeGpuSession.advect-maccormack-chs-resident! ctx3 &mcsess &g-mc-gpu 1 2 3 &chs-q 1.0)))
+                                    (PdeGpuSession.download-fields! ctx3 &mcsess &g-mc-gpu)
+                                    (PdeGpuSession.destroy! &mcsess)
+                                    (let [pk-sl    (PdeGrid.max-in-box &g-sl     0 0 31 0 31 0 31 false)
+                                          pk-mc-c  (PdeGrid.max-in-box &g-mc-cpu 0 0 31 0 31 0 31 false)
+                                          pk-mc-g  (PdeGrid.max-in-box &g-mc-gpu 0 0 31 0 31 0 31 false)
+                                          m1-g     (PdeGrid.sum-channel &g-mc-gpu 0)
+                                          at-dst   (PdeGrid.get-val &g-mc-gpu 0 24 21 11)
+                                          min-g    0.0
+                                          max-diff 0.0]
+                                      (do
+                                        (for [vz 4 28]
+                                          (for [vy 4 28]
+                                            (for [vx 0 32]
+                                              (let [vc (PdeGrid.get-val &g-mc-cpu 0 vx vy vz)
+                                                    vg (PdeGrid.get-val &g-mc-gpu 0 vx vy vz)
+                                                    df (Double.abs (- vc vg))]
+                                                (do
+                                                  (when (< vg min-g) (set! min-g vg))
+                                                  (when (> df max-diff) (set! max-diff df)))))))
+                                        (set! state (Test.assert-true &state
+                                                      (and (> at-dst 0.70)
+                                                           (and (> pk-mc-c (+ pk-sl 0.25))
+                                                           (and (<= pk-mc-g 1.000001)
+                                                           (and (>= min-g -0.000001)
+                                                           (and (< (/ (Double.abs (- m1-g m0)) m0) 0.025)
+                                                                (< max-diff 0.0005))))))
+                                                      "CFL=6.5 3D diagonal Clamped MacCormack jumps 52 voxels in 8 steps, beats SL peak >0.25, has 0.0 overshoot/undershoot, & matches CPU on RX 580!"))))))))))
+
+                      ;; 21B. Thin 1-Voxel Bulkhead Impermeability at `CFL = 9.4` + Free-Slip Tangential Wall Gliding
+                      ;;      (Right chamber actively backtraces `-v * dt = (-8.5, -4.0)` DIRECTLY at the 1-voxel bulkhead -> `0.000000` tunneling!)
+                      (let [bw-cpu (PdeGrid.new 4 32 512 1.0 1 0.0002 0.00005)
+                            bw-gpu (PdeGrid.new 4 32 512 1.0 1 0.0002 0.00005)
+                            chs-q  [0]]
+                        (do
+                          ;; 1-voxel-thick solid bulkhead across `vx == 16`!
+                          (PdeGrid.fill-solid-box! &bw-cpu 16 16 0 31 0 31 1)
+                          (PdeGrid.fill-solid-box! &bw-gpu 16 16 0 31 0 31 1)
+                          ;; Populate BOTH chambers with fast flow:
+                          ;;   - Right chamber (`vx >= 17`): `vx = +8.5, vy = +4.0` (`CFL = 9.39`!) so backtrace rays fire `(-8.5, -4.0)`
+                          ;;     straight into the 1-voxel bulkhead at `vx == 16` trying to suck `q = 500` out of the left chamber!
+                          ;;   - Left chamber (`vx <= 15`): `vx = -3.5, vy = +6.0` (`CFL = 6.95`!) with `q = 500` hugging the wall at
+                          ;;     `vx in [12..15], vy in [7..12]`, so destination cells `(13..15, 13..17)` backtrace `(+3.5, -6.0)` into
+                          ;;     the wall and MUST glide tangentially along `-Y` down the wall face to transport `q` upward!
+                          (for [vz 12 20]
+                            (for [vy 6 24]
+                              (for [vx 6 26]
+                                (when (not (= vx 16))
+                                  (let [left? (< vx 16)
+                                        ux0   (if left? -3.5 8.5)
+                                        uy0   (if left?  6.0 4.0)
+                                        hot?  (and left? (and (>= vx 11) (and (<= vx 15) (and (>= vy 7) (and (<= vy 12) (and (>= vz 14) (<= vz 17)))))))]
+                                    (do
+                                      (PdeGrid.set-val! &bw-cpu 1 vx vy vz ux0)
+                                      (PdeGrid.set-val! &bw-gpu 1 vx vy vz ux0)
+                                      (PdeGrid.set-val! &bw-cpu 2 vx vy vz uy0)
+                                      (PdeGrid.set-val! &bw-gpu 2 vx vy vz uy0)
+                                      (when hot?
+                                        (do
+                                          (PdeGrid.set-val! &bw-cpu 0 vx vy vz 500.0)
+                                          (PdeGrid.set-val! &bw-gpu 0 vx vy vz 500.0)))))))))
+                          (ignore (PdeGrid.advect-maccormack! &bw-cpu 1 2 3 &chs-q 1.0))
+                          (match (PureMacCormackPipe.create-async-session ctx3 &bw-gpu 1 true)
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create PureMacCormackPipe single-encoder async session (0 step-pde! stages) on RX 580"))
+                            (Result.Success pmsess)
+                              (let [epar (the (Array Double) [])
+                                    na-s (PureMacCormackPipe.submit-async! ctx3 pmsess &bw-gpu &epar 1.0 true 1)
+                                    sp   0]
+                                (do
+                                  (when (> na-s 0)
+                                    (do
+                                      (while (and (not (PureMacCormackPipe.async-ready? pmsess)) (< sp 100000))
+                                        (do
+                                          (PdeAsyncSession.poll! ctx3)
+                                          (set! sp (+ sp 1))))
+                                      (ignore (PureMacCormackPipe.harvest-async! pmsess &bw-gpu 1))))
+                                  (PureMacCormackPipe.destroy-async! ctx3 pmsess)
+                                  (let [leak-cpu  (PdeGrid.max-in-box &bw-cpu 0 17 31 0 31 0 31 true)
+                                        leak-gpu  (PdeGrid.max-in-box &bw-gpu 0 17 31 0 31 0 31 true)
+                                        glide-cpu (PdeGrid.max-in-box &bw-cpu 0 11 15 14 19 14 17 false)
+                                        glide-gpu (PdeGrid.max-in-box &bw-gpu 0 11 15 14 19 14 17 false)
+                                        pk-wall-g (PdeGrid.max-in-box &bw-gpu 0 0 15 0 31 0 31 false)]
+                                    (set! state (Test.assert-true &state
+                                                  (and (= 0.0 leak-cpu)
+                                                       (and (= 0.0 leak-gpu)
+                                                       (and (> glide-cpu 350.0)
+                                                       (and (> glide-gpu 350.0)
+                                                            (<= pk-wall-g 500.001)))))
+                                                  "CFL=9.4 backtrace against 1-voxel bulkhead has 0.000000 cross-wall leak, glides tangentially along +Y, & has 0.0 boundary ringing on CPU & RX 580!"))))))))
+
+                      ;; 21C. Inline `(defpde ... (backtrace q vx vy vz) (advect-sl s ...))` RK2 Vortex Swirl (`CFL = 3.6`)
+                      ;;      & `:storage :f16` `MacCormackFluidF16Pipe` (`advect-maccormack!` + GPU MG Chorin) on RX 580!
+                      (let [sw-cpu (PdeGrid.new 5 32 512 1.0 1 0.0002 0.00005)
+                            sw-gpu (PdeGrid.new 5 32 512 1.0 1 0.0002 0.00005)
+                            sw-par [0.0]
+                            w-sw   (BacktraceSwirlPde.wgsl)]
+                        (do
+                          (for [vz 12 20]
+                            (for [vy 6 26]
+                              (for [vx 6 26]
+                                (let [rx (- (+ (Double.from-int vx) 0.5) 16.0)
+                                      ry (- (+ (Double.from-int vy) 0.5) 16.0)
+                                      rz (- (+ (Double.from-int vz) 0.5) 16.0)
+                                      vx0 (* -0.45 ry)
+                                      vy0 (*  0.45 rx)
+                                      dx (- rx 6.0)
+                                      r2 (+ (* dx dx) (+ (* ry ry) (* rz rz)))
+                                      q0 (if (< r2 6.5) (Double.exp (* -0.45 r2)) 0.0)]
+                                  (do
+                                    (PdeGrid.set-val! &sw-cpu 2 vx vy vz vx0)
+                                    (PdeGrid.set-val! &sw-gpu 2 vx vy vz vx0)
+                                    (PdeGrid.set-val! &sw-cpu 3 vx vy vz vy0)
+                                    (PdeGrid.set-val! &sw-gpu 3 vx vy vz vy0)
+                                    (when (> q0 0.001)
+                                      (do
+                                        (PdeGrid.set-val! &sw-cpu 0 vx vy vz q0)
+                                        (PdeGrid.set-val! &sw-gpu 0 vx vy vz q0)
+                                        (PdeGrid.set-val! &sw-cpu 1 vx vy vz q0)
+                                        (PdeGrid.set-val! &sw-gpu 1 vx vy vz q0))))))))
+                          ;; `dt = 0.85` at `|v|_max = 4.5` => `CFL = 3.825` in a single `defpde` step!
+                          (BacktraceSwirlPde.step-cpu! &sw-cpu &sw-par 0.85 2)
+                          (match (PdeGpuSession.create ctx3 &w-sw &sw-gpu 1 false)
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create BacktraceSwirlPde PdeGpuSession on RX 580"))
+                            (Result.Success swsess)
+                              (do
+                                (PdeGpuSession.upload-fields! ctx3 &swsess &sw-gpu)
+                                (PdeGpuSession.step-resident-adaptive! ctx3 &swsess &sw-gpu &sw-par 0.85 2)
+                                (PdeGpuSession.download-fields! ctx3 &swsess &sw-gpu)
+                                (PdeGpuSession.destroy! &swsess)
+                                (let [com-q (PdeGrid.center-of-mass &sw-gpu 0)
+                                      com-s (PdeGrid.center-of-mass &sw-gpu 1)
+                                      mdiff 0.0]
+                                  (do
+                                    (for [vz 11 21]
+                                      (for [vy 6 26]
+                                        (for [vx 6 26]
+                                          (let [d0 (Double.abs (- (PdeGrid.get-val &sw-cpu 0 vx vy vz) (PdeGrid.get-val &sw-gpu 0 vx vy vz)))
+                                                d1 (Double.abs (- (PdeGrid.get-val &sw-cpu 1 vx vy vz) (PdeGrid.get-val &sw-gpu 1 vx vy vz)))]
+                                            (do
+                                              (when (> d0 mdiff) (set! mdiff d0))
+                                              (when (> d1 mdiff) (set! mdiff d1)))))))
+                                    (set! state (Test.assert-true &state
+                                                  (and (> @(Vector3.y &com-q) 19.2)
+                                                       (and (> @(Vector3.y &com-q) (+ @(Vector3.y &com-s) 1.2))
+                                                            (< mdiff 0.0005)))
+                                                  "defpde (backtrace / advect-sl) steps curved RK2 vortex at CFL=3.8 with <5e-4 CPU <-> RX 580 parity!"))))))))
+
+                      (let [mf-cpu (PdeGrid.new 6 32 512 0.5 1 0.0005 0.0001)
+                            mf-gpu (PdeGrid.new 6 32 512 0.5 1 0.0005 0.0001)
+                            mf-par [0.02]
+                            sc-ctr (Vector3.init 8.0 8.0 8.0)]
+                        (do
+                          (PdeGrid.fill-sdf-sphere! &mf-cpu &sc-ctr 5.5 true 1)
+                          (PdeGrid.fill-sdf-sphere! &mf-gpu &sc-ctr 5.5 true 1)
+                          (PdeGrid.wake-box! &mf-cpu 3 28 3 28 3 28)
+                          (PdeGrid.wake-box! &mf-gpu 3 28 3 28 3 28)
+                          (for [vz 5 27]
+                            (for [vy 5 27]
+                              (for [vx 5 27]
+                                (when (not (PdeCoupling.voxel-solid? &mf-cpu vx vy vz))
+                                  (let [wx (* (+ (Double.from-int vx) 0.5) 0.5)
+                                        wy (* (+ (Double.from-int vy) 0.5) 0.5)
+                                        wz (* (+ (Double.from-int vz) 0.5) 0.5)
+                                        rx (- wx 8.0) ry (- wy 8.0) rz (- wz 8.0)
+                                        dx (- wx 6.2)
+                                        r2 (+ (* dx dx) (+ (* ry ry) (* rz rz)))
+                                        q0 (if (< r2 2.2) (Double.exp (* -0.9 r2)) 0.0)
+                                        ux (* -1.8 ry)
+                                        uy (*  1.8 rx)]
+                                    (do
+                                      (PdeGrid.set-val! &mf-cpu 0 vx vy vz q0)
+                                      (PdeGrid.set-val! &mf-gpu 0 vx vy vz q0)
+                                      (PdeGrid.set-val! &mf-cpu 1 vx vy vz ux)
+                                      (PdeGrid.set-val! &mf-gpu 1 vx vy vz ux)
+                                      (PdeGrid.set-val! &mf-cpu 2 vx vy vz uy)
+                                      (PdeGrid.set-val! &mf-gpu 2 vx vy vz uy)))))))
+                          ;; `|u| ~ 8.0`, `cell_h = 0.5`, `dt = 0.25` => `CFL ~ 4.0` inside sealed smooth SDF sphere in `:storage :f16`!
+                          (MacCormackFluidF16Pipe.step-cpu! &mf-cpu &mf-par 0.25)
+                          (MacCormackFluidF16Pipe.step-cpu! &mf-cpu &mf-par 0.25)
+                          (match (MacCormackFluidF16Pipe.create-async-session ctx3 &mf-gpu 1 true)
+                            (Result.Error _)
+                              (set! state (Test.assert-true &state false "Create :storage :f16 MacCormackFluidF16Pipe async session on RX 580"))
+                            (Result.Success mfsess)
+                              (do
+                                (for [ep 1 3]
+                                  (let [na-s (MacCormackFluidF16Pipe.submit-async! ctx3 mfsess &mf-gpu &mf-par 0.25 (= ep 1) ep)
+                                        sp   0]
+                                    (when (> na-s 0)
+                                      (do
+                                        (while (and (not (MacCormackFluidF16Pipe.async-ready? mfsess)) (< sp 100000))
+                                          (do
+                                            (PdeAsyncSession.poll! ctx3)
+                                            (set! sp (+ sp 1))))
+                                        (ignore (MacCormackFluidF16Pipe.harvest-async! mfsess &mf-gpu ep))))))
+                                (MacCormackFluidF16Pipe.destroy-async! ctx3 mfsess)
+                                (let [ext-lk (PdeGrid.get-val &mf-gpu 0 1 16 16)
+                                      com-c  (PdeGrid.center-of-mass &mf-cpu 0)
+                                      com-g  (PdeGrid.center-of-mass &mf-gpu 0)
+                                      pk-g   (PdeGrid.max-in-box &mf-gpu 0 4 27 4 27 4 27 false)]
+                                  (set! state (Test.assert-true &state
+                                                (and (= 0.0 ext-lk)
+                                                     (and (> pk-g 0.35)
+                                                     (and (<= pk-g 1.005)
+                                                          (< (Double.abs (- @(Vector3.y &com-c) @(Vector3.y &com-g))) 0.15))))
+                                                ":storage :f16 MacCormackFluidF16Pipe single-encoder async (CFL=4.0 MacCormack + GPU MG Chorin) matches CPU in SDF sphere on RX 580!")))))))
 
                       (WGPU.free-context ctx3))))))))
 

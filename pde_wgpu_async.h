@@ -972,13 +972,16 @@ static int cpde_async_session_harvest(
 
 #define CPDE_UTIL_CFG_FLOATS 1572u
 #define CPDE_MAX_UCFG        24
+#define CPDE_MAX_ACFG        12
 #define CPDE_MAX_PIPE_OPS    16
 
 enum {
-    CPDE_OP_STEP_PDE        = 1,
-    CPDE_OP_HELMHOLTZ_MG    = 2,
-    CPDE_OP_DIFFUSE_IMEX_MG = 3,
-    CPDE_OP_CHORIN_MG       = 4
+    CPDE_OP_STEP_PDE          = 1,
+    CPDE_OP_HELMHOLTZ_MG      = 2,
+    CPDE_OP_DIFFUSE_IMEX_MG   = 3,
+    CPDE_OP_CHORIN_MG         = 4,
+    CPDE_OP_ADVECT_SL         = 5,
+    CPDE_OP_ADVECT_MACCORMACK = 6
 };
 
 typedef struct CpdePipeOp {
@@ -1094,6 +1097,17 @@ typedef struct CpdeAsyncUtil {
     WGPUBuffer          b_ucfg[CPDE_MAX_UCFG];
     WGPUBindGroup       ubg_ab[CPDE_MAX_UCFG];
     WGPUBindGroup       ubg_ba[CPDE_MAX_UCFG];
+    WGPUBindGroupLayout adv_bgl;
+    WGPUPipelineLayout  adv_pl;
+    WGPUComputePipeline p_adv;
+    WGPUBuffer          b_mc_hat;
+    WGPUBuffer          b_acfg[CPDE_MAX_ACFG];
+    WGPUBindGroup       abg_sl_ab[CPDE_MAX_ACFG];
+    WGPUBindGroup       abg_sl_ba[CPDE_MAX_ACFG];
+    WGPUBindGroup       abg_mc1_ac[CPDE_MAX_ACFG];
+    WGPUBindGroup       abg_mc1_bc[CPDE_MAX_ACFG];
+    WGPUBindGroup       abg_mc2_acb[CPDE_MAX_ACFG];
+    WGPUBindGroup       abg_mc2_bca[CPDE_MAX_ACFG];
     WGPUBindGroupLayout mscan_bgl;
     WGPUPipelineLayout  mscan_pl;
     WGPUComputePipeline p_mscan;
@@ -1122,6 +1136,19 @@ static void cpde_async_util_destroy(CpdeAsyncUtil* u) {
     if (u->p_mscan)     wgpuComputePipelineRelease(u->p_mscan);
     if (u->mscan_pl)    wgpuPipelineLayoutRelease(u->mscan_pl);
     if (u->mscan_bgl)   wgpuBindGroupLayoutRelease(u->mscan_bgl);
+    for (int k = 0; k < CPDE_MAX_ACFG; k++) {
+        if (u->abg_mc2_bca[k]) wgpuBindGroupRelease(u->abg_mc2_bca[k]);
+        if (u->abg_mc2_acb[k]) wgpuBindGroupRelease(u->abg_mc2_acb[k]);
+        if (u->abg_mc1_bc[k])  wgpuBindGroupRelease(u->abg_mc1_bc[k]);
+        if (u->abg_mc1_ac[k])  wgpuBindGroupRelease(u->abg_mc1_ac[k]);
+        if (u->abg_sl_ba[k])   wgpuBindGroupRelease(u->abg_sl_ba[k]);
+        if (u->abg_sl_ab[k])   wgpuBindGroupRelease(u->abg_sl_ab[k]);
+        if (u->b_acfg[k])      wgpuBufferRelease(u->b_acfg[k]);
+    }
+    if (u->b_mc_hat) wgpuBufferRelease(u->b_mc_hat);
+    if (u->p_adv)    wgpuComputePipelineRelease(u->p_adv);
+    if (u->adv_pl)   wgpuPipelineLayoutRelease(u->adv_pl);
+    if (u->adv_bgl)  wgpuBindGroupLayoutRelease(u->adv_bgl);
     for (int k = 0; k < CPDE_MAX_UCFG; k++) {
         if (u->ubg_ba[k]) wgpuBindGroupRelease(u->ubg_ba[k]);
         if (u->ubg_ab[k]) wgpuBindGroupRelease(u->ubg_ab[k]);
@@ -1149,7 +1176,8 @@ static int cpde_async_util_init(
     const char* cproj_wgsl,
     const char* mres_wgsl,
     const char* mcrs_wgsl,
-    const char* mpro_wgsl
+    const char* mpro_wgsl,
+    const char* adv_wgsl
 ) {
     if (!u || !dev || !s || !ellip_wgsl || !cdiv_wgsl || !cproj_wgsl ||
         !mres_wgsl || !mcrs_wgsl || !mpro_wgsl) return 0;
@@ -1245,6 +1273,76 @@ static int cpde_async_util_init(
     if (!u->mbg_a || !u->mbg_b) {
         cpde_async_util_destroy(u);
         return 0;
+    }
+
+    if (adv_wgsl && adv_wgsl[0] != '\0') {
+        WGPUBindGroupLayoutEntry ae[6];
+        memset(ae, 0, sizeof(ae));
+        ae[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        ae[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        ae[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        ae[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        ae[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        ae[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        WGPUBindGroupLayoutDescriptor abgld = { .entryCount = 6, .entries = ae };
+        u->adv_bgl = wgpuDeviceCreateBindGroupLayout(dev, &abgld);
+        if (!u->adv_bgl) { cpde_async_util_destroy(u); return 0; }
+
+        WGPUPipelineLayoutDescriptor apld = { .bindGroupLayoutCount = 1, .bindGroupLayouts = &u->adv_bgl };
+        u->adv_pl = wgpuDeviceCreatePipelineLayout(dev, &apld);
+        u->p_adv  = u->adv_pl ? cpde_compile_pipe(dev, u->adv_pl, adv_wgsl, "cs_main") : NULL;
+        if (!u->adv_pl || !u->p_adv) { cpde_async_util_destroy(u); return 0; }
+
+        WGPUBuffer hat_buf = s->b_pc;
+        if (!hat_buf) {
+            u->b_mc_hat = cpde_make_buf(dev, (uint64_t)s->field_words * 4ull,
+                                        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc);
+            if (!u->b_mc_hat) { cpde_async_util_destroy(u); return 0; }
+            hat_buf = u->b_mc_hat;
+        }
+
+        for (int k = 0; k < CPDE_MAX_ACFG; k++) {
+            u->b_acfg[k] = cpde_make_buf(dev, (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull,
+                                         WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+            if (!u->b_acfg[k]) { cpde_async_util_destroy(u); return 0; }
+
+            WGPUBindGroupEntry abe[6];
+            memset(abe, 0, sizeof(abe));
+            abe[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = u->b_acfg[k], .offset = 0, .size = WGPU_WHOLE_SIZE };
+            abe[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = s->b_nav,     .offset = 0, .size = WGPU_WHOLE_SIZE };
+            abe[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = s->b_meta,    .offset = 0, .size = WGPU_WHOLE_SIZE };
+            WGPUBindGroupDescriptor abgd = { .layout = u->adv_bgl, .entryCount = 6, .entries = abe };
+
+            /* 1-Pass Semi-Lagrangian: A -> B and B -> A */
+            abe[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = s->b_pa, .offset = 0, .size = WGPU_WHOLE_SIZE };
+            abe[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = s->b_pa, .offset = 0, .size = WGPU_WHOLE_SIZE };
+            abe[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = s->b_pb, .offset = 0, .size = WGPU_WHOLE_SIZE };
+            u->abg_sl_ab[k] = wgpuDeviceCreateBindGroup(dev, &abgd);
+
+            abe[2].buffer = s->b_pb; abe[3].buffer = s->b_pb; abe[4].buffer = s->b_pa;
+            u->abg_sl_ba[k] = wgpuDeviceCreateBindGroup(dev, &abgd);
+
+            /* BFECC/MacCormack Pass 2: (A, B) -> hat and (B, A) -> hat */
+            abe[2].buffer = s->b_pa; abe[3].buffer = s->b_pb; abe[4].buffer = hat_buf;
+            u->abg_mc1_ac[k] = wgpuDeviceCreateBindGroup(dev, &abgd);
+
+            abe[2].buffer = s->b_pb; abe[3].buffer = s->b_pa; abe[4].buffer = hat_buf;
+            u->abg_mc1_bc[k] = wgpuDeviceCreateBindGroup(dev, &abgd);
+
+            /* BFECC/MacCormack Pass 3: (A, hat) -> B and (B, hat) -> A */
+            abe[2].buffer = s->b_pa; abe[3].buffer = hat_buf; abe[4].buffer = s->b_pb;
+            u->abg_mc2_acb[k] = wgpuDeviceCreateBindGroup(dev, &abgd);
+
+            abe[2].buffer = s->b_pb; abe[3].buffer = hat_buf; abe[4].buffer = s->b_pa;
+            u->abg_mc2_bca[k] = wgpuDeviceCreateBindGroup(dev, &abgd);
+
+            if (!u->abg_sl_ab[k] || !u->abg_sl_ba[k] ||
+                !u->abg_mc1_ac[k] || !u->abg_mc1_bc[k] ||
+                !u->abg_mc2_acb[k] || !u->abg_mc2_bca[k]) {
+                cpde_async_util_destroy(u);
+                return 0;
+            }
+        }
     }
 
     u->ready = 1;
@@ -1407,6 +1505,7 @@ static CpdeCarpAsyncSess* cpde_carp_async_create_pipeline(
     const char* mres_wgsl,
     const char* mcrs_wgsl,
     const char* mpro_wgsl,
+    const char* adv_wgsl,
     int has_util,
     int bdim,
     int pcap,
@@ -1422,7 +1521,7 @@ static CpdeCarpAsyncSess* cpde_carp_async_create_pipeline(
     if (has_util) {
         if (!cpde_async_util_init(&cs->util, ctx->device, &cs->sess,
                                   ellip_wgsl, cdiv_wgsl, cproj_wgsl,
-                                  mres_wgsl, mcrs_wgsl, mpro_wgsl)) {
+                                  mres_wgsl, mcrs_wgsl, mpro_wgsl, adv_wgsl)) {
             cpde_carp_async_destroy(ctx, cs);
             return NULL;
         }
@@ -1563,11 +1662,15 @@ static int cpde_carp_async_submit_pipeline(
     }
 
     int has_pde        = 0;
+    int has_adv        = 0;
     int util_after_pde = 0;
     uint32_t scan_mask = (s->n_ch >= 31u) ? 0x7FFFFFFFu : ((1u << s->n_ch) - 1u);
     int ucfg_used      = 0;
+    int acfg_used      = 0;
     int op_slot[CPDE_MAX_PIPE_OPS];
+    int adv_slot[CPDE_MAX_PIPE_OPS];
     memset(op_slot, 0, sizeof(op_slot));
+    memset(adv_slot, 0, sizeof(adv_slot));
 
     for (int i = 0; i < u->n_ops; i++) {
         const CpdePipeOp* op = &u->ops[i];
@@ -1576,6 +1679,34 @@ static int cpde_carp_async_submit_pipeline(
                 has_pde        = 1;
                 util_after_pde = 0;
             }
+        } else if (op->kind == CPDE_OP_ADVECT_SL) {
+            if (!u->ready || !u->p_adv || acfg_used + 1 > CPDE_MAX_ACFG) return 0;
+            double merge_m = (has_pde || has_adv) ? 1.0 : 0.0;
+            has_adv        = 1;
+            util_after_pde = 0;
+            adv_slot[i]    = acfg_used;
+            cpde_pack_util_cfg_c(u->ucfg_scratch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na, (int)s->pcap,
+                                 (double)s->n_ch, (double)op->i0, (double)op->i1, (double)op->i2,
+                                 (double)op->i3, 0.0, merge_m, 0.0, -1.0f,
+                                 mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
+            wgpuQueueWriteBuffer(queue, u->b_acfg[acfg_used], 0ull, u->ucfg_scratch,
+                                 (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull);
+            acfg_used += 1;
+        } else if (op->kind == CPDE_OP_ADVECT_MACCORMACK) {
+            if (!u->ready || !u->p_adv || acfg_used + 3 > CPDE_MAX_ACFG) return 0;
+            double merge_m = (has_pde || has_adv) ? 1.0 : 0.0;
+            has_adv        = 1;
+            util_after_pde = 0;
+            adv_slot[i]    = acfg_used;
+            for (int pm = 1; pm <= 3; pm++) {
+                cpde_pack_util_cfg_c(u->ucfg_scratch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na, (int)s->pcap,
+                                     (double)s->n_ch, (double)op->i0, (double)op->i1, (double)op->i2,
+                                     (double)op->i3, (double)pm, (pm == 3) ? merge_m : 0.0, 0.0, -1.0f,
+                                     mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
+                wgpuQueueWriteBuffer(queue, u->b_acfg[acfg_used + (pm - 1)], 0ull, u->ucfg_scratch,
+                                     (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull);
+            }
+            acfg_used += 3;
         } else if (op->kind == CPDE_OP_HELMHOLTZ_MG) {
             if (!u->ready || ucfg_used + 3 > CPDE_MAX_UCFG) return 0;
             util_after_pde = 1;
@@ -1649,7 +1780,8 @@ static int cpde_carp_async_submit_pipeline(
         }
     }
 
-    if (has_pde && util_after_pde && u->p_mscan && u->b_mscan_uni) {
+    int has_life = (has_pde || has_adv);
+    if (has_life && util_after_pde && u->p_mscan && u->b_mscan_uni) {
         CpdeMetaScanUni ms = {
             .n_active = (uint32_t)na,
             .act_off  = s->ndir + s->pcap * CPDE_NAV_SLOT_WORDS,
@@ -1675,9 +1807,24 @@ static int cpde_carp_async_submit_pipeline(
     uint32_t una = (uint32_t)na;
     for (int i = 0; i < u->n_ops; i++) {
         const CpdePipeOp* op = &u->ops[i];
-        int sl = op_slot[i];
+        int sl  = op_slot[i];
+        int asl = adv_slot[i];
         if (op->kind == CPDE_OP_STEP_PDE) {
             cpde_async_encode_pde_steps(s, cpass, una, op->i0 > 1 ? op->i0 : 1);
+        } else if (op->kind == CPDE_OP_ADVECT_SL) {
+            wgpuComputePassEncoderSetPipeline(cpass, u->p_adv);
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, (s->gpu_ping == 0) ? u->abg_sl_ab[asl] : u->abg_sl_ba[asl], 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, una, 1u, 1u);
+            s->gpu_ping ^= 1;
+        } else if (op->kind == CPDE_OP_ADVECT_MACCORMACK) {
+            wgpuComputePassEncoderSetPipeline(cpass, u->p_adv);
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, (s->gpu_ping == 0) ? u->abg_sl_ab[asl] : u->abg_sl_ba[asl], 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, una, 1u, 1u);
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, (s->gpu_ping == 0) ? u->abg_mc1_ac[asl + 1] : u->abg_mc1_bc[asl + 1], 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, una, 1u, 1u);
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, (s->gpu_ping == 0) ? u->abg_mc2_acb[asl + 2] : u->abg_mc2_bca[asl + 2], 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, una, 1u, 1u);
+            s->gpu_ping ^= 1;
         } else if (op->kind == CPDE_OP_HELMHOLTZ_MG) {
             cpde_async_encode_mg_vcycles(s, u, cpass, una, sl + 0, sl + 1, sl + 2, op->i4, op->i5);
         } else if (op->kind == CPDE_OP_DIFFUSE_IMEX_MG) {
@@ -1705,7 +1852,7 @@ static int cpde_carp_async_submit_pipeline(
         }
     }
 
-    if (has_pde && util_after_pde && u->p_mscan) {
+    if (has_life && util_after_pde && u->p_mscan) {
         WGPUBindGroup mbg = (s->gpu_ping != 0) ? u->mbg_b : u->mbg_a;
         wgpuComputePassEncoderSetPipeline(cpass, u->p_mscan);
         wgpuComputePassEncoderSetBindGroup(cpass, 0, mbg, 0, NULL);
@@ -1724,7 +1871,7 @@ static int cpde_carp_async_submit_pipeline(
 
     s->queued_steps         = 1;
     s->queued_na            = na;
-    s->queued_has_lifecycle = has_pde;
+    s->queued_has_lifecycle = has_life;
     cpde_async_session_encode_copies(s, enc);
 
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
