@@ -40,15 +40,15 @@
   "$DECL { return cpde_is_voxel_solid_global(dir, hdr, bd, wm, vx, vy, vz); }")
 
 (deftemplate cpde-wall-wrench-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte)
        Int Int Int Int Int Double Double
        Int Int Int Int Int Int
        Double Double Double (Ptr Double)] ())
-  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* fpal,
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, float* fpal, uint8_t* sp,
               int bd, int nch, int wm, int pch, int tch, double rg, double h,
               int x0, int x1, int y0, int y1, int z0, int z1,
               double cx, double cy, double cz, double* out6)"
-  "$DECL { cpde_integrate_wall_wrench_ex(dir, hdr, sf, fpal, bd, nch, wm, pch, tch, rg, h, x0, x1, y0, y1, z0, z1, cx, cy, cz, out6); }")
+  "$DECL { cpde_integrate_wall_wrench_ex(dir, hdr, sf, fpal, sp, bd, nch, wm, pch, tch, rg, h, x0, x1, y0, y1, z0, z1, cx, cy, cz, out6); }")
 
 (deftemplate cpde-scan-ruptures-lut-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Float)
@@ -105,6 +105,7 @@
           (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
           (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
           (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+          (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
           @(PyramidBlas64.bdim blas)
           @(PdeGrid.n-ch g)
           @(PdeGrid.wall-mode g)
@@ -274,6 +275,7 @@
           blas (PdeGrid.blas g)
           phdr (PyramidBlas64.headers blas)
           mp   (PdeGrid.mat-pool g)
+          sp   (PdeGrid.sdf-pool g)
           nch  @(PdeGrid.n-ch g)
           ba   (PdeGrid.buf-a g)
           bb   (PdeGrid.buf-b g)
@@ -345,24 +347,29 @@
                           (do
                             (PdeGrid.zero-slot! g pid)
                             (for [bit 0 64]
-                              (let [occ? (cblas-bit? volo vohi bit)
-                                    raw  (if occ? (RingPool.read-word vox-pool vpid bit) uz)
-                                    mat  (if occ? (Int.bit-and (cinterop-u2i raw) 255) 0)
-                                    sq   (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 8) 255) 255)
-                                    tq   (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 16) 127) 0)
-                                    dq   (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 23) 31) 0)
-                                    in-s (and occ? (<= sq 128))
-                                    sol? (if solid-as-wall? in-s (not in-s))
-                                    mtag (if (if solid-as-wall? in-s occ?) mat 0)
-                                    tk   (cinterop-d2f (if (= tq 0) 295.0 (+ 300.0 (* 20.0 (Double.from-int tq)))))
-                                    sdf  (cinterop-d2f (if occ? (* (- (Double.from-int sq) 128.0) 0.0125) 1.50))
-                                    dmg  (cinterop-d2f (/ (Double.from-int dq) 31.0))]
+                              (let [occ?  (cblas-bit? volo vohi bit)
+                                    raw   (if occ? (RingPool.read-word vox-pool vpid bit) uz)
+                                    mat   (if occ? (Int.bit-and (cinterop-u2i raw) 255) 0)
+                                    sq    (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 8) 255) 255)
+                                    tq    (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 16) 127) 0)
+                                    dq    (if occ? (Int.bit-and (Int.bit-shift-right (cinterop-u2i raw) 23) 31) 0)
+                                    in-s  (and occ? (<= sq 128))
+                                    sol?  (if solid-as-wall? in-s (not in-s))
+                                    mtag  (if (if solid-as-wall? in-s occ?) mat 0)
+                                    sdf-d (if occ? (* (- (Double.from-int sq) 128.0) 0.0125) 1.50)
+                                    tk    (cinterop-d2f (if (= tq 0) 295.0 (+ 300.0 (* 20.0 (Double.from-int tq)))))
+                                    sdf   (cinterop-d2f sdf-d)
+                                    dmg   (cinterop-d2f (/ (Double.from-int dq) 31.0))
+                                    sq-p  (if occ?
+                                            (PdeGrid.encode-sdf-vox (if solid-as-wall? sdf-d (- 0.0 sdf-d)))
+                                            (Byte.from-int 0))]
                                 (do
                                   (when sol?
                                     (if (< bit 32)
                                       (set! slo (cblas-set-lo slo bit))
                                       (set! shi (cblas-set-hi shi bit))))
                                   (Array.aset! mp (+ (* pid 64) bit) (Byte.from-int mtag))
+                                  (Array.aset! sp (+ (* pid 64) bit) sq-p)
                                   (when (and (>= temp-ch 0) (< temp-ch nch))
                                     (let [idx (+ fb (+ (* temp-ch 64) bit))]
                                       (do (Array.aset! ba idx tk) (Array.aset! bb idx tk))))

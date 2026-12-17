@@ -308,6 +308,40 @@
   (step-pde! 1)
   (diffuse-implicit-mg! u rhs 300.0 0 3 4 1.48))
 
+(defpde SmoothCutProbe
+  [:channels [cvol csdf cnx cny cnz]]
+  (next! cvol (cut-vol))
+  (next! csdf (cut-sdf))
+  (next! cnx  (cut-nx))
+  (next! cny  (cut-ny))
+  (next! cnz  (cut-nz)))
+
+(defpde SmoothCutAcoustic
+  [:channels   [p vx vy vz]
+   :params     [c]
+   :integrator :rk2]
+  (cfl-speed! c)
+  (dt! p  (* (neg (* c c)) (div-cut vx vy vz)))
+  (dt! vx (neg (grad-x p)))
+  (dt! vy (neg (grad-y p)))
+  (dt! vz (neg (grad-z p))))
+
+(defpde SmoothSphereFlowPde
+  [:channels   [q vx vy vz p divscratch]
+   :params     [nu]
+   :integrator :rk3]
+  (dt! q  (neg (div-muscl vx vy vz q 0.15)))
+  (dt! vx (* nu (laplacian vx)))
+  (dt! vy (* nu (laplacian vy)))
+  (dt! vz (* nu (laplacian vz)))
+  (clamp-nonneg! q))
+
+(defpipeline SmoothSphereFlowPipe
+  [:channels [q vx vy vz p divscratch]
+   :solver   SmoothSphereFlowPde]
+  (step-pde! 1)
+  (project-incompressible-mg! vx vy vz p divscratch 3 3))
+
 (defn assert-wgsl-compiles [ctx state wgsl label]
   (match (WGPU.create-pipeline ctx wgsl "cs_main")
     (Result.Error e)
@@ -2530,6 +2564,292 @@
                                                        (and (< (/ (Double.abs (- m1-va m0-va)) m0-va) 0.015)
                                                             (< div-va 0.45)))
                                                   "VofLiquidPipe single-encoder async runs RK2 VOF + GPU MG Chorin + zero-copy ALE shift (ox >= +4) with 0 stalls on RX 580!"))))))))
+
+                      ;; =======================================================================
+                      ;; SECTION 19: Smooth Sub-Voxel SDF Cut-Cell Embedded Boundaries!
+                      ;; =======================================================================
+
+                      ;; 19A. `fill-sdf-plane!` 30-deg Smooth Ramp: Deep-Solid `FOLD_BIT` Folding,
+                      ;;      `(cut-vol)/(cut-sdf)/(cut-nx/ny/nz)` Intrinsics & Quiescent `sdf-pool` Sleep (CPU <-> RX 580)!
+                      (let [pg-cpu (PdeGrid.new 5 32 256 1.0 1 0.0005 0.0001)
+                            pg-gpu (PdeGrid.new 5 32 256 1.0 1 0.0005 0.0001)
+                            epar   (the (Array Double) [])
+                            pwgsl  (SmoothCutProbe.wgsl)
+                            n30    (Vector3.init -0.5 0.8660254037844386 0.0)
+                            pt30   (Vector3.init 16.0 12.0 16.0)]
+                        (do
+                          (PdeGrid.fill-sdf-plane! &pg-cpu &n30 &pt30 1)
+                          (PdeGrid.fill-sdf-plane! &pg-gpu &n30 &pt30 1)
+                          (let [n-fold (PdeGrid.folded-brick-count &pg-cpu)
+                                n-live (PdeGrid.live-pool-slots &pg-cpu)]
+                            (set! state (Test.assert-true &state
+                                          (and (> n-fold 40) (< n-live 220))
+                                          "fill-sdf-plane! folds deep-interior solid bricks into FOLD_BIT (0 RingPool slots) & unfolds only narrowband cut bricks!")))
+                          (PdeGrid.wake-box! &pg-cpu 12 19 9 15 14 17)
+                          (PdeGrid.wake-box! &pg-gpu 12 19 9 15 14 17)
+                          (SmoothCutProbe.step-cpu! &pg-cpu &epar 0.05 1)
+                          (let [ok-p   (PdeWGPU.step-gpu! ctx3 &pwgsl &pg-gpu &epar 0.05 1)
+                                cv-q   (PdeGrid.cut-volume &pg-cpu 15 11 15)
+                                cv-cpu (PdeGrid.get-val &pg-cpu 0 15 11 15)
+                                cv-gpu (PdeGrid.get-val &pg-gpu 0 15 11 15)
+                                nx-cpu (PdeGrid.get-val &pg-cpu 2 15 11 15)
+                                ny-cpu (PdeGrid.get-val &pg-cpu 3 15 11 15)
+                                nz-cpu (PdeGrid.get-val &pg-cpu 4 15 11 15)
+                                nx-gpu (PdeGrid.get-val &pg-gpu 2 15 11 15)
+                                ny-gpu (PdeGrid.get-val &pg-gpu 3 15 11 15)
+                                nz-gpu (PdeGrid.get-val &pg-gpu 4 15 11 15)]
+                            (do
+                              (set! state (Test.assert-true &state
+                                            (and ok-p
+                                                 (and (> cv-cpu 0.28)
+                                                 (and (< cv-cpu 0.36)
+                                                 (and (< (Double.abs (- cv-cpu cv-q)) 0.001)
+                                                 (and (< (Double.abs (- cv-cpu cv-gpu)) 0.001)
+                                                 (and (< (Double.abs (- nx-cpu -0.5)) 0.025)
+                                                 (and (< (Double.abs (- ny-cpu 0.8660254)) 0.025)
+                                                 (and (< (Double.abs nz-cpu) 0.01)
+                                                 (and (< (Double.abs (- nx-cpu nx-gpu)) 0.001)
+                                                 (and (< (Double.abs (- ny-cpu ny-gpu)) 0.001)
+                                                      (< (Double.abs (- nz-cpu nz-gpu)) 0.001)))))))))))
+                                            "defpde (cut-vol)/(cut-sdf)/(cut-nx/ny/nz) recover exact 30-deg ramp volume & unit normal (-0.5, +0.866, 0) on CPU & RX 580!"))
+                              ;; Put brick `(3, 2, 3)` containing `(15, 11, 15)` to sleep and verify `sdf-pool` geometry is preserved!
+                              (PdeGrid.sleep-or-free-brick! &pg-cpu (+ (* (+ (* 3 8) 2) 8) 3))
+                              (set! state (Test.assert-true &state
+                                            (< (Double.abs (- (PdeGrid.cut-volume &pg-cpu 15 11 15) cv-q)) 0.0001)
+                                            "sleep-or-free-brick! preserve-sleeps smooth SDF cut-cell bricks in place without erasing sdf-pool!"))))))
+
+                      ;; 19B. `PdeCoupling.integrate-wall-wrench` on Smooth SDF Boundaries:
+                      ;;      Exact `0.0` Self-Force/Torque in Sealed Curved Spherical Cavity + Sub-Voxel Single-Cell & 30-deg Ramp Thrust!
+                      (let [wc-g  (PdeGrid.new 1 32 512 0.5 1 0.0001 0.00001)
+                            wr-g  (PdeGrid.new 1 32 512 1.0 0 0.0001 0.00001)
+                            ws-g  (PdeGrid.new 1 32 512 1.0 0 0.0001 0.00001)
+                            c-sph (Vector3.init 8.0 8.0 8.0)
+                            n30   (Vector3.init -0.5 0.8660254037844386 0.0)
+                            pt30  (Vector3.init 16.0 14.0 16.0)
+                            n14   (Vector3.init -0.2419218956 0.9702957263 0.0)
+                            pt14  (Vector3.init 15.5 12.40 15.5)]
+                        (do
+                          ;; 1. Sealed pressurized spherical cavity (`radius = 4.3` inside `[0..16]^3`) -> exact `0.0` self-wrench!
+                          (PdeGrid.fill-sdf-sphere! &wc-g &c-sph 4.3 true 1)
+                          (for [vz 4 28]
+                            (for [vy 4 28]
+                              (for [vx 4 28]
+                                (when (not (PdeCoupling.voxel-solid? &wc-g vx vy vz))
+                                  (PdeGrid.set-val! &wc-g 0 vx vy vz 100.0)))))
+                          (let [w-cav (PdeCoupling.integrate-wall-wrench &wc-g 0 -1 1.0 0 31 0 31 0 31 &c-sph)
+                                f-mag (Vector3.mag (PdeWrench.force &w-cav))
+                                t-mag (Vector3.mag (PdeWrench.torque &w-cav))]
+                            (set! state (Test.assert-true &state
+                                          (and (< f-mag 0.00001) (< t-mag 0.00001))
+                                          "Sealed pressurized smooth SDF spherical cavity exerts exact 0.0 self-force & 0.0 self-torque!")))
+
+                          ;; 2. Full 30-deg smooth SDF ramp under uniform pressure -> thrust angle matches `tan(30 deg) = 0.57735`!
+                          (PdeGrid.fill-sdf-plane! &wr-g &n30 &pt30 1)
+                          (for [vz 8 24]
+                            (for [vy 2 28]
+                              (for [vx 4 28]
+                                (when (not (PdeCoupling.voxel-solid? &wr-g vx vy vz))
+                                  (PdeGrid.set-val! &wr-g 0 vx vy vz 50.0)))))
+                          ;; 3. Single pressurized voxel `(15, 12, 15)` on a flat-row 14-deg smooth SDF slope (`0` staircase steps in row `vy = 12`!)
+                          ;;    still recovers sub-voxel lateral `+X` thrust `Fx / -Fy ~ tan(14 deg) = 0.249`!
+                          (PdeGrid.fill-sdf-plane! &ws-g &n14 &pt14 1)
+                          (PdeGrid.set-val! &ws-g 0 15 12 15 100.0)
+                          (let [w-r30  (PdeCoupling.integrate-wall-wrench &wr-g 0 -1 1.0 4 27 2 27 8 23 &pt30)
+                                fx30   @(Vector3.x (PdeWrench.force &w-r30))
+                                fy30   @(Vector3.y (PdeWrench.force &w-r30))
+                                fz30   @(Vector3.z (PdeWrench.force &w-r30))
+                                w-s14  (PdeCoupling.integrate-wall-wrench &ws-g 0 -1 1.0 13 17 10 14 13 17 &pt14)
+                                fx14   @(Vector3.x (PdeWrench.force &w-s14))
+                                fy14   @(Vector3.y (PdeWrench.force &w-s14))
+                                sol-xm (PdeCoupling.voxel-solid? &ws-g 14 12 15)
+                                sol-xp (PdeCoupling.voxel-solid? &ws-g 16 12 15)]
+                            (set! state (Test.assert-true &state
+                                          (and (> fx30 100.0)
+                                               (and (< fy30 -100.0)
+                                               (and (< (Double.abs fz30) 0.0001)
+                                               (and (< (Double.abs (- (/ fx30 (neg fy30)) 0.57735)) 0.04)
+                                               (and (not sol-xm)
+                                               (and (not sol-xp)
+                                               (and (> fx14 18.0)
+                                                    (< (Double.abs (- (/ fx14 (neg fy14)) 0.2493)) 0.04))))))))
+                                          "integrate-wall-wrench recovers 30-deg ramp thrust & sub-voxel 14-deg lateral thrust on a single staircaseless cell!")))))
+
+                      ;; 19C. `SmoothCutAcoustic` (`div-cut` + skew-adjoint `grad-x/y/z` + `cfl-speed!` + `SSP-RK2`) on 30-deg Ramp:
+                      ;;      Zero Small-Cell CFL Blowup, Exact `sum-volume-weighted` Conservation, Specular `-X` Reflection & CPU <-> RX 580 Parity!
+                      (let [ac-cpu (PdeGrid.new 4 32 512 1.0 1 0.0003 0.00005)
+                            ac-gpu (PdeGrid.new 4 32 512 1.0 1 0.0003 0.00005)
+                            apar   [1.0]
+                            awgsl  (SmoothCutAcoustic.wgsl)
+                            n30    (Vector3.init -0.5 0.8660254037844386 0.0)
+                            pt30   (Vector3.init 16.0 11.0 16.0)]
+                        (do
+                          (PdeGrid.fill-sdf-plane! &ac-cpu &n30 &pt30 1)
+                          (PdeGrid.fill-sdf-plane! &ac-gpu &n30 &pt30 1)
+                          ;; Seed pure downward `-Y` acoustic wave packet (`vx = 0, vy = -p`) centered above the 30-deg ramp
+                          (for [vz 11 21]
+                            (for [vy 12 22]
+                              (for [vx 11 21]
+                                (when (not (PdeCoupling.voxel-solid? &ac-cpu vx vy vz))
+                                  (let [dx  (- (+ (Double.from-int vx) 0.5) 16.0)
+                                        dy  (- (+ (Double.from-int vy) 0.5) 16.5)
+                                        dz  (- (+ (Double.from-int vz) 0.5) 16.0)
+                                        r2  (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                                        amp (* 2.0 (Double.exp (* -0.42 r2)))]
+                                    (when (> amp 0.002)
+                                      (do
+                                        (PdeGrid.set-val! &ac-cpu 0 vx vy vz amp)
+                                        (PdeGrid.set-val! &ac-gpu 0 vx vy vz amp)
+                                        (PdeGrid.set-val! &ac-cpu 2 vx vy vz (neg amp))
+                                        (PdeGrid.set-val! &ac-gpu 2 vx vy vz (neg amp)))))))))
+                          (let [m0-cpu (PdeGrid.sum-volume-weighted &ac-cpu 0)
+                                m0-gpu (PdeGrid.sum-volume-weighted &ac-gpu 0)]
+                            (do
+                              (SmoothCutAcoustic.step-cpu! &ac-cpu &apar 0.24 18)
+                              (let [ok-ac   (PdeWGPU.step-gpu-rk! ctx3 &awgsl false 2 &ac-gpu &apar 0.24 18)
+                                    m1-cpu  (PdeGrid.sum-volume-weighted &ac-cpu 0)
+                                    m1-gpu  (PdeGrid.sum-volume-weighted &ac-gpu 0)
+                                    px-cpu  (PdeGrid.sum-volume-weighted &ac-cpu 1)
+                                    px-gpu  (PdeGrid.sum-volume-weighted &ac-gpu 1)
+                                    mdiff-p (let [md 0.0]
+                                              (do
+                                                (for [vz 8 24]
+                                                  (for [vy 6 24]
+                                                    (for [vx 8 24]
+                                                      (let [d (Double.abs (- (PdeGrid.get-val &ac-cpu 0 vx vy vz)
+                                                                             (PdeGrid.get-val &ac-gpu 0 vx vy vz)))]
+                                                        (when (> d md) (set! md d))))))
+                                                md))]
+                                (set! state (Test.assert-true &state
+                                              (and ok-ac
+                                                   (and (< (/ (Double.abs (- m1-cpu m0-cpu)) m0-cpu) 0.001)
+                                                   (and (< (/ (Double.abs (- m1-gpu m0-gpu)) m0-gpu) 0.001)
+                                                   (and (< px-cpu -1.5)
+                                                   (and (< px-gpu -1.5)
+                                                        (< mdiff-p 0.001))))))
+                                              "SmoothCutAcoustic on 30-deg SDF ramp conserves beta-weighted mass (< 1e-3), reflects -Y wave into -X & matches RX 580!")))))))
+
+                      ;; 19D. Curved Smooth SDF Spherical Cavity Multiphysics:
+                      ;;      1) `:storage :f16` Single-Encoder Async `ImexStiffF16Pipe` (`diffuse-implicit-mg!`, `CFL = 48`)
+                      ;;      2) Smooth Cut-Cell MGCG `project-incompressible-pcg!` & Single-Encoder Async `SmoothSphereFlowPipe` (`SSP-RK3 div-muscl` + GPU MG Chorin)!
+                      (let [sg-cpu (PdeGrid.new 2 32 512 0.25 1 0.0005 0.0001)
+                            sg-gpu (PdeGrid.new 2 32 512 0.25 1 0.0005 0.0001)
+                            spar   [0.0 0.0]
+                            sc-ctr (Vector3.init 4.0 4.0 4.0)]
+                        (do
+                          (PdeGrid.fill-sdf-sphere! &sg-cpu &sc-ctr 2.25 true 1)
+                          (PdeGrid.fill-sdf-sphere! &sg-gpu &sc-ctr 2.25 true 1)
+                          (PdeGrid.wake-box! &sg-cpu 4 27 4 27 4 27)
+                          (PdeGrid.wake-box! &sg-gpu 4 27 4 27 4 27)
+                          (for [vz 5 27]
+                            (for [vy 5 27]
+                              (for [vx 5 27]
+                                (when (not (PdeCoupling.voxel-solid? &sg-cpu vx vy vz))
+                                  (let [hot? (and (>= vx 13) (and (< vx 18)
+                                             (and (>= vy 14) (and (< vy 19)
+                                             (and (>= vz 14) (< vz 19))))))
+                                        u0   (if hot? 900.0 0.05)]
+                                    (do
+                                      (PdeGrid.set-val! &sg-cpu 0 vx vy vz u0)
+                                      (PdeGrid.set-val! &sg-gpu 0 vx vy vz u0)))))))
+                          (let [e0-c (PdeGrid.sum-volume-weighted &sg-cpu 0)
+                                e0-g (PdeGrid.sum-volume-weighted &sg-gpu 0)]
+                            (do
+                              (for [st 0 3]
+                                (ImexStiffF16Pipe.step-cpu! &sg-cpu &spar 0.01))
+                              (match (ImexStiffF16Pipe.create-async-session ctx3 &sg-gpu 2 true)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create curved SDF sphere ImexStiffF16Pipe async session on RX 580"))
+                                (Result.Success ssess)
+                                  (do
+                                    (for [ep 1 4]
+                                      (let [na-s (ImexStiffF16Pipe.submit-async! ctx3 ssess &sg-gpu &spar 0.01 (= ep 1) ep)
+                                            sp   0]
+                                        (when (> na-s 0)
+                                          (do
+                                            (while (and (not (ImexStiffF16Pipe.async-ready? ssess)) (< sp 100000))
+                                              (do
+                                                (PdeAsyncSession.poll! ctx3)
+                                                (set! sp (+ sp 1))))
+                                            (ignore (ImexStiffF16Pipe.harvest-async! ssess &sg-gpu ep))))))
+                                    (ImexStiffF16Pipe.destroy-async! ctx3 ssess)
+                                    (let [e1-c   (PdeGrid.sum-volume-weighted &sg-cpu 0)
+                                          e1-g   (PdeGrid.sum-volume-weighted &sg-gpu 0)
+                                          uc-c   (PdeGrid.get-val &sg-cpu 0 16 16 16)
+                                          ug-c   (PdeGrid.get-val &sg-gpu 0 16 16 16)
+                                          ext-lk (PdeGrid.get-val &sg-gpu 0 28 16 16)]
+                                      (set! state (Test.assert-true &state
+                                                    (and (> ug-c 20.0)
+                                                         (and (< ug-c 550.0)
+                                                         (and (= 0.0 ext-lk)
+                                                         (and (< (/ (Double.abs (- e1-c e0-c)) e0-c) 0.015)
+                                                         (and (< (/ (Double.abs (- e1-g e0-g)) e0-g) 0.025)
+                                                              (< (/ (Double.abs (- uc-c ug-c)) (max 1.0 uc-c)) 0.09))))))
+                                                    "Curved smooth SDF sphere :f16 IMEX diffuse-implicit-mg! (CFL=48) conserves beta-weighted energy & matches CPU on RX 580!")))))))))
+
+                      (let [cf-cpu (PdeGrid.new 6 32 512 0.5 1 0.0002 0.00005)
+                            cf-gpu (PdeGrid.new 6 32 512 0.5 1 0.0002 0.00005)
+                            fpar   [0.02]
+                            fc-ctr (Vector3.init 8.0 8.0 8.0)]
+                        (do
+                          (PdeGrid.fill-sdf-sphere! &cf-cpu &fc-ctr 5.2 true 1)
+                          (PdeGrid.fill-sdf-sphere! &cf-gpu &fc-ctr 5.2 true 1)
+                          (PdeGrid.wake-box! &cf-cpu 3 28 3 28 3 28)
+                          (PdeGrid.wake-box! &cf-gpu 3 28 3 28 3 28)
+                          (for [vz 4 28]
+                            (for [vy 4 28]
+                              (for [vx 4 28]
+                                (when (not (PdeCoupling.voxel-solid? &cf-cpu vx vy vz))
+                                  (let [wx  (* (+ (Double.from-int vx) 0.5) 0.5)
+                                        wy  (* (+ (Double.from-int vy) 0.5) 0.5)
+                                        wz  (* (+ (Double.from-int vz) 0.5) 0.5)
+                                        dx  (- wx 7.6)
+                                        dy  (- wy 8.0)
+                                        dz  (- wz 8.0)
+                                        r2  (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                                        q0  (+ 0.05 (* 1.5 (Double.exp (* -0.35 r2))))
+                                        ux0 (- (* 0.35 dx) (* 0.45 dy))
+                                        uy0 (+ (* 0.35 dy) (* 0.45 dx))
+                                        uz0 (* 0.25 dz)]
+                                    (do
+                                      (PdeGrid.set-val! &cf-cpu 0 vx vy vz q0)
+                                      (PdeGrid.set-val! &cf-gpu 0 vx vy vz q0)
+                                      (PdeGrid.set-val! &cf-cpu 1 vx vy vz ux0)
+                                      (PdeGrid.set-val! &cf-gpu 1 vx vy vz ux0)
+                                      (PdeGrid.set-val! &cf-cpu 2 vx vy vz uy0)
+                                      (PdeGrid.set-val! &cf-gpu 2 vx vy vz uy0)
+                                      (PdeGrid.set-val! &cf-cpu 3 vx vy vz uz0)
+                                      (PdeGrid.set-val! &cf-gpu 3 vx vy vz uz0)))))))
+                          (let [div0    (PdeGrid.max-divergence &cf-cpu 1 2 3)
+                                div-pcg (PdeGrid.project-incompressible-pcg! &cf-cpu 1 2 3 4 5 0.06 20 0.0001)
+                                m0-gpu  (PdeGrid.sum-volume-weighted &cf-gpu 0)]
+                            (do
+                              (set! state (Test.assert-true &state
+                                            (and (> div0 0.7) (< div-pcg (* 0.20 div0)))
+                                            "project-incompressible-pcg! collapses 3D velocity divergence > 5x inside sealed smooth SDF spherical cavity!"))
+                              (match (SmoothSphereFlowPipe.create-async-session ctx3 &cf-gpu 1 true)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create SmoothSphereFlowPipe single-encoder async session on RX 580"))
+                                (Result.Success cfsess)
+                                  (do
+                                    (for [ep 1 5]
+                                      (let [na-s (SmoothSphereFlowPipe.submit-async! ctx3 cfsess &cf-gpu &fpar 0.05 (= ep 1) ep)
+                                            sp   0]
+                                        (when (> na-s 0)
+                                          (do
+                                            (while (and (not (SmoothSphereFlowPipe.async-ready? cfsess)) (< sp 100000))
+                                              (do
+                                                (PdeAsyncSession.poll! ctx3)
+                                                (set! sp (+ sp 1))))
+                                            (ignore (SmoothSphereFlowPipe.harvest-async! cfsess &cf-gpu ep))))))
+                                    (SmoothSphereFlowPipe.destroy-async! ctx3 cfsess)
+                                    (let [m1-gpu  (PdeGrid.sum-volume-weighted &cf-gpu 0)
+                                          div-gpu (PdeGrid.max-divergence &cf-gpu 1 2 3)
+                                          ext-q   (PdeGrid.get-val &cf-gpu 0 1 16 16)]
+                                      (set! state (Test.assert-true &state
+                                                    (and (= 0.0 ext-q)
+                                                         (and (< div-gpu (* 0.35 div0))
+                                                              (< (/ (Double.abs (- m1-gpu m0-gpu)) m0-gpu) 0.02)))
+                                                    "SmoothSphereFlowPipe async (SSP-RK3 div-muscl + 2-level GPU MG Chorin) collapses divergence & conserves beta-mass in SDF sphere!")))))))))
 
                       (WGPU.free-context ctx3))))))))
 

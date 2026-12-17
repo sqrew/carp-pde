@@ -329,19 +329,28 @@ static void cpde_gather_pipeline_destroy(CpdeGatherPipeline* gp) {
  * Fast C99 `cpde_nav` / `cpde_cfg` Packing & Contiguous Dirty-Slot Coalescing
  * ============================================================================ */
 
+#define CPDE_NAV_SLOT_WORDS 40u
+
 static inline uint32_t cpde_pack_nav(
     uint32_t* out_nav,
     const uint32_t* dir, uint32_t ndir,
     const uint32_t* hdr, uint32_t pcap,
     const uint8_t* mat_pool,
+    const uint8_t* sdf_pool,
     const int* act_bi, uint32_t na
 ) {
     uint32_t nhdr   = pcap * 8u;
     uint32_t nmat_w = pcap * 16u;
+    uint32_t nsdf_w = pcap * 16u;
     memcpy(out_nav, dir, (size_t)ndir * sizeof(uint32_t));
     memcpy(out_nav + ndir, hdr, (size_t)nhdr * sizeof(uint32_t));
     memcpy(out_nav + ndir + nhdr, mat_pool, (size_t)nmat_w * sizeof(uint32_t));
-    uint32_t aoff = ndir + nhdr + nmat_w;
+    if (sdf_pool) {
+        memcpy(out_nav + ndir + nhdr + nmat_w, sdf_pool, (size_t)nsdf_w * sizeof(uint32_t));
+    } else {
+        memset(out_nav + ndir + nhdr + nmat_w, 0, (size_t)nsdf_w * sizeof(uint32_t));
+    }
+    uint32_t aoff = ndir + pcap * CPDE_NAV_SLOT_WORDS;
     for (uint32_t k = 0u; k < na; k++) {
         out_nav[aoff + k] = (uint32_t)act_bi[k];
     }
@@ -528,7 +537,7 @@ static int cpde_async_session_init(
     s->n_ch            = n_ch;
     s->max_params      = mp;
     s->cfg_floats      = 8u + mp + 1552u;
-    s->nav_words       = ndir + pcap * 24u + mact;
+    s->nav_words       = ndir + pcap * CPDE_NAV_SLOT_WORDS + mact;
     s->rk_stages       = (uint32_t)rks;
     s->is_f16          = is_f16 ? 1u : 0u;
     s->words_per_vox   = wpt;
@@ -662,6 +671,7 @@ static int cpde_async_session_sync_inputs(
     const uint32_t* dir,
     const uint32_t* hdr,
     const uint8_t* mat_pool,
+    const uint8_t* sdf_pool,
     const void* cpu_words,
     const int* unf_slots,
     int n_unf,
@@ -684,7 +694,7 @@ static int cpde_async_session_sync_inputs(
         na = cpde_collect_active_bricks(dir, hdr, s->ndir, s->pcap,
                                         s->queued_act, s->queued_pid, (int)s->max_active);
     }
-    uint32_t n_nav = cpde_pack_nav(s->nav_scratch, dir, s->ndir, hdr, s->pcap, mat_pool,
+    uint32_t n_nav = cpde_pack_nav(s->nav_scratch, dir, s->ndir, hdr, s->pcap, mat_pool, sdf_pool,
                                    s->queued_act, (uint32_t)na);
     wgpuQueueWriteBuffer(queue, s->b_nav, 0ull, s->nav_scratch, (uint64_t)n_nav * 4ull);
     s->queued_na = na;
@@ -698,6 +708,7 @@ static int cpde_async_session_queue_substeps(
     const uint32_t* dir,
     const uint32_t* hdr,
     const uint8_t* mat_pool,
+    const uint8_t* sdf_pool,
     const void* cpu_words,
     const float* mat_lut,
     const float* fold_pal,
@@ -754,12 +765,12 @@ static int cpde_async_session_queue_substeps(
         wgpuQueueWriteBuffer(queue, s->b_cfg[2], 0ull, s->cfg_scratch[2], (uint64_t)n_cfg * 4ull);
     }
 
-    uint32_t n_nav = cpde_pack_nav(s->nav_scratch, dir, s->ndir, hdr, s->pcap, mat_pool,
+    uint32_t n_nav = cpde_pack_nav(s->nav_scratch, dir, s->ndir, hdr, s->pcap, mat_pool, sdf_pool,
                                    s->queued_act, (uint32_t)na);
     wgpuQueueWriteBuffer(queue, s->b_nav, 0ull, s->nav_scratch, (uint64_t)n_nav * 4ull);
 
     if (s->readback_fields && s->b_gather_uni) {
-        uint32_t gcfg[4] = { (uint32_t)na, s->ndir + s->pcap * 24u, s->words_per_vox, 0u };
+        uint32_t gcfg[4] = { (uint32_t)na, s->ndir + s->pcap * CPDE_NAV_SLOT_WORDS, s->words_per_vox, 0u };
         wgpuQueueWriteBuffer(queue, s->b_gather_uni, 0ull, gcfg, 16ull);
     }
 
@@ -1468,6 +1479,7 @@ static int cpde_carp_async_submit_burst(
     const uint32_t* dir,
     const uint32_t* hdr,
     const uint8_t* mat_pool,
+    const uint8_t* sdf_pool,
     const void* cpu_words,
     const float* mat_lut,
     const float* fold_pal,
@@ -1488,7 +1500,7 @@ static int cpde_carp_async_submit_burst(
 ) {
     if (!ctx || !ctx->device || !ctx->queue || !cs) return 0;
     int na = cpde_async_session_queue_substeps(
-        &cs->sess, ctx->queue, dir, hdr, mat_pool, cpu_words,
+        &cs->sess, ctx->queue, dir, hdr, mat_pool, sdf_pool, cpu_words,
         mat_lut, fold_pal, solid_amb, wall_mode, cell_h, wake_eps, fold_eps, solid_ch_mask,
         params, n_params, dt_sub, n_sub, unf_slots, n_unf, force_all, epoch);
     if (na <= 0) return 0;
@@ -1518,6 +1530,7 @@ static int cpde_carp_async_submit_pipeline(
     const uint32_t* dir,
     const uint32_t* hdr,
     const uint8_t* mat_pool,
+    const uint8_t* sdf_pool,
     const void* cpu_words,
     const float* mat_lut,
     const float* fold_pal,
@@ -1541,7 +1554,7 @@ static int cpde_carp_async_submit_pipeline(
     WGPUQueue     queue = ctx->queue;
     s->epoch = epoch;
 
-    int na = cpde_async_session_sync_inputs(s, queue, dir, hdr, mat_pool, cpu_words,
+    int na = cpde_async_session_sync_inputs(s, queue, dir, hdr, mat_pool, sdf_pool, cpu_words,
                                             unf_slots, n_unf, force_all, 1);
     if (na <= 0) {
         s->queued_steps = 0;
@@ -1639,7 +1652,7 @@ static int cpde_carp_async_submit_pipeline(
     if (has_pde && util_after_pde && u->p_mscan && u->b_mscan_uni) {
         CpdeMetaScanUni ms = {
             .n_active = (uint32_t)na,
-            .act_off  = s->ndir + s->pcap * 24u,
+            .act_off  = s->ndir + s->pcap * CPDE_NAV_SLOT_WORDS,
             .n_ch     = s->n_ch,
             .flags    = (s->is_f16 ? 1u : 0u) | 2u,
             .ch_mask  = scan_mask ? scan_mask : 0x7FFFFFFFu,
@@ -1651,7 +1664,7 @@ static int cpde_carp_async_submit_pipeline(
     }
 
     if (s->readback_fields && s->b_gather_uni) {
-        uint32_t gcfg[4] = { (uint32_t)na, s->ndir + s->pcap * 24u, s->words_per_vox, 0u };
+        uint32_t gcfg[4] = { (uint32_t)na, s->ndir + s->pcap * CPDE_NAV_SLOT_WORDS, s->words_per_vox, 0u };
         wgpuQueueWriteBuffer(queue, s->b_gather_uni, 0ull, gcfg, 16ull);
     }
 

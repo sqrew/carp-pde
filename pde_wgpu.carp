@@ -32,7 +32,7 @@
 (register cpde-async-poll-            (Fn [(Ptr WGPUContext)] ()) "cpde_async_poll")
 (register cpde-carp-async-submit-burst-
   (Fn [(Ptr WGPUContext) (Ptr CpdeCarpAsyncSess)
-       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Float)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
        (Ptr Float) (Ptr Float) (Ptr Float)
        Int Double Double Double Int
        (Ptr Double) Int Double Int
@@ -60,7 +60,7 @@
   "cpde_carp_async_last_has_lifecycle")
 (register cpde-carp-async-submit-pipeline-
   (Fn [(Ptr WGPUContext) (Ptr CpdeCarpAsyncSess)
-       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Float)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
        (Ptr Float) (Ptr Float) (Ptr Float)
        Int Double Double Double Int
        (Ptr Double) Int Double
@@ -136,12 +136,14 @@
           dir    (PyramidBlas64.dir blas)
           hdr    (PyramidBlas64.headers blas)
           mp     (PdeGrid.mat-pool g)
+          sp     (PdeGrid.sdf-pool g)
           ndir   (Array.length dir)
           nhdr   (Array.length hdr)
           pcap   @(PdeGrid.pool-cap g)
           nmat-w (* pcap 16)
+          nsdf-w (* pcap 16)
           na     (Array.length act)
-          ntot   (+ ndir (+ nhdr (+ nmat-w na)))
+          ntot   (+ ndir (+ nhdr (+ nmat-w (+ nsdf-w na))))
           uz     (Uint32.from-long 0l)
           out    (Array.replicate ntot &uz)]
       (do
@@ -149,19 +151,32 @@
           (Array.aset! &out i @(Array.unsafe-nth dir i)))
         (for [i 0 nhdr]
           (Array.aset! &out (+ ndir i) @(Array.unsafe-nth hdr i)))
-        (let [moff (+ ndir nhdr)]
-          (for [w 0 nmat-w]
-            (let [b0   (Byte.to-int @(Array.unsafe-nth mp (* w 4)))
-                  b1   (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 1)))
-                  b2   (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 2)))
-                  b3   (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 3)))
-                  lo   (Int.bit-or b0 (Int.bit-shift-left b1 8))
-                  mid  (Int.bit-or lo (Int.bit-shift-left b2 16))
-                  u32w (Uint32.bit-or (Uint32.from-long (Long.from-int mid))
-                                      (Uint32.bit-shift-left (Uint32.from-long (Long.from-int b3))
-                                                             (Uint32.from-long 24l)))]
-              (Array.aset! &out (+ moff w) u32w))))
-        (let [aoff (+ ndir (+ nhdr nmat-w))]
+        (let [moff (+ ndir nhdr)
+              soff (+ moff nmat-w)]
+          (do
+            (for [w 0 nmat-w]
+              (let [b0   (Byte.to-int @(Array.unsafe-nth mp (* w 4)))
+                    b1   (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 1)))
+                    b2   (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 2)))
+                    b3   (Byte.to-int @(Array.unsafe-nth mp (+ (* w 4) 3)))
+                    lo   (Int.bit-or b0 (Int.bit-shift-left b1 8))
+                    mid  (Int.bit-or lo (Int.bit-shift-left b2 16))
+                    u32w (Uint32.bit-or (Uint32.from-long (Long.from-int mid))
+                                        (Uint32.bit-shift-left (Uint32.from-long (Long.from-int b3))
+                                                               (Uint32.from-long 24l)))]
+                (Array.aset! &out (+ moff w) u32w)))
+            (for [w 0 nsdf-w]
+              (let [s0   (Byte.to-int @(Array.unsafe-nth sp (* w 4)))
+                    s1   (Byte.to-int @(Array.unsafe-nth sp (+ (* w 4) 1)))
+                    s2   (Byte.to-int @(Array.unsafe-nth sp (+ (* w 4) 2)))
+                    s3   (Byte.to-int @(Array.unsafe-nth sp (+ (* w 4) 3)))
+                    lo   (Int.bit-or s0 (Int.bit-shift-left s1 8))
+                    mid  (Int.bit-or lo (Int.bit-shift-left s2 16))
+                    u32w (Uint32.bit-or (Uint32.from-long (Long.from-int mid))
+                                        (Uint32.bit-shift-left (Uint32.from-long (Long.from-int s3))
+                                                               (Uint32.from-long 24l)))]
+                (Array.aset! &out (+ soff w) u32w)))))
+        (let [aoff (+ ndir (+ nhdr (+ nmat-w nsdf-w)))]
           (for [k 0 na]
             (let [bi @(Array.unsafe-nth act k)]
               (Array.aset! &out (+ aoff k) (Uint32.from-long (Long.from-int bi))))))
@@ -224,16 +239,16 @@
         (String.copy &buf-ty)
         @";\n@group(0) @binding(3) var<storage, read_write> cpde_dst: "
         buf-ty
-        @";\n@group(0) @binding(4) var<storage, read_write> cpde_meta: array<f32>;\n\nfn cpde_aidx(sx: u32, sy: u32, sz: u32) -> u32 { return (sz * 6u + sy) * 6u + sx; }\nfn cpde_wrap(coord: i32, n: i32) -> i32 { let r = coord % n; return select(r, r + n, r < 0); }\nfn cpde_lut_sigma(m: u32, fv: f32) -> f32 {\n    let mm = m & 255u;\n    let s0 = cpde_cfg[CPDE_LUT_OFF + mm * 4u];\n    if (s0 > 0.0) { return s0; }\n    let ion_pk = cpde_cfg[CPDE_EXT_OFF + 4u];\n    if (mm == 0u && ion_pk > 0.0) {\n        let ion_th = cpde_cfg[CPDE_EXT_OFF + 2u];\n        if (fv > ion_th) { let u = min(1.0, (fv - ion_th) * cpde_cfg[CPDE_EXT_OFF + 3u]); return ion_pk * u * u; }\n    }\n    return 0.0;\n}\nfn cpde_lut_kappa(m: u32) -> f32 { return cpde_cfg[CPDE_LUT_OFF + (m & 255u) * 4u + 1u]; }\nfn cpde_lut_dir(m: u32) -> bool { return cpde_cfg[CPDE_LUT_OFF + (m & 255u) * 4u + 3u] > 0.5; }\n\n"
+        @";\n@group(0) @binding(4) var<storage, read_write> cpde_meta: array<f32>;\n\nfn cpde_aidx(sx: u32, sy: u32, sz: u32) -> u32 { return (sz * 6u + sy) * 6u + sx; }\nfn cpde_wrap(coord: i32, n: i32) -> i32 { let r = coord % n; return select(r, r + n, r < 0); }\nfn cpde_lut_sigma(m: u32, fv: f32) -> f32 {\n    let mm = m & 255u;\n    let s0 = cpde_cfg[CPDE_LUT_OFF + mm * 4u];\n    if (s0 > 0.0) { return s0; }\n    let ion_pk = cpde_cfg[CPDE_EXT_OFF + 4u];\n    if (mm == 0u && ion_pk > 0.0) {\n        let ion_th = cpde_cfg[CPDE_EXT_OFF + 2u];\n        if (fv > ion_th) { let u = min(1.0, (fv - ion_th) * cpde_cfg[CPDE_EXT_OFF + 3u]); return ion_pk * u * u; }\n    }\n    return 0.0;\n}\nfn cpde_lut_kappa(m: u32) -> f32 { return cpde_cfg[CPDE_LUT_OFF + (m & 255u) * 4u + 1u]; }\nfn cpde_lut_dir(m: u32) -> bool { return cpde_cfg[CPDE_LUT_OFF + (m & 255u) * 4u + 3u] > 0.5; }\nfn cpde_decode_sdf(sq: u32, sol: u32) -> f32 {\n    if (sq == 0u) { return select(1.0, -1.0, sol != 0u); }\n    return f32(i32(sq) - 128) * (1.0 / 64.0);\n}\nfn cpde_cut_vol(sol: u32, dv: f32) -> f32 {\n    if (sol != 0u) { return 0.0; }\n    return clamp(0.5 + dv, 0.15, 1.0);\n}\nfn cpde_cut_cap_inv(sol: u32, dv: f32) -> f32 {\n    if (sol != 0u) { return 0.0; }\n    return 1.0 / clamp(0.5 + dv, 0.15, 1.0);\n}\nfn cpde_cut_ap(sol_a: u32, da: f32, sol_b: u32, db: f32) -> f32 {\n    if (sol_a != 0u || sol_b != 0u) { return 0.0; }\n    let ba = clamp(0.5 + da, 0.15, 1.0);\n    let bb = clamp(0.5 + db, 0.15, 1.0);\n    let ap = clamp(0.5 + 0.5 * (da + db), 0.0, 1.0);\n    return min(ap, 2.0 * min(ba, bb));\n}\n\n"
         io-fns
       ])))
 
   ;; 1. Channel-agnostic `:f32`/`:f16` `@workgroup_size(4,4,4)` GPU Variable-Conductivity Helmholtz / Poisson Jacobi Shader
-  ;;    (supports `CPDE_STATE_FOLD_TAG` AND conjugate `:solid-channels` across `solid = 1` walls!)
+  ;;    (supports Smooth SDF Cut-Cells, `CPDE_STATE_FOLD_TAG`, AND conjugate `:solid-channels` across `solid = 1` walls!)
   (defn elliptic-jacobi-wgsl-ex [is-f16?]
     (String.concat &[
       (util-wgsl-header is-f16?)
-      @"var<workgroup> sm_phi: array<f32, 216>;\nvar<workgroup> sm_rhs: array<f32, 216>;\nvar<workgroup> sm_tmp: array<f32, 216>;\nvar<workgroup> sm_sol: array<u32, 216>;\nvar<workgroup> sm_mat: array<u32, 216>;\n\n@compute @workgroup_size(4, 4, 4)\nfn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
+      @"var<workgroup> sm_phi: array<f32, 216>;\nvar<workgroup> sm_rhs: array<f32, 216>;\nvar<workgroup> sm_tmp: array<f32, 216>;\nvar<workgroup> sm_sdf: array<f32, 216>;\nvar<workgroup> sm_sol: array<u32, 216>;\nvar<workgroup> sm_mat: array<u32, 216>;\n\n@compute @workgroup_size(4, 4, 4)\nfn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
       @"    let bdim = u32(cpde_cfg[0] + 0.5); let wall_mode = i32(cpde_cfg[1] + 0.5);\n"
       @"    let cell_h = cpde_cfg[2]; let n_active = u32(cpde_cfg[5] + 0.5); let pool_cap = u32(cpde_cfg[6] + 0.5);\n"
       @"    let n_ch = u32(cpde_cfg[8] + 0.5); let phi_ch = u32(cpde_cfg[9] + 0.5);\n"
@@ -246,7 +261,7 @@
       @"    let conj_rhs = (rhs_ch >= 0) && (((solid_mask >> u32(rhs_ch)) & 1u) != 0u);\n"
       @"    let conj_tmp = (tmp_ch >= 0) && (((solid_mask >> u32(tmp_ch)) & 1u) != 0u);\n"
       @"    let h2 = cell_h * cell_h; let diag_h = helm_alpha * h2;\n"
-      @"    let hdr_off = bdim * bdim * bdim; let mat_off = hdr_off + pool_cap * 8u; let act_off = mat_off + pool_cap * 16u;\n"
+      @"    let hdr_off = bdim * bdim * bdim; let mat_off = hdr_off + pool_cap * 8u; let sdf_off = mat_off + pool_cap * 16u; let act_off = sdf_off + pool_cap * 16u;\n"
       @"    let tid = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
       @"    var my_bi: u32 = 0u; var my_pid: u32 = 0u; var valid: bool = false;\n"
       @"    if (wid.x < n_active) {\n"
@@ -257,12 +272,12 @@
       @"    let gvox = i32(bdim * 4u);\n"
       @"    for (var aidx: u32 = tid; aidx < 216u; aidx = aidx + 64u) {\n"
       @"        let sx = aidx % 6u; let tp = aidx / 6u; let sy = tp % 6u; let sz = tp / 6u;\n"
-      @"        var sol_v: u32 = 0u; var mat_v: u32 = 0u; var pv: f32 = 0.0; var rv: f32 = 0.0; var tv: f32 = 295.0;\n"
+      @"        var sol_v: u32 = 0u; var mat_v: u32 = 0u; var dv: f32 = 1.0; var pv: f32 = 0.0; var rv: f32 = 0.0; var tv: f32 = 295.0;\n"
       @"        if (valid) {\n"
       @"            let vxr = i32(bx * 4u) + i32(sx) - 1; let vyr = i32(by * 4u) + i32(sy) - 1; let vzr = i32(bz * 4u) + i32(sz) - 1;\n"
       @"            let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
       @"            if (oob && wall_mode != 0) {\n"
-      @"                sol_v = select(0u, 1u, wall_mode == 1); mat_v = sol_v;\n"
+      @"                sol_v = select(0u, 1u, wall_mode == 1); mat_v = sol_v; dv = select(1.0, -1.0, sol_v != 0u);\n"
       @"                if (wall_mode == 1) {\n"
       @"                    if (conj_phi) { pv = cpde_cfg[CPDE_AMB_OFF + phi_ch]; }\n"
       @"                    if (conj_rhs) { rv = cpde_cfg[CPDE_AMB_OFF + u32(rhs_ch)]; }\n"
@@ -279,22 +294,26 @@
       @"                        let pay = nsl & CBLAS_PAYLOAD30;\n"
       @"                        let ftag = pay & 0x3FFF0000u;\n"
       @"                        if (ftag == CPDE_SOLID_FOLD_TAG) {\n"
-      @"                            sol_v = 1u; mat_v = pay & 0xFFu;\n"
+      @"                            sol_v = 1u; mat_v = pay & 0xFFu; dv = -1.5;\n"
       @"                            if (conj_phi) { pv = cpde_cfg[CPDE_AMB_OFF + phi_ch]; }\n"
       @"                            if (conj_rhs) { rv = cpde_cfg[CPDE_AMB_OFF + u32(rhs_ch)]; }\n"
       @"                            if (conj_tmp) { tv = cpde_cfg[CPDE_AMB_OFF + u32(tmp_ch)]; }\n"
       @"                        } else if (ftag == CPDE_STATE_FOLD_TAG) {\n"
+      @"                            dv = 1.5;\n"
       @"                            let pal_id = pay & 0x3Fu;\n"
       @"                            pv = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + phi_ch];\n"
       @"                            if (rhs_ch >= 0) { rv = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + u32(rhs_ch)]; }\n"
       @"                            if (tmp_ch >= 0) { tv = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + u32(tmp_ch)]; }\n"
-      @"                        }\n"
+      @"                        } else { dv = 1.5; }\n"
       @"                    } else {\n"
       @"                        let npid = nsl & CBLAS_PAYLOAD30;\n"
       @"                        let sw = cpde_nav[hdr_off + npid * 8u + 2u + (nbit >> 5u)];\n"
       @"                        let is_s = ((sw >> (nbit & 31u)) & 1u) != 0u;\n"
       @"                        let mw = cpde_nav[mat_off + npid * 16u + (nbit >> 2u)];\n"
+      @"                        let sqw = cpde_nav[sdf_off + npid * 16u + (nbit >> 2u)];\n"
       @"                        mat_v = (mw >> ((nbit & 3u) * 8u)) & 0xFFu;\n"
+      @"                        let sq = (sqw >> ((nbit & 3u) * 8u)) & 0xFFu;\n"
+      @"                        dv = cpde_decode_sdf(sq, select(0u, 1u, is_s));\n"
       @"                        if (is_s) {\n"
       @"                            sol_v = 1u;\n"
       @"                            if (conj_phi) { pv = cpde_util_read(npid, n_ch, phi_ch, nbit); }\n"
@@ -309,7 +328,7 @@
       @"                }\n"
       @"            }\n"
       @"        }\n"
-      @"        sm_phi[aidx] = pv; sm_rhs[aidx] = rv; sm_tmp[aidx] = tv; sm_sol[aidx] = sol_v; sm_mat[aidx] = mat_v;\n"
+      @"        sm_phi[aidx] = pv; sm_rhs[aidx] = rv; sm_tmp[aidx] = tv; sm_sdf[aidx] = dv; sm_sol[aidx] = sol_v; sm_mat[aidx] = mat_v;\n"
       @"    }\n"
       @"    workgroupBarrier();\n"
       @"    if (valid) {\n"
@@ -338,14 +357,17 @@
       @"                    if (lut_mode != 0 && sig_me <= 1e-7 && diag_h <= 1e-8) {\n"
       @"                        p_new = sm_phi[ic];\n"
       @"                    } else {\n"
+      @"                        let d_me = sm_sdf[ic];\n"
+      @"                        let beta_me = select(cpde_cut_vol(sm_sol[ic], d_me), 1.0, conj_phi);\n"
       @"                        var nb6 = array<u32, 6>(cpde_aidx(sx+1u,sy,sz), cpde_aidx(sx-1u,sy,sz), cpde_aidx(sx,sy+1u,sz), cpde_aidx(sx,sy-1u,sz), cpde_aidx(sx,sy,sz+1u), cpde_aidx(sx,sy,sz-1u));\n"
       @"                        var w_sum: f32 = 0.0; var p_sum: f32 = 0.0;\n"
       @"                        for (var d: u32 = 0u; d < 6u; d = d + 1u) {\n"
       @"                            let inb = nb6[d];\n"
       @"                            if (sm_sol[inb] == 0u || conj_phi) {\n"
+      @"                                let ap_f = select(cpde_cut_ap(sm_sol[ic], d_me, sm_sol[inb], sm_sdf[inb]), 1.0, conj_phi);\n"
       @"                                var wf: f32 = cscale;\n"
-      @"                                var ok_f: bool = true;\n"
-      @"                                if (lut_mode != 0) {\n"
+      @"                                var ok_f: bool = ap_f > 1e-7;\n"
+      @"                                if (ok_f && lut_mode != 0) {\n"
       @"                                    let m_nb = sm_mat[inb];\n"
       @"                                    var sig_nb: f32 = cscale;\n"
       @"                                    if (lut_mode == 1) { sig_nb = sig_nb * select(cpde_lut_sigma(m_nb, sm_tmp[inb]), 1.0, cpde_lut_dir(m_nb)); }\n"
@@ -353,12 +375,12 @@
       @"                                    if (sig_nb <= 1e-7 || sig_me <= 1e-7) { ok_f = false; }\n"
       @"                                    else { wf = (2.0 * sig_me * sig_nb) / (sig_me + sig_nb); }\n"
       @"                                }\n"
-      @"                                if (ok_f) { w_sum = w_sum + wf; p_sum = p_sum + wf * sm_phi[inb]; }\n"
+      @"                                if (ok_f) { let w_eff = wf * ap_f; w_sum = w_sum + w_eff; p_sum = p_sum + w_eff * sm_phi[inb]; }\n"
       @"                            }\n"
       @"                        }\n"
-      @"                        let p_old = sm_phi[ic]; let denom = diag_h + w_sum;\n"
+      @"                        let p_old = sm_phi[ic]; let denom = beta_me * diag_h + w_sum;\n"
       @"                        p_new = p_old;\n"
-      @"                        if (denom > 1e-8) { let pgs = (p_sum + h2 * sm_rhs[ic]) / denom; p_new = (1.0 - omega) * p_old + omega * pgs; }\n"
+      @"                        if (denom > 1e-8) { let pgs = (p_sum + (beta_me * h2) * sm_rhs[ic]) / denom; p_new = (1.0 - omega) * p_old + omega * pgs; }\n"
       @"                    }\n"
       @"                }\n"
       @"            }\n"
@@ -377,13 +399,13 @@
   (defn chorin-div-wgsl-ex [is-f16?]
     (String.concat &[
       (util-wgsl-header is-f16?)
-      @"var<workgroup> sm_ux: array<f32, 216>;\nvar<workgroup> sm_uy: array<f32, 216>;\nvar<workgroup> sm_uz: array<f32, 216>;\nvar<workgroup> sm_sol: array<u32, 216>;\n\n@compute @workgroup_size(4, 4, 4)\nfn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
+      @"var<workgroup> sm_ux: array<f32, 216>;\nvar<workgroup> sm_uy: array<f32, 216>;\nvar<workgroup> sm_uz: array<f32, 216>;\nvar<workgroup> sm_sdf: array<f32, 216>;\nvar<workgroup> sm_sol: array<u32, 216>;\n\n@compute @workgroup_size(4, 4, 4)\nfn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
       @"    let bdim = u32(cpde_cfg[0] + 0.5); let wall_mode = i32(cpde_cfg[1] + 0.5);\n"
       @"    let cell_h = cpde_cfg[2]; let dt = max(1e-6, cpde_cfg[3]);\n"
       @"    let n_active = u32(cpde_cfg[5] + 0.5); let pool_cap = u32(cpde_cfg[6] + 0.5);\n"
       @"    let n_ch = u32(cpde_cfg[8] + 0.5); let vx_ch = u32(cpde_cfg[9] + 0.5); let vy_ch = u32(cpde_cfg[10] + 0.5);\n"
       @"    let vz_ch = u32(cpde_cfg[11] + 0.5); let p_ch = u32(cpde_cfg[12] + 0.5); let div_ch = u32(cpde_cfg[13] + 0.5);\n"
-      @"    let hdr_off = bdim * bdim * bdim; let mat_off = hdr_off + pool_cap * 8u; let act_off = mat_off + pool_cap * 16u;\n"
+      @"    let hdr_off = bdim * bdim * bdim; let mat_off = hdr_off + pool_cap * 8u; let sdf_off = mat_off + pool_cap * 16u; let act_off = sdf_off + pool_cap * 16u;\n"
       @"    let tid = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
       @"    var my_bi: u32 = 0u; var my_pid: u32 = 0u; var valid: bool = false;\n"
       @"    if (wid.x < n_active) {\n"
@@ -394,11 +416,11 @@
       @"    let gvox = i32(bdim * 4u);\n"
       @"    for (var aidx: u32 = tid; aidx < 216u; aidx = aidx + 64u) {\n"
       @"        let sx = aidx % 6u; let tp = aidx / 6u; let sy = tp % 6u; let sz = tp / 6u;\n"
-      @"        var sol_v: u32 = 0u; var ux: f32 = 0.0; var uy: f32 = 0.0; var uz: f32 = 0.0;\n"
+      @"        var sol_v: u32 = 0u; var dv: f32 = 1.0; var ux: f32 = 0.0; var uy: f32 = 0.0; var uz: f32 = 0.0;\n"
       @"        if (valid) {\n"
       @"            let vxr = i32(bx * 4u) + i32(sx) - 1; let vyr = i32(by * 4u) + i32(sy) - 1; let vzr = i32(bz * 4u) + i32(sz) - 1;\n"
       @"            let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
-      @"            if (oob && wall_mode != 0) { sol_v = select(0u, 1u, wall_mode == 1); }\n"
+      @"            if (oob && wall_mode != 0) { sol_v = select(0u, 1u, wall_mode == 1); dv = select(1.0, -1.0, sol_v != 0u); }\n"
       @"            else {\n"
       @"                let vx = select(vxr, cpde_wrap(vxr, gvox), wall_mode == 0);\n"
       @"                let vy = select(vyr, cpde_wrap(vyr, gvox), wall_mode == 0);\n"
@@ -409,17 +431,22 @@
       @"                    if ((nsl & CBLAS_FOLD_BIT) != 0u) {\n"
       @"                        let pay = nsl & CBLAS_PAYLOAD30;\n"
       @"                        let ftag = pay & 0x3FFF0000u;\n"
-      @"                        if (ftag == CPDE_SOLID_FOLD_TAG) { sol_v = 1u; }\n"
+      @"                        if (ftag == CPDE_SOLID_FOLD_TAG) { sol_v = 1u; dv = -1.5; }\n"
       @"                        else if (ftag == CPDE_STATE_FOLD_TAG) {\n"
+      @"                            dv = 1.5;\n"
       @"                            let pal_id = pay & 0x3Fu;\n"
       @"                            ux = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + vx_ch];\n"
       @"                            uy = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + vy_ch];\n"
       @"                            uz = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + vz_ch];\n"
-      @"                        }\n"
+      @"                        } else { dv = 1.5; }\n"
       @"                    } else {\n"
       @"                        let npid = nsl & CBLAS_PAYLOAD30;\n"
       @"                        let sw = cpde_nav[hdr_off + npid * 8u + 2u + (nbit >> 5u)];\n"
-      @"                        if (((sw >> (nbit & 31u)) & 1u) != 0u) { sol_v = 1u; } else {\n"
+      @"                        let is_s = ((sw >> (nbit & 31u)) & 1u) != 0u;\n"
+      @"                        let sqw = cpde_nav[sdf_off + npid * 16u + (nbit >> 2u)];\n"
+      @"                        let sq = (sqw >> ((nbit & 3u) * 8u)) & 0xFFu;\n"
+      @"                        dv = cpde_decode_sdf(sq, select(0u, 1u, is_s));\n"
+      @"                        if (is_s) { sol_v = 1u; } else {\n"
       @"                            ux = cpde_util_read(npid, n_ch, vx_ch, nbit);\n"
       @"                            uy = cpde_util_read(npid, n_ch, vy_ch, nbit);\n"
       @"                            uz = cpde_util_read(npid, n_ch, vz_ch, nbit);\n"
@@ -428,7 +455,7 @@
       @"                }\n"
       @"            }\n"
       @"        }\n"
-      @"        sm_ux[aidx] = ux; sm_uy[aidx] = uy; sm_uz[aidx] = uz; sm_sol[aidx] = sol_v;\n"
+      @"        sm_ux[aidx] = ux; sm_uy[aidx] = uy; sm_uz[aidx] = uz; sm_sdf[aidx] = dv; sm_sol[aidx] = sol_v;\n"
       @"    }\n"
       @"    workgroupBarrier();\n"
       @"    if (valid) {\n"
@@ -443,13 +470,19 @@
       @"            let ixp = cpde_aidx(sx+1u,sy,sz); let ixm = cpde_aidx(sx-1u,sy,sz);\n"
       @"            let iyp = cpde_aidx(sx,sy+1u,sz); let iym = cpde_aidx(sx,sy-1u,sz);\n"
       @"            let izp = cpde_aidx(sx,sy,sz+1u); let izm = cpde_aidx(sx,sy,sz-1u);\n"
-      @"            let uxp = select(sm_ux[ixp], -sm_ux[ic], sm_sol[ixp] != 0u);\n"
-      @"            let uxm = select(sm_ux[ixm], -sm_ux[ic], sm_sol[ixm] != 0u);\n"
-      @"            let vyp = select(sm_uy[iyp], -sm_uy[ic], sm_sol[iyp] != 0u);\n"
-      @"            let vym = select(sm_uy[iym], -sm_uy[ic], sm_sol[iym] != 0u);\n"
-      @"            let wzp = select(sm_uz[izp], -sm_uz[ic], sm_sol[izp] != 0u);\n"
-      @"            let wzm = select(sm_uz[izm], -sm_uz[ic], sm_sol[izm] != 0u);\n"
-      @"            rhs_v = -((uxp - uxm) + (vyp - vym) + (wzp - wzm)) * (0.5 / (cell_h * dt));\n"
+      @"            let dc   = sm_sdf[ic];\n"
+      @"            let cinv = cpde_cut_cap_inv(0u, dc);\n"
+      @"            let axp  = cpde_cut_ap(0u, dc, sm_sol[ixp], sm_sdf[ixp]);\n"
+      @"            let axm  = cpde_cut_ap(0u, dc, sm_sol[ixm], sm_sdf[ixm]);\n"
+      @"            let ayp  = cpde_cut_ap(0u, dc, sm_sol[iyp], sm_sdf[iyp]);\n"
+      @"            let aym  = cpde_cut_ap(0u, dc, sm_sol[iym], sm_sdf[iym]);\n"
+      @"            let azp  = cpde_cut_ap(0u, dc, sm_sol[izp], sm_sdf[izp]);\n"
+      @"            let azm  = cpde_cut_ap(0u, dc, sm_sol[izm], sm_sdf[izm]);\n"
+      @"            let uc = sm_ux[ic]; let vc = sm_uy[ic]; let wc = sm_uz[ic];\n"
+      @"            let fx = axp * 0.5 * (uc + sm_ux[ixp]) - axm * 0.5 * (sm_ux[ixm] + uc);\n"
+      @"            let fy = ayp * 0.5 * (vc + sm_uy[iyp]) - aym * 0.5 * (sm_uy[iym] + vc);\n"
+      @"            let fz = azp * 0.5 * (wc + sm_uz[izp]) - azm * 0.5 * (sm_uz[izm] + wc);\n"
+      @"            rhs_v = -(fx + fy + fz) * (cinv / (cell_h * dt));\n"
       @"        }\n"
       @"        vals[div_ch] = rhs_v;\n"
       @"        cpde_util_flush(my_pid, n_ch, tid, vals);\n"
@@ -465,13 +498,14 @@
   (defn chorin-proj-wgsl-ex [is-f16?]
     (String.concat &[
       (util-wgsl-header is-f16?)
-      @"var<workgroup> sm_p: array<f32, 216>;\nvar<workgroup> sm_sol: array<u32, 216>;\n\n"
+      @"var<workgroup> sm_p: array<f32, 216>;\nvar<workgroup> sm_sdf: array<f32, 216>;\nvar<workgroup> sm_sol: array<u32, 216>;\n\n"
       @"fn cpde_proj_ax(u_old: f32, ic: u32, ip: u32, im: u32, dt_inv_h: f32) -> f32 {\n"
-      @"    let sp = sm_sol[ip] != 0u; let sm = sm_sol[im] != 0u;\n"
-      @"    if (sp && sm) { return 0.0; }\n"
-      @"    if (sp) { return u_old - dt_inv_h * (sm_p[ic] - sm_p[im]); }\n"
-      @"    if (sm) { return u_old - dt_inv_h * (sm_p[ip] - sm_p[ic]); }\n"
-      @"    return u_old - 0.5 * dt_inv_h * (sm_p[ip] - sm_p[im]);\n"
+      @"    let dc = sm_sdf[ic];\n"
+      @"    let ap = cpde_cut_ap(sm_sol[ic], dc, sm_sol[ip], sm_sdf[ip]);\n"
+      @"    let am = cpde_cut_ap(sm_sol[ic], dc, sm_sol[im], sm_sdf[im]);\n"
+      @"    let asum = ap + am;\n"
+      @"    if (asum <= 1.0e-6) { return 0.0; }\n"
+      @"    return u_old - dt_inv_h * ((ap * (sm_p[ip] - sm_p[ic]) + am * (sm_p[ic] - sm_p[im])) / asum);\n"
       @"}\n\n"
       @"@compute @workgroup_size(4, 4, 4)\nfn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
       @"    let bdim = u32(cpde_cfg[0] + 0.5); let wall_mode = i32(cpde_cfg[1] + 0.5);\n"
@@ -479,7 +513,7 @@
       @"    let n_active = u32(cpde_cfg[5] + 0.5); let pool_cap = u32(cpde_cfg[6] + 0.5);\n"
       @"    let n_ch = u32(cpde_cfg[8] + 0.5); let vx_ch = u32(cpde_cfg[9] + 0.5); let vy_ch = u32(cpde_cfg[10] + 0.5);\n"
       @"    let vz_ch = u32(cpde_cfg[11] + 0.5); let p_ch = u32(cpde_cfg[12] + 0.5);\n"
-      @"    let hdr_off = bdim * bdim * bdim; let mat_off = hdr_off + pool_cap * 8u; let act_off = mat_off + pool_cap * 16u;\n"
+      @"    let hdr_off = bdim * bdim * bdim; let mat_off = hdr_off + pool_cap * 8u; let sdf_off = mat_off + pool_cap * 16u; let act_off = sdf_off + pool_cap * 16u;\n"
       @"    let tid = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
       @"    var my_bi: u32 = 0u; var my_pid: u32 = 0u; var valid: bool = false;\n"
       @"    if (wid.x < n_active) {\n"
@@ -490,11 +524,11 @@
       @"    let gvox = i32(bdim * 4u);\n"
       @"    for (var aidx: u32 = tid; aidx < 216u; aidx = aidx + 64u) {\n"
       @"        let sx = aidx % 6u; let tp = aidx / 6u; let sy = tp % 6u; let sz = tp / 6u;\n"
-      @"        var sol_v: u32 = 0u; var pv: f32 = 0.0;\n"
+      @"        var sol_v: u32 = 0u; var dv: f32 = 1.0; var pv: f32 = 0.0;\n"
       @"        if (valid) {\n"
       @"            let vxr = i32(bx * 4u) + i32(sx) - 1; let vyr = i32(by * 4u) + i32(sy) - 1; let vzr = i32(bz * 4u) + i32(sz) - 1;\n"
       @"            let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
-      @"            if (oob && wall_mode != 0) { sol_v = select(0u, 1u, wall_mode == 1); }\n"
+      @"            if (oob && wall_mode != 0) { sol_v = select(0u, 1u, wall_mode == 1); dv = select(1.0, -1.0, sol_v != 0u); }\n"
       @"            else {\n"
       @"                let vx = select(vxr, cpde_wrap(vxr, gvox), wall_mode == 0);\n"
       @"                let vy = select(vyr, cpde_wrap(vyr, gvox), wall_mode == 0);\n"
@@ -505,19 +539,24 @@
       @"                    if ((nsl & CBLAS_FOLD_BIT) != 0u) {\n"
       @"                        let pay = nsl & CBLAS_PAYLOAD30;\n"
       @"                        let ftag = pay & 0x3FFF0000u;\n"
-      @"                        if (ftag == CPDE_SOLID_FOLD_TAG) { sol_v = 1u; }\n"
-      @"                        else if (ftag == CPDE_STATE_FOLD_TAG) { pv = cpde_cfg[CPDE_PAL_OFF + (pay & 0x3Fu) * 8u + p_ch]; }\n"
+      @"                        if (ftag == CPDE_SOLID_FOLD_TAG) { sol_v = 1u; dv = -1.5; }\n"
+      @"                        else if (ftag == CPDE_STATE_FOLD_TAG) { dv = 1.5; pv = cpde_cfg[CPDE_PAL_OFF + (pay & 0x3Fu) * 8u + p_ch]; }\n"
+      @"                        else { dv = 1.5; }\n"
       @"                    } else {\n"
       @"                        let npid = nsl & CBLAS_PAYLOAD30;\n"
       @"                        let sw = cpde_nav[hdr_off + npid * 8u + 2u + (nbit >> 5u)];\n"
-      @"                        if (((sw >> (nbit & 31u)) & 1u) != 0u) { sol_v = 1u; } else {\n"
+      @"                        let is_s = ((sw >> (nbit & 31u)) & 1u) != 0u;\n"
+      @"                        let sqw = cpde_nav[sdf_off + npid * 16u + (nbit >> 2u)];\n"
+      @"                        let sq = (sqw >> ((nbit & 3u) * 8u)) & 0xFFu;\n"
+      @"                        dv = cpde_decode_sdf(sq, select(0u, 1u, is_s));\n"
+      @"                        if (is_s) { sol_v = 1u; } else {\n"
       @"                            pv = cpde_util_read(npid, n_ch, p_ch, nbit);\n"
       @"                        }\n"
       @"                    }\n"
       @"                }\n"
       @"            }\n"
       @"        }\n"
-      @"        sm_p[aidx] = pv; sm_sol[aidx] = sol_v;\n"
+      @"        sm_p[aidx] = pv; sm_sdf[aidx] = dv; sm_sol[aidx] = sol_v;\n"
       @"    }\n"
       @"    workgroupBarrier();\n"
       @"    if (valid) {\n"
@@ -558,7 +597,7 @@
         buf-ty
         @";\n@group(0) @binding(4) var<storage, read_write> cpde_meta: array<f32>;\n\n@compute @workgroup_size(4, 4, 4)\nfn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
         @"    let bdim = u32(cpde_cfg[0] + 0.5); let n_active = u32(cpde_cfg[5] + 0.5); let pool_cap = u32(cpde_cfg[6] + 0.5);\n"
-        @"    let act_off = bdim * bdim * bdim + pool_cap * 24u;\n"
+        @"    let act_off = bdim * bdim * bdim + pool_cap * 40u;\n"
         @"    let tid = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
         @"    if (wid.x < n_active) {\n"
         @"        let sl = cpde_nav[cpde_nav[act_off + wid.x]];\n"
@@ -579,7 +618,7 @@
   (defn mg-restrict-wgsl-ex [is-f16?]
     (String.concat &[
       (util-wgsl-header is-f16?)
-      @"var<workgroup> sm_phi: array<f32, 216>;\nvar<workgroup> sm_rhs: array<f32, 216>;\nvar<workgroup> sm_tmp: array<f32, 216>;\n"
+      @"var<workgroup> sm_phi: array<f32, 216>;\nvar<workgroup> sm_rhs: array<f32, 216>;\nvar<workgroup> sm_tmp: array<f32, 216>;\nvar<workgroup> sm_sdf: array<f32, 216>;\n"
       @"var<workgroup> sm_sol: array<u32, 216>;\nvar<workgroup> sm_mat: array<u32, 216>;\nvar<workgroup> sm_act: array<u32, 216>;\n"
       @"var<workgroup> sm_msk: array<u32, 64>;\nvar<workgroup> sm_red: array<f32, 512>;\n\n"
       @"@compute @workgroup_size(4, 4, 4)\nfn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
@@ -593,7 +632,7 @@
       @"    let conj_rhs = (rhs_ch >= 0) && (((solid_mask >> u32(rhs_ch)) & 1u) != 0u);\n"
       @"    let conj_tmp = (tmp_ch >= 0) && (((solid_mask >> u32(tmp_ch)) & 1u) != 0u);\n"
       @"    let h2 = cell_h * cell_h; let diag_h = helm_alpha * h2;\n"
-      @"    let hdr_off = bdim * bdim * bdim; let mat_off = hdr_off + pool_cap * 8u; let act_off = mat_off + pool_cap * 16u;\n"
+      @"    let hdr_off = bdim * bdim * bdim; let mat_off = hdr_off + pool_cap * 8u; let sdf_off = mat_off + pool_cap * 16u; let act_off = sdf_off + pool_cap * 16u;\n"
       @"    let tid = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
       @"    var my_bi: u32 = 0u; var valid: bool = false;\n"
       @"    if (wid.x < n_active) {\n"
@@ -604,13 +643,13 @@
       @"    let gvox = i32(bdim * 4u);\n"
       @"    for (var aidx: u32 = tid; aidx < 216u; aidx = aidx + 64u) {\n"
       @"        let sx = aidx % 6u; let tp = aidx / 6u; let sy = tp % 6u; let sz = tp / 6u;\n"
-      @"        var sol_v: u32 = 0u; var mat_v: u32 = 0u; var act_v: u32 = 0u;\n"
+      @"        var sol_v: u32 = 0u; var mat_v: u32 = 0u; var act_v: u32 = 0u; var dv: f32 = 1.0;\n"
       @"        var pv: f32 = 0.0; var rv: f32 = 0.0; var tv: f32 = 295.0;\n"
       @"        if (valid) {\n"
       @"            let vxr = i32(bx * 4u) + i32(sx) - 1; let vyr = i32(by * 4u) + i32(sy) - 1; let vzr = i32(bz * 4u) + i32(sz) - 1;\n"
       @"            let oob = (vxr < 0 || vxr >= gvox || vyr < 0 || vyr >= gvox || vzr < 0 || vzr >= gvox);\n"
       @"            if (oob && wall_mode != 0) {\n"
-      @"                sol_v = select(0u, 1u, wall_mode == 1); mat_v = sol_v;\n"
+      @"                sol_v = select(0u, 1u, wall_mode == 1); mat_v = sol_v; dv = select(1.0, -1.0, sol_v != 0u);\n"
       @"                if (wall_mode == 1) {\n"
       @"                    if (conj_phi) { pv = cpde_cfg[CPDE_AMB_OFF + phi_ch]; }\n"
       @"                    if (conj_rhs) { rv = cpde_cfg[CPDE_AMB_OFF + u32(rhs_ch)]; }\n"
@@ -626,16 +665,17 @@
       @"                    if ((nsl & CBLAS_FOLD_BIT) != 0u) {\n"
       @"                        let pay = nsl & CBLAS_PAYLOAD30; let ftag = pay & 0x3FFF0000u;\n"
       @"                        if (ftag == CPDE_SOLID_FOLD_TAG) {\n"
-      @"                            sol_v = 1u; mat_v = pay & 0xFFu;\n"
+      @"                            sol_v = 1u; mat_v = pay & 0xFFu; dv = -1.5;\n"
       @"                            if (conj_phi) { pv = cpde_cfg[CPDE_AMB_OFF + phi_ch]; }\n"
       @"                            if (conj_rhs) { rv = cpde_cfg[CPDE_AMB_OFF + u32(rhs_ch)]; }\n"
       @"                            if (conj_tmp) { tv = cpde_cfg[CPDE_AMB_OFF + u32(tmp_ch)]; }\n"
       @"                        } else if (ftag == CPDE_STATE_FOLD_TAG) {\n"
+      @"                            dv = 1.5;\n"
       @"                            let pal_id = pay & 0x3Fu;\n"
       @"                            pv = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + phi_ch];\n"
       @"                            if (rhs_ch >= 0) { rv = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + u32(rhs_ch)]; }\n"
       @"                            if (tmp_ch >= 0) { tv = cpde_cfg[CPDE_PAL_OFF + pal_id * 8u + u32(tmp_ch)]; }\n"
-      @"                        }\n"
+      @"                        } else { dv = 1.5; }\n"
       @"                    } else {\n"
       @"                        let npid = nsl & CBLAS_PAYLOAD30;\n"
       @"                        let awk = cpde_nav[hdr_off + npid * 8u + 4u] | cpde_nav[hdr_off + npid * 8u + 5u];\n"
@@ -643,7 +683,10 @@
       @"                        let sw = cpde_nav[hdr_off + npid * 8u + 2u + (nbit >> 5u)];\n"
       @"                        let is_s = ((sw >> (nbit & 31u)) & 1u) != 0u;\n"
       @"                        let mw = cpde_nav[mat_off + npid * 16u + (nbit >> 2u)];\n"
+      @"                        let sqw = cpde_nav[sdf_off + npid * 16u + (nbit >> 2u)];\n"
       @"                        mat_v = (mw >> ((nbit & 3u) * 8u)) & 0xFFu;\n"
+      @"                        let sq = (sqw >> ((nbit & 3u) * 8u)) & 0xFFu;\n"
+      @"                        dv = cpde_decode_sdf(sq, select(0u, 1u, is_s));\n"
       @"                        if (is_s) {\n"
       @"                            sol_v = 1u;\n"
       @"                            if (conj_phi) { pv = cpde_util_read(npid, n_ch, phi_ch, nbit); }\n"
@@ -658,7 +701,7 @@
       @"                }\n"
       @"            }\n"
       @"        }\n"
-      @"        sm_phi[aidx] = pv; sm_rhs[aidx] = rv; sm_tmp[aidx] = tv;\n"
+      @"        sm_phi[aidx] = pv; sm_rhs[aidx] = rv; sm_tmp[aidx] = tv; sm_sdf[aidx] = dv;\n"
       @"        sm_sol[aidx] = sol_v; sm_mat[aidx] = mat_v; sm_act[aidx] = act_v;\n"
       @"    }\n"
       @"    workgroupBarrier();\n"
@@ -698,17 +741,20 @@
       @"    var r_v: f32 = 0.0; var d_v: f32 = 0.0;\n"
       @"    var w_f = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);\n"
       @"    if (in_comp) {\n"
-      @"        d_v = diag_h;\n"
+      @"        let d_me = sm_sdf[ic];\n"
+      @"        let beta_me = select(cpde_cut_vol(sm_sol[ic], d_me), 1.0, conj_phi);\n"
+      @"        d_v = beta_me * diag_h;\n"
       @"        var nb6 = array<u32, 6>(cpde_aidx(sx+1u,sy,sz), cpde_aidx(sx-1u,sy,sz), cpde_aidx(sx,sy+1u,sz), cpde_aidx(sx,sy-1u,sz), cpde_aidx(sx,sy,sz+1u), cpde_aidx(sx,sy,sz-1u));\n"
       @"        var out6 = array<bool, 6>(lid.x == 3u, lid.x == 0u, lid.y == 3u, lid.y == 0u, lid.z == 3u, lid.z == 0u);\n"
       @"        var lap_s: f32 = 0.0;\n"
       @"        for (var d: u32 = 0u; d < 6u; d = d + 1u) {\n"
       @"            let inb = nb6[d];\n"
       @"            if (sm_sol[inb] == 0u || conj_phi) {\n"
+      @"                let ap_f = select(cpde_cut_ap(sm_sol[ic], d_me, sm_sol[inb], sm_sdf[inb]), 1.0, conj_phi);\n"
       @"                let m_nb = sm_mat[inb];\n"
       @"                let dir_nb = (lut_mode == 1) && cpde_lut_dir(m_nb);\n"
-      @"                var wf: f32 = cscale; var ok_f: bool = true;\n"
-      @"                if (lut_mode != 0) {\n"
+      @"                var wf: f32 = cscale; var ok_f: bool = ap_f > 1e-7;\n"
+      @"                if (ok_f && lut_mode != 0) {\n"
       @"                    var sig_nb: f32 = cscale;\n"
       @"                    if (lut_mode == 1) { sig_nb = sig_nb * select(cpde_lut_sigma(m_nb, sm_tmp[inb]), 1.0, dir_nb); }\n"
       @"                    else { sig_nb = sig_nb * cpde_lut_kappa(m_nb); }\n"
@@ -716,15 +762,16 @@
       @"                    else { wf = (2.0 * sig_me * sig_nb) / (sig_me + sig_nb); }\n"
       @"                }\n"
       @"                if (ok_f) {\n"
-      @"                    lap_s = lap_s + wf * (sm_phi[inb] - sm_phi[ic]);\n"
-      @"                    if (dir_nb) { d_v = d_v + wf; }\n"
+      @"                    let w_eff = wf * ap_f;\n"
+      @"                    lap_s = lap_s + w_eff * (sm_phi[inb] - sm_phi[ic]);\n"
+      @"                    if (dir_nb) { d_v = d_v + w_eff; }\n"
       @"                    else if (out6[d]) {\n"
-      @"                        if (sm_act[inb] != 0u) { w_f[d] = wf; } else { d_v = d_v + wf; }\n"
+      @"                        if (sm_act[inb] != 0u) { w_f[d] = w_eff; } else { d_v = d_v + w_eff; }\n"
       @"                    }\n"
       @"                }\n"
       @"            }\n"
       @"        }\n"
-      @"        r_v = h2 * sm_rhs[ic] + lap_s - diag_h * sm_phi[ic];\n"
+      @"        r_v = (beta_me * h2) * sm_rhs[ic] + lap_s - (beta_me * diag_h) * sm_phi[ic];\n"
       @"    }\n"
       @"    let rb = tid * 8u;\n"
       @"    sm_red[rb + 0u] = r_v; sm_red[rb + 1u] = d_v;\n"
@@ -834,7 +881,7 @@
       @"@compute @workgroup_size(4, 4, 4)\nfn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
       @"    let bdim = u32(cpde_cfg[0] + 0.5); let n_active = u32(cpde_cfg[5] + 0.5); let pool_cap = u32(cpde_cfg[6] + 0.5);\n"
       @"    let n_ch = u32(cpde_cfg[8] + 0.5); let phi_ch = u32(cpde_cfg[9] + 0.5);\n"
-      @"    let act_off = bdim * bdim * bdim + pool_cap * 24u;\n"
+      @"    let act_off = bdim * bdim * bdim + pool_cap * 40u;\n"
       @"    let tid = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
       @"    if (wid.x < n_active) {\n"
       @"        let my_bi = cpde_nav[act_off + wid.x]; let sl = cpde_nav[my_bi];\n"
@@ -1162,7 +1209,7 @@
           stride  (if is-f16? (* npairs 64) (* nch 64))
           fwords  (* pcap stride)
           c3words (if (= rks 3) fwords 4)
-          nwords  (+ ndir (+ nhdr (+ (* pcap 16) pcap)))
+          nwords  (+ ndir (+ nhdr (+ (* pcap 32) pcap)))
           cwords  (+ 20 (+ (if (> max-params 16) max-params 16) 1552))
           mwords  (max (* pcap 4) (* ndir 12))
           zslot   (Array.replicate stride &0.0f)
@@ -1960,6 +2007,7 @@
                       (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                       (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                       (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                      (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
                       cpu-p
                       (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
                       (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
@@ -1997,6 +2045,7 @@
                       (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                       (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                       (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                      (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
                       cpu-p
                       (cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
                       (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
@@ -2069,7 +2118,7 @@
         @"    let bdim = u32(vwb_cfg[0] + 0.5); let n_active = u32(vwb_cfg[1] + 0.5); let pool_cap = u32(vwb_cfg[2] + 0.5);\n"
         @"    let n_ch = u32(vwb_cfg[3] + 0.5); let temp_ch = i32(vwb_cfg[4]); let sdf_ch = i32(vwb_cfg[5]); let dmg_ch = i32(vwb_cfg[6]);\n"
         @"    let melt_dt = vwb_cfg[7];\n"
-        @"    let act_off = bdim * bdim * bdim + pool_cap * 24u;\n"
+        @"    let act_off = bdim * bdim * bdim + pool_cap * 40u;\n"
         @"    let tid = cblas_child_bit(lid.x, lid.y, lid.z);\n"
         @"    if (wid.x < n_active) {\n"
         @"        let bi = cpde_nav[act_off + wid.x]; let psl = cpde_nav[bi]; let vsl = vox_dir[bi];\n"
