@@ -124,28 +124,28 @@
   "$DECL { cpde_helmholtz_coarse_correct_c(dir, hdr, pb, mp, sp, lut, bd, nch, wm, act, na, pch, rch, tch, lmode, (float)alpha, (float)cscale, (float)h, csw); }")
 
 (deftemplate cpde-vel-div-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte)
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte) (Ptr Float) Int
        Int Int Int (Ptr Int) Int Int Int Int Int Int Double Double] ())
-  "void $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* mp, uint8_t* sp,
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* mp, uint8_t* sp, float* wk, int nwk,
               int bd, int nch, int wm, int* act, int na,
               int vx, int vy, int vz, int pch, int rch, double h, double dt)"
-  "$DECL { cpde_vel_divergence_c(dir, hdr, bf, mp, sp, bd, nch, wm, act, na, vx, vy, vz, pch, rch, (float)h, (float)dt); }")
+  "$DECL { cpde_vel_divergence_c(dir, hdr, bf, mp, sp, wk, nwk, bd, nch, wm, act, na, vx, vy, vz, pch, rch, (float)h, (float)dt); }")
 
 (deftemplate cpde-vel-sub-grad-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte)
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte) (Ptr Float) Int
        Int Int Int (Ptr Int) Int Int Int Int Int Double Double] Double)
-  "double $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* mp, uint8_t* sp,
+  "double $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* mp, uint8_t* sp, float* wk, int nwk,
                 int bd, int nch, int wm, int* act, int na,
                 int vx, int vy, int vz, int pch, double h, double dt)"
-  "$DECL { return cpde_vel_subtract_grad_p_c(dir, hdr, bf, mp, sp, bd, nch, wm, act, na, vx, vy, vz, pch, (float)h, (float)dt); }")
+  "$DECL { return cpde_vel_subtract_grad_p_c(dir, hdr, bf, mp, sp, wk, nwk, bd, nch, wm, act, na, vx, vy, vz, pch, (float)h, (float)dt); }")
 
 (deftemplate cpde-vel-max-div-c
-  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte)
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte) (Ptr Float) Int
        Int Int Int (Ptr Int) Int Int Int Int Double] Double)
-  "double $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* mp, uint8_t* sp,
+  "double $NAME(uint32_t* dir, uint32_t* hdr, float* bf, uint8_t* mp, uint8_t* sp, float* wk, int nwk,
                 int bd, int nch, int wm, int* act, int na,
                 int vx, int vy, int vz, double h)"
-  "$DECL { return cpde_vel_max_divergence_c(dir, hdr, bf, mp, sp, bd, nch, wm, act, na, vx, vy, vz, (float)h); }")
+  "$DECL { return cpde_vel_max_divergence_c(dir, hdr, bf, mp, sp, wk, nwk, bd, nch, wm, act, na, vx, vy, vz, (float)h); }")
 
 (deftemplate cpde-pack-f16-c
   (Fn [(Ptr Float) (Ptr Uint32) Int Int] ())
@@ -220,6 +220,186 @@
                 int* odil, double* opks)"
   "$DECL { return cpde_advect_char_f16_c(dir, hdr, sh, hh, dh, fpal, samb, smask, bd, nch, wm, act, na, vxc, vyc, vzc, amask, pmode, h, dt, weps, feps, odil, opks); }")
 
+(deftemplate cpde-sample-nested-geom-brick-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) Int Int
+       Double Double Double Double
+       Double Double Double Double
+       Int Int Int (Ptr Byte) (Ptr Float) (Ptr Byte)] Int)
+  "int $NAME(uint32_t* dirc, uint32_t* hdrc, uint8_t* mpc, uint8_t* spc, int bdc, int wmc,
+             double oxc, double oyc, double ozc, double hc,
+             double oxf, double oyf, double ozf, double hf,
+             int fbx, int fby, int fbz, uint8_t* omode, float* odv, uint8_t* omat)"
+  "$DECL { return cpde_sample_nested_geom_brick_c(dirc, hdrc, mpc, spc, bdc, wmc, oxc, oyc, ozc, hc, oxf, oyf, ozf, hf, fbx, fby, fbz, omode, odv, omat); }")
+
+(deftemplate cpde-scan-prolong-wake-f32-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Int Int Int
+       Double Double Double Double
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int
+       Double Double Double Double
+       Int Int Double (Ptr Byte)] Int)
+  "int $NAME(uint32_t* dirc, uint32_t* hdrc, float* scf, float* fpalc, int bdc, int nch, int wmc,
+             double oxc, double oyc, double ozc, double hc,
+             uint32_t* dirf, uint32_t* hdrf, float* fpalf, int bdf,
+             double oxf, double oyf, double ozf, double hf,
+             int cmask, int col, double weps, uint8_t* owake)"
+  "$DECL { return cpde_scan_prolong_wake_c(dirc, hdrc, scf, NULL, fpalc, bdc, nch, wmc, oxc, oyc, ozc, hc, dirf, hdrf, fpalf, bdf, oxf, oyf, ozf, hf, cmask, col, weps, owake); }")
+
+(deftemplate cpde-scan-prolong-wake-f16-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int Int Int
+       Double Double Double Double
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int
+       Double Double Double Double
+       Int Int Double (Ptr Byte)] Int)
+  "int $NAME(uint32_t* dirc, uint32_t* hdrc, uint32_t* sch, float* fpalc, int bdc, int nch, int wmc,
+             double oxc, double oyc, double ozc, double hc,
+             uint32_t* dirf, uint32_t* hdrf, float* fpalf, int bdf,
+             double oxf, double oyf, double ozf, double hf,
+             int cmask, int col, double weps, uint8_t* owake)"
+  "$DECL { return cpde_scan_prolong_wake_c(dirc, hdrc, NULL, sch, fpalc, bdc, nch, wmc, oxc, oyc, ozc, hc, dirf, hdrf, fpalf, bdf, oxf, oyf, ozf, hf, cmask, col, weps, owake); }")
+
+(deftemplate cpde-prolongate-nested-f32-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Int Int Int
+       Double Double Double Double
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int Int
+       Double Double Double Double
+       Int Int] Int)
+  "int $NAME(uint32_t* dirc, uint32_t* hdrc, float* scf, float* fpalc, int bdc, int nch, int wmc,
+             double oxc, double oyc, double ozc, double hc,
+             uint32_t* dirf, uint32_t* hdrf, float* df, int bdf, int smaskf,
+             double oxf, double oyf, double ozf, double hf,
+             int cmask, int col)"
+  "$DECL { return cpde_prolongate_nested_f32_c(dirc, hdrc, scf, fpalc, bdc, nch, wmc, oxc, oyc, ozc, hc, dirf, hdrf, df, bdf, smaskf, oxf, oyf, ozf, hf, cmask, col); }")
+
+(deftemplate cpde-prolongate-nested-f16-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Float) Int Int Int
+       Double Double Double Double
+       (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int
+       Double Double Double Double
+       Int Int] Int)
+  "int $NAME(uint32_t* dirc, uint32_t* hdrc, uint32_t* sch, float* fpalc, int bdc, int nch, int wmc,
+             double oxc, double oyc, double ozc, double hc,
+             uint32_t* dirf, uint32_t* hdrf, uint32_t* dh, int bdf, int smaskf,
+             double oxf, double oyf, double ozf, double hf,
+             int cmask, int col)"
+  "$DECL { return cpde_prolongate_nested_f16_c(dirc, hdrc, sch, fpalc, bdc, nch, wmc, oxc, oyc, ozc, hc, dirf, hdrf, dh, bdf, smaskf, oxf, oyf, ozf, hf, cmask, col); }")
+
+(deftemplate cpde-scan-restrict-wake-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) Int Double Double Double Double
+       (Ptr Uint32) Int Double Double Double Double
+       Int Int (Ptr Byte)] Int)
+  "int $NAME(uint32_t* dirc, uint32_t* hdrc, int bdc, double oxc, double oyc, double ozc, double hc,
+             uint32_t* dirf, int bdf, double oxf, double oyf, double ozf, double hf,
+             int col, int inc_ring, uint8_t* owake)"
+  "$DECL { return cpde_scan_restrict_wake_c(dirc, hdrc, bdc, oxc, oyc, ozc, hc, dirf, bdf, oxf, oyf, ozf, hf, col, inc_ring, owake); }")
+
+(deftemplate cpde-restrict-nested-f32-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) Int Int
+       Double Double Double Double
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) Int
+       Double Double Double Double
+       Int Int Int] Int)
+  "int $NAME(uint32_t* dirf, uint32_t* hdrf, float* sf, float* fpalf, uint8_t* spf, int bdf, int nch,
+             double oxf, double oyf, double ozf, double hf,
+             uint32_t* dirc, uint32_t* hdrc, float* dc, uint8_t* spc, int bdc,
+             double oxc, double oyc, double ozc, double hc,
+             int col, int cmask, int consmask)"
+  "$DECL { return cpde_restrict_nested_f32_c(dirf, hdrf, sf, fpalf, spf, bdf, nch, oxf, oyf, ozf, hf, dirc, hdrc, dc, spc, bdc, oxc, oyc, ozc, hc, col, cmask, consmask); }")
+
+(deftemplate cpde-restrict-nested-f16-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) Int Int
+       Double Double Double Double
+       (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Byte) Int
+       Double Double Double Double
+       Int Int Int] Int)
+  "int $NAME(uint32_t* dirf, uint32_t* hdrf, uint32_t* sfh, float* fpalf, uint8_t* spf, int bdf, int nch,
+             double oxf, double oyf, double ozf, double hf,
+             uint32_t* dirc, uint32_t* hdrc, uint32_t* dch, uint8_t* spc, int bdc,
+             double oxc, double oyc, double ozc, double hc,
+             int col, int cmask, int consmask)"
+  "$DECL { return cpde_restrict_nested_f16_c(dirf, hdrf, sfh, fpalf, spf, bdf, nch, oxf, oyf, ozf, hf, dirc, hdrc, dch, spc, bdc, oxc, oyc, ozc, hc, col, cmask, consmask); }")
+
+(deftemplate cpde-nested-seam-ring-vol-c
+  (Fn [Int Double Double Double Double Int Double Double Double Double Int] Int)
+  "int $NAME(int bdc, double oxc, double oyc, double ozc, double hc, int bdf, double oxf, double oyf, double ozf, double hf, int col)"
+  "$DECL { return cpde_nested_seam_ring_vol_c(bdc, oxc, oyc, ozc, hc, bdf, oxf, oyf, ozf, hf, col); }")
+
+(deftemplate cpde-nested-coarse-core-mass-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) Int Int
+       Double Double Double Double
+       Int Double Double Double Double
+       Int (Ptr Double)] ())
+  "void $NAME(uint32_t* dirc, uint32_t* hdrc, float* sc, float* fpalc, uint8_t* spc, int bdc, int nch,
+              double oxc, double oyc, double ozc, double hc,
+              int bdf, double oxf, double oyf, double ozf, double hf,
+              int col, double* omass)"
+  "$DECL { cpde_nested_coarse_core_mass_c(dirc, hdrc, sc, fpalc, spc, bdc, nch, oxc, oyc, ozc, hc, bdf, oxf, oyf, ozf, hf, col, omass); }")
+
+(deftemplate cpde-nested-collar-ring-mass-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) Int Int
+       Double Double Double Double
+       Int Double Double Double Double
+       Int (Ptr Double) (Ptr Double) Int] ())
+  "void $NAME(uint32_t* dirf, uint32_t* hdrf, float* sf, float* fpalf, uint8_t* spf, int bdf, int nch,
+              double oxf, double oyf, double ozf, double hf,
+              int bdc, double oxc, double oyc, double ozc, double hc,
+              int col, double* ocol, double* oring, int rcap)"
+  "$DECL { cpde_nested_collar_ring_mass_c(dirf, hdrf, sf, fpalf, spf, bdf, nch, oxf, oyf, ozf, hf, bdc, oxc, oyc, ozc, hc, col, ocol, oring, rcap); }")
+
+(deftemplate cpde-nested-apply-reflux-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) Int Int Int
+       Double Double Double Double
+       Int Double Double Double Double
+       Int Int (Ptr Double) (Ptr Double) Int] ())
+  "void $NAME(uint32_t* dirc, uint32_t* hdrc, float* dc, uint8_t* spc, int bdc, int nch, int wmc,
+              double oxc, double oyc, double ozc, double hc,
+              int bdf, double oxf, double oyf, double ozf, double hf,
+              int col, int rmask, double* dphi, double* rdf, int rcap)"
+  "$DECL { cpde_nested_apply_reflux_c(dirc, hdrc, dc, spc, bdc, nch, wmc, oxc, oyc, ozc, hc, bdf, oxf, oyf, ozf, hf, col, rmask, dphi, rdf, rcap); }")
+
+(deftemplate cpde-composite-nested-mass-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) Int Int
+       Double Double Double Double
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) Int
+       Double Double Double Double
+       Int Int] Double)
+  "double $NAME(uint32_t* dirc, uint32_t* hdrc, float* sc, float* fpalc, uint8_t* spc, int bdc, int nch,
+                double oxc, double oyc, double ozc, double hc,
+                uint32_t* dirf, uint32_t* hdrf, float* sf, float* fpalf, uint8_t* spf, int bdf,
+                double oxf, double oyf, double ozf, double hf,
+                int col, int ch)"
+  "$DECL { return cpde_composite_nested_mass_c(dirc, hdrc, sc, fpalc, spc, bdc, nch, oxc, oyc, ozc, hc, dirf, hdrf, sf, fpalf, spf, bdf, oxf, oyf, ozf, hf, col, ch); }")
+
+;; PDE-Blind 2-Way Berger-Colella Seam Reflux Tracker for Telescoping / Nested `PdeGrid` Pairs!
+(deftype PdeNestedSeam [
+  collar-vox     Int
+  conserve-mask  Int
+  reflux-mask    Int
+  ring-cap       Int
+  coarse-core-m0 (Array Double)
+  fine-col-base  (Array Double)
+  fine-outflow   (Array Double)
+  ring-base      (Array Double)
+  ring-cur       (Array Double)
+  ring-df        (Array Double)
+  active?        Bool
+])
+
+(defmodule PdeNestedSeam
+  (defn new [collar-vox conserve-mask reflux-mask]
+    (PdeNestedSeam.init
+      (if (> collar-vox 1) collar-vox 1)
+      conserve-mask
+      reflux-mask
+      0
+      (Array.replicate 8 &0.0)
+      (Array.replicate 8 &0.0)
+      (Array.replicate 8 &0.0)
+      (the (Array Double) [])
+      (the (Array Double) [])
+      (the (Array Double) [])
+      false))
+)
+
 (deftype PdeGrid [
   pool           RingPool
   blas           PyramidBlas64
@@ -240,14 +420,16 @@
   woken-mark     (Array Int)
   step-gen       Int
   fold-eps       Double         ;; `> 0.0` enables uniform non-zero `FOLD_BIT` state-palette folding + cut-cell preserve-sleep!
-  fold-pal       (Array Float)  ;; `64 * 8 = 512` state-palette floats (`fold_pal[pal_id * 8 + ch]`)
+  fold-pal       (Array Float)  ;; `64 * n_ch` state-palette floats (`fold_pal[pal_id * n_ch + ch]`)
   fold-used      Int            ;; Number of active `fold-pal` entries (`0..64`)
-  solid-ch-mask  Int            ;; Bitmask of conjugate `:solid-channels` (`1 << ch` diffuses inside `solid = 1` walls!)
-  solid-ambient  (Array Float)  ;; `8` ambient channel values for folded cold `CPDE_SOLID_FOLD_TAG` bricks
+  solid-ch-mask  Int            ;; Bitmask of conjugate `:solid-channels` (`1 << ch` or `-1` diffuses inside `solid = 1` walls!)
+  solid-ambient  (Array Float)  ;; `n_ch` ambient channel values for folded cold `CPDE_SOLID_FOLD_TAG` bricks
   unfolded-slots (Array Int)    ;; Newly-unfolded `RingPool` `pid`s during `apply-lifecycle!` (for surgical GPU sync!)
   buf-c          (Array Float)  ;; Lazy `0`-overhead stage-0 snapshot buffer for 3-stage `SSP-RK3` (`:integrator :rk3`)
   f16-c          (Array Uint32) ;; Lazy `0`-overhead `:f16` stage-0 snapshot buffer for 3-stage `SSP-RK3`
   sdf-pool       (Array Byte)   ;; `pool_cap * 64` sub-voxel SDF tags (`0 = binary`, `1..255 => d_vox = (q - 128) / 64.0`)
+  wall-kin       (Array Float)  ;; `8 * 10 = 80` tag-indexed 6-DOF moving-wall kinematics floats
+  wall-kin-count Int            ;; Number of active moving-wall slots (`0..8`)
 ])
 
 (defmodule PdeGrid
@@ -256,13 +438,18 @@
   (defn- byte-z [] (Byte.from-int 0))
 
   (defn- solid-ch? [g ch]
-    (not (= (Int.bit-and @(PdeGrid.solid-ch-mask g) (Int.bit-shift-left 1 ch)) 0)))
+    (let [m @(PdeGrid.solid-ch-mask g)]
+      (if (= m -1)
+        true
+        (if (or (< ch 0) (>= ch 31))
+          false
+          (not (= (Int.bit-and m (Int.bit-shift-left 1 ch)) 0))))))
 
-  ;; Create a sparse `4x4x4` `PdeGrid` with `n-channels` (`1..8`), voxel resolution
+  ;; Create a sparse `4x4x4` `PdeGrid` with `n-channels` (`>= 1`, arbitrary channel count!), voxel resolution
   ;; `requested-dim` (rounded to multiple of 16), `max-bricks` pool capacity, `cell-h`,
   ;; and `wall-mode` (`0 = periodic`, `1 = closed box`, `2 = open vacuum`).
   (defn new [n-channels requested-dim max-bricks cell-h wall-mode wake-eps sleep-eps]
-    (let [nch    (Int.clamp 1 8 n-channels)
+    (let [nch    (if (> n-channels 1) n-channels 1)
           npairs (/ (+ nch 1) 2)
           cap0   (if (> max-bricks 16) max-bricks 16)
           rp     (RingPool.new (* 64 nch) cap0)
@@ -283,8 +470,9 @@
           mp     (Array.replicate nm &bz)
           sp     (Array.replicate nm &bz)
           lut    (Array.replicate 1028 &fz)
-          fpal   (Array.replicate 512 &fz)
-          samb   (Array.replicate 8 &fz)
+          fpal   (Array.replicate (* 64 nch) &fz)
+          samb   (Array.replicate nch &fz)
+          wkin   (Array.replicate 80 &fz)
           mrk    (Array.replicate nb &0)
           h      (if (> cell-h 0.00001) cell-h 1.0)
           orig   (Vector3.init 0.0 0.0 0.0)
@@ -294,10 +482,26 @@
       (do
         (cpde-init-mat-lut-c (cinterop-f32-arr-ptr &lut))
         (PdeGrid.init rp pb nch pcap h orig wm we se 0 ba bb ha hb mp lut mrk 1
-                      0.0 fpal 0 0 samb [] [] [] sp))))
+                      0.0 fpal 0 0 samb [] [] [] sp wkin 0))))
+
+  (defn- shift-wall-kin-pivots! [g dox doy doz]
+    (let [wk  (PdeGrid.wall-kin g)
+          cnt @(PdeGrid.wall-kin-count g)]
+      (for [s 0 cnt]
+        (let [b (* s 10)]
+          (do
+            (Array.aset! wk (+ b 7) (cinterop-d2f (- (cinterop-f2d @(Array.unsafe-nth wk (+ b 7))) dox)))
+            (Array.aset! wk (+ b 8) (cinterop-d2f (- (cinterop-f2d @(Array.unsafe-nth wk (+ b 8))) doy)))
+            (Array.aset! wk (+ b 9) (cinterop-d2f (- (cinterop-f2d @(Array.unsafe-nth wk (+ b 9))) doz))))))))
 
   (defn set-origin-pos! [g pos]
-    (PdeGrid.set-origin! g @pos))
+    (let [old (PdeGrid.origin g)
+          dox (- @(Vector3.x pos) @(Vector3.x old))
+          doy (- @(Vector3.y pos) @(Vector3.y old))
+          doz (- @(Vector3.z pos) @(Vector3.z old))]
+      (do
+        (shift-wall-kin-pivots! g dox doy doz)
+        (PdeGrid.set-origin! g @pos))))
 
   ;; Enable non-zero uniform equilibrium `FOLD_BIT` state-palette folding (`fold-eps > 0.0`, `0.0` = disabled)!
   ;; Uniform `4x4x4` open bricks (`max - min <= fold-eps`) fold into `CPDE_STATE_FOLD_TAG` (`0` `RingPool` slots!),
@@ -307,7 +511,7 @@
 
   ;; Set default ambient value of channel `ch` inside cold folded `CPDE_SOLID_FOLD_TAG` bricks (e.g. `295.0` for `temp`)!
   (defn set-solid-ambient! [g ch val]
-    (when (and (>= ch 0) (< ch 8))
+    (when (and (>= ch 0) (< ch @(PdeGrid.n-ch g)))
       (Array.aset! (PdeGrid.solid-ambient g) ch (cinterop-d2f val))))
 
   (defn set-solid-channels-mask! [g mask]
@@ -502,7 +706,7 @@
           (do
             (Array.aset! (PdeGrid.mat-pool g) i bz)
             (Array.aset! (PdeGrid.sdf-pool g) i bz)))
-        (for [i 0 512] (Array.aset! (PdeGrid.fold-pal g) i 0.0f))
+        (for [i 0 (Array.length (PdeGrid.fold-pal g))] (Array.aset! (PdeGrid.fold-pal g) i 0.0f))
         (PdeGrid.set-fold-used! g 0)
         (while (> (Array.length (PdeGrid.unfolded-slots g)) 0)
           (ignore (Array.pop-back! (PdeGrid.unfolded-slots g))))
@@ -578,7 +782,7 @@
     (let [nch   @(PdeGrid.n-ch g)
           fbase (* (* pid nch) 64)
           mbase (* pid 64)
-          pbase (* (Int.bit-and pal-id 63) 8)
+          pbase (* (Int.bit-and pal-id 63) nch)
           fpal  (PdeGrid.fold-pal g)
           ba    (PdeGrid.buf-a g)
           bb    (PdeGrid.buf-b g)
@@ -643,7 +847,7 @@
         (for [p 0 used]
           (when (< found 0)
             (let [ok? true
-                  pb  (* p 8)]
+                  pb  (* p nch)]
               (do
                 (for [c 0 nch]
                   (let [df (Double.abs (- @(Array.unsafe-nth mean-vals c)
@@ -653,11 +857,10 @@
         (if (>= found 0)
           found
           (if (< used 64)
-            (let [pb (* used 8)]
+            (let [pb (* used nch)]
               (do
-                (for [c 0 8]
-                  (Array.aset! fpal (+ pb c)
-                    (if (< c nch) (cinterop-d2f @(Array.unsafe-nth mean-vals c)) 0.0f)))
+                (for [c 0 nch]
+                  (Array.aset! fpal (+ pb c) (cinterop-d2f @(Array.unsafe-nth mean-vals c))))
                 (PdeGrid.set-fold-used! g (+ used 1))
                 used))
             -1)))))
@@ -1501,7 +1704,7 @@
                 (if sch? (cinterop-f2d @(Array.unsafe-nth (PdeGrid.solid-ambient g) ch)) 0.0)
                 (if (cpde-is-state-fold sl)
                   (cinterop-f2d @(Array.unsafe-nth (PdeGrid.fold-pal g)
-                               (+ (* (cpde-state-fold-pal-id sl) 8) ch)))
+                               (+ (* (cpde-state-fold-pal-id sl) nch) ch)))
                   (if (= ch 0)
                     (* (Double.from-int (Int.bit-and (cblas-payload-int sl) 65535)) (/ 1.0 256.0))
                     0.0)))
@@ -1536,7 +1739,7 @@
               (if (cblas-fold? sl)
                 (if (cpde-is-state-fold sl)
                   (set! tot (+ tot (* 64.0 (cinterop-f2d @(Array.unsafe-nth fpal
-                                                        (+ (* (cpde-state-fold-pal-id sl) 8) ch))))))
+                                                        (+ (* (cpde-state-fold-pal-id sl) nch) ch))))))
                   (when (and sch? (cpde-is-solid-fold sl))
                     (set! tot (+ tot (* 64.0 (cinterop-f2d @(Array.unsafe-nth samb ch)))))))
                 (let [pid  (cblas-payload-int sl)
@@ -1571,7 +1774,7 @@
               (if (cblas-fold? sl)
                 (if (cpde-is-state-fold sl)
                   (set! tot (+ tot (* 64.0 (cinterop-f2d @(Array.unsafe-nth fpal
-                                                        (+ (* (cpde-state-fold-pal-id sl) 8) ch))))))
+                                                        (+ (* (cpde-state-fold-pal-id sl) nch) ch))))))
                   (when (and sch? (cpde-is-solid-fold sl))
                     (set! tot (+ tot (* 64.0 (cinterop-f2d @(Array.unsafe-nth samb ch)))))))
                 (let [pid  (cblas-payload-int sl)
@@ -1787,6 +1990,8 @@
                   (cinterop-f32-arr-ptr (src-buf g))
                   (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
                   (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+                  (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
+                  @(PdeGrid.wall-kin-count g)
                   bd nch wm
                   (cinterop-i32-arr-ptr &act) na
                   vx-ch vy-ch vz-ch p-ch div-ch h dt)
@@ -1798,6 +2003,8 @@
                     (cinterop-f32-arr-ptr (src-buf g))
                     (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
                     (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+                    (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
+                    @(PdeGrid.wall-kin-count g)
                     bd nch wm
                     (cinterop-i32-arr-ptr &act) na
                     vx-ch vy-ch vz-ch p-ch h dt))))
@@ -1944,6 +2151,8 @@
                   (cinterop-f32-arr-ptr (src-buf g))
                   (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
                   (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+                  (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
+                  @(PdeGrid.wall-kin-count g)
                   bd nch wm
                   (cinterop-i32-arr-ptr &act) na
                   vx-ch vy-ch vz-ch p-ch div-ch h dt)
@@ -1955,12 +2164,14 @@
                     (cinterop-f32-arr-ptr (src-buf g))
                     (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
                     (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+                    (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
+                    @(PdeGrid.wall-kin-count g)
                     bd nch wm
                     (cinterop-i32-arr-ptr &act) na
                     vx-ch vy-ch vz-ch p-ch h dt))))
             mdiv)))))
 
-  ;; Measure exact FVM cut-cell `max |div(u)|` across all active open cells (`u_face = 0` on solid walls)
+  ;; Measure exact FVM cut-cell `max |div_moving(u)|` across all active open cells (`u . n = v_wall . n` on moving walls)
   (defn max-divergence [g vx-ch vy-ch vz-ch]
     (let [blas (PdeGrid.blas g)
           act  (PyramidBlas64.compact-active-bricks blas)
@@ -1973,6 +2184,8 @@
           (cinterop-f32-arr-ptr (src-buf g))
           (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
           (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+          (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
+          @(PdeGrid.wall-kin-count g)
           @(PyramidBlas64.bdim blas)
           @(PdeGrid.n-ch g)
           @(PdeGrid.wall-mode g)
@@ -1998,6 +2211,127 @@
           (for [by by0 (+ by1 1)]
             (for [bx bx0 (+ bx1 1)]
               (wake-brick-at! g bx by bz gen)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tag-Indexed 6-DOF Moving Cut-Cell Wall Kinematics (`u . n = v_wall . n`)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wake all fluid boundary-layer bricks touching solid voxels of `mat-id` (`1..255`)!
+  (defn wake-moving-wall-bricks! [g mat-id]
+    (let [mid  (Int.bit-and mat-id 255)
+          blas (PdeGrid.blas g)
+          bd   @(PyramidBlas64.bdim blas)
+          dir  (PyramidBlas64.dir blas)
+          hdr  (PyramidBlas64.headers blas)
+          mp   (PdeGrid.mat-pool g)
+          uz   (u32-z)
+          gen  (+ @(PdeGrid.step-gen g) 1)]
+      (when (> mid 0)
+        (do
+          (PdeGrid.set-step-gen! g gen)
+          (for [bz 0 bd]
+            (for [by 0 bd]
+              (for [bx 0 bd]
+                (let [bi (PyramidBlas64.brick-index blas bx by bz)
+                      sl @(Array.unsafe-nth dir bi)]
+                  (when (not (Uint32.= sl uz))
+                    (let [has-m (if (cblas-fold? sl)
+                                  (and (cpde-is-solid-fold sl)
+                                       (= (Int.bit-and (cblas-payload-int sl) 255) mid))
+                                  (let [pid   (cblas-payload-int sl)
+                                        hb    (* pid 8)
+                                        slo   @(Array.unsafe-nth hdr (+ hb 2))
+                                        shi   @(Array.unsafe-nth hdr (+ hb 3))
+                                        mbase (* pid 64)
+                                        fnd   false]
+                                    (do
+                                      (for [b 0 64]
+                                        (when (and (not fnd)
+                                                   (and (cblas-bit? slo shi b)
+                                                        (= (Byte.to-int @(Array.unsafe-nth mp (+ mbase b))) mid)))
+                                          (set! fnd true)))
+                                      fnd)))]
+                      (when has-m
+                        (do
+                          (wake-brick-at! g bx by bz gen)
+                          (wake-brick-at! g (+ bx 1) by bz gen)
+                          (wake-brick-at! g (- bx 1) by bz gen)
+                          (wake-brick-at! g bx (+ by 1) bz gen)
+                          (wake-brick-at! g bx (- by 1) bz gen)
+                          (wake-brick-at! g bx by (+ bz 1) gen)
+                          (wake-brick-at! g bx by (- bz 1) gen)))))))))))))
+
+  ;; Register or update 6-DOF rigid-body wall kinematics `v_wall(x) = vlin + omega x (x - world_pivot)`
+  ;; for solid material/body tag `mat-id` (`1..255`; up to 8 active slots per `PdeGrid`)!
+  (defn set-wall-motion! [g mat-id vlin omega world-pivot]
+    (let [mid (Int.bit-and mat-id 255)]
+      (when (> mid 0)
+        (let [wk   (PdeGrid.wall-kin g)
+              cnt  @(PdeGrid.wall-kin-count g)
+              orig (PdeGrid.origin g)
+              slot -1]
+          (do
+            (for [s 0 cnt]
+              (when (and (< slot 0)
+                         (= (Double.round (cinterop-f2d @(Array.unsafe-nth wk (* s 10)))) mid))
+                (set! slot s)))
+            (when (and (< slot 0) (< cnt 8))
+              (do
+                (set! slot cnt)
+                (PdeGrid.set-wall-kin-count! g (+ cnt 1))))
+            (when (>= slot 0)
+              (let [b   (* slot 10)
+                    vx  @(Vector3.x vlin)  vy  @(Vector3.y vlin)  vz  @(Vector3.z vlin)
+                    ox  @(Vector3.x omega) oy  @(Vector3.y omega) oz  @(Vector3.z omega)
+                    px  (- @(Vector3.x world-pivot) @(Vector3.x orig))
+                    py  (- @(Vector3.y world-pivot) @(Vector3.y orig))
+                    pz  (- @(Vector3.z world-pivot) @(Vector3.z orig))
+                    spd (+ (+ (Double.abs vx) (+ (Double.abs vy) (Double.abs vz)))
+                           (+ (Double.abs ox) (+ (Double.abs oy) (Double.abs oz))))]
+                (do
+                  (Array.aset! wk (+ b 0) (cinterop-d2f (Double.from-int mid)))
+                  (Array.aset! wk (+ b 1) (cinterop-d2f vx))
+                  (Array.aset! wk (+ b 2) (cinterop-d2f vy))
+                  (Array.aset! wk (+ b 3) (cinterop-d2f vz))
+                  (Array.aset! wk (+ b 4) (cinterop-d2f ox))
+                  (Array.aset! wk (+ b 5) (cinterop-d2f oy))
+                  (Array.aset! wk (+ b 6) (cinterop-d2f oz))
+                  (Array.aset! wk (+ b 7) (cinterop-d2f px))
+                  (Array.aset! wk (+ b 8) (cinterop-d2f py))
+                  (Array.aset! wk (+ b 9) (cinterop-d2f pz))
+                  (when (> spd 0.00000001)
+                    (wake-moving-wall-bricks! g mid))))))))))
+
+  ;; Convenience helper for pure translational pistons / sliding bulkhead doors (`omega = 0`)!
+  (defn set-wall-velocity! [g mat-id vlin]
+    (let [z3 (Vector3.init 0.0 0.0 0.0)]
+      (set-wall-motion! g mat-id vlin &z3 &z3)))
+
+  (defn clear-wall-motion! [g mat-id]
+    (let [mid (Int.bit-and mat-id 255)
+          wk  (PdeGrid.wall-kin g)
+          cnt @(PdeGrid.wall-kin-count g)
+          idx -1]
+      (do
+        (for [s 0 cnt]
+          (when (and (< idx 0)
+                     (= (Double.round (cinterop-f2d @(Array.unsafe-nth wk (* s 10)))) mid))
+            (set! idx s)))
+        (when (>= idx 0)
+          (let [last (- cnt 1)]
+            (do
+              (when (< idx last)
+                (for [k 0 10]
+                  (Array.aset! wk (+ (* idx 10) k) @(Array.unsafe-nth wk (+ (* last 10) k)))))
+              (for [k 0 10]
+                (Array.aset! wk (+ (* last 10) k) 0.0f))
+              (PdeGrid.set-wall-kin-count! g last)))))))
+
+  (defn clear-all-wall-motions! [g]
+    (let [wk (PdeGrid.wall-kin g)]
+      (do
+        (for [k 0 80] (Array.aset! wk k 0.0f))
+        (PdeGrid.set-wall-kin-count! g 0))))
 
   ;; 3D Sparse Cut-Cell Godunov Fast-Sweeping Geodesic Eikonal Solver (`|grad T(x)| = 1 / F(x)`):
   ;;   - `dist-ch`: arrival-time / shortest-path distance channel `T(x)`
@@ -2279,6 +2613,11 @@
               (Array.aset! dir i @(Array.unsafe-nth &new-dir i))
               (Array.aset! (PdeGrid.woken-mark g) i 0)))
           (rebuild-pyramid-occ! blas)
+          (let [old-o (PdeGrid.origin g)]
+            (shift-wall-kin-pivots! g
+              (- @(Vector3.x &n-orig) @(Vector3.x old-o))
+              (- @(Vector3.y &n-orig) @(Vector3.y old-o))
+              (- @(Vector3.z &n-orig) @(Vector3.z old-o))))
           (PdeGrid.set-origin! g n-orig)
           (PdeGrid.set-step-gen! g (+ @(PdeGrid.step-gen g) 1))
           true))))
@@ -2307,16 +2646,28 @@
   ;; Characteristic Backtrace Advection (`CFL >> 1`, `0.0` Cross-Wall Leak!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Convert an `(Array Int)` of channel indices (e.g. `&[0 3 4 5 6]`) into a channel bitmask
+  ;; Convert an `(Array Int)` of channel indices (e.g. `&[0 3 4 5 6]`) into a channel bitmask (`-1` = all channels)
   (defn channels-to-mask [g chs-arr]
-    (let [nch  @(PdeGrid.n-ch g)
-          mask 0]
+    (let [nch   @(PdeGrid.n-ch g)
+          mask  0
+          high? false]
       (do
         (for [k 0 (Array.length chs-arr)]
           (let [c @(Array.unsafe-nth chs-arr k)]
             (when (and (>= c 0) (< c nch))
-              (set! mask (Int.bit-or mask (Int.bit-shift-left 1 c))))))
-        mask)))
+              (if (< c 31)
+                (set! mask (Int.bit-or mask (Int.bit-shift-left 1 c)))
+                (set! high? true)))))
+        (if high? -1 mask))))
+
+  (defn normalize-adv-mask [nch adv-mask]
+    (if (= adv-mask 0)
+      0
+      (if (= adv-mask -1)
+        -1
+        (if (< nch 31)
+          (Int.bit-and adv-mask (- (Int.bit-shift-left 1 nch) 1))
+          adv-mask))))
 
   ;; Wake downstream sparse `4x4x4` frontier bricks along active velocity trajectories `+v * dt / h`
   ;; (clipping against solid obstacles so bricks behind sealed 1-voxel bulkheads stay `0`-slot asleep!).
@@ -2331,7 +2682,7 @@
               bz-b  (byte-z)
               marks (Array.replicate nb &bz-b)
               nch   @(PdeGrid.n-ch g)
-              eff-m (if (= adv-mask 0) (- (Int.bit-shift-left 1 nch) 1) adv-mask)
+              eff-m (if (= adv-mask 0) -1 (normalize-adv-mask nch adv-mask))
               nmrk  (cpde-scan-advect-frontier-f32-c
                       (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
                       (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
@@ -2366,7 +2717,7 @@
   ;; Returns peak flow speed `max(|v|)`.
   (defn advect-sl-mask-ex! [g vx-ch vy-ch vz-ch adv-mask dt is-f16?]
     (let [nch   @(PdeGrid.n-ch g)
-          eff-m (Int.bit-and adv-mask (- (Int.bit-shift-left 1 nch) 1))]
+          eff-m (normalize-adv-mask nch adv-mask)]
       (if (or (= eff-m 0) (<= (Double.abs dt) 0.000000000001))
         0.0
         (do
@@ -2437,7 +2788,7 @@
   ;; and reverts cleanly to 1st-order Semi-Lagrangian near solid cut-cell boundaries (`0.0` wall ringing / leakage!).
   (defn advect-maccormack-mask-ex! [g vx-ch vy-ch vz-ch adv-mask dt is-f16?]
     (let [nch   @(PdeGrid.n-ch g)
-          eff-m (Int.bit-and adv-mask (- (Int.bit-shift-left 1 nch) 1))]
+          eff-m (normalize-adv-mask nch adv-mask)]
       (if (or (= eff-m 0) (<= (Double.abs dt) 0.000000000001))
         0.0
         (do
@@ -2577,4 +2928,649 @@
 
   (defn advect-maccormack! [g vx-ch vy-ch vz-ch chs-arr dt]
     (advect-maccormack-mask-ex! g vx-ch vy-ch vz-ch (channels-to-mask g chs-arr) dt false))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2-Way Telescoping / Nested `PdeGrid` Coupling:
+  ;;   - `sync-nested-geometry!` / `sync-nested-wall-motion!`
+  ;;   - `seed-nested-from-coarse!` / `prolongate-nested-halo!`
+  ;;   - `restrict-nested-to-coarse!`
+  ;;   - `begin-nested-step!` / `refresh-nested-halo!` / `end-nested-step!` (`PdeNestedSeam`)
+  ;;   - `composite-nested-mass`
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synchronize 6-DOF moving-wall kinematics from `g-coarse` onto `g-fine`, transforming world pivots
+  ;; into `g-fine`'s origin frame and waking touching fine boundary-layer bricks!
+  (defn sync-nested-wall-motion! [g-coarse g-fine]
+    (let [cnt  @(PdeGrid.wall-kin-count g-coarse)
+          wk-c (PdeGrid.wall-kin g-coarse)
+          wk-f (PdeGrid.wall-kin g-fine)
+          oc   (PdeGrid.origin g-coarse)
+          of   (PdeGrid.origin g-fine)
+          dx   (cinterop-d2f (- @(Vector3.x oc) @(Vector3.x of)))
+          dy   (cinterop-d2f (- @(Vector3.y oc) @(Vector3.y of)))
+          dz   (cinterop-d2f (- @(Vector3.z oc) @(Vector3.z of)))]
+      (do
+        (for [k 0 80] (Array.aset! wk-f k 0.0f))
+        (PdeGrid.set-wall-kin-count! g-fine cnt)
+        (for [s 0 cnt]
+          (let [b   (* s 10)
+                mid (Float.to-int (+ @(Array.unsafe-nth wk-c b) 0.5f))]
+            (do
+              (for [j 0 7]
+                (Array.aset! wk-f (+ b j) @(Array.unsafe-nth wk-c (+ b j))))
+              (Array.aset! wk-f (+ b 7) (+ @(Array.unsafe-nth wk-c (+ b 7)) dx))
+              (Array.aset! wk-f (+ b 8) (+ @(Array.unsafe-nth wk-c (+ b 8)) dy))
+              (Array.aset! wk-f (+ b 9) (+ @(Array.unsafe-nth wk-c (+ b 9)) dz))
+              (wake-moving-wall-bricks! g-fine mid)))))))
+
+  ;; Refine binary & smooth sub-voxel SDF (`sdf_q8`) cut-cell geometry, material LUT, conjugate solid
+  ;; channel settings, and 6-DOF moving-wall kinematics from `g-coarse` onto `g-fine`!
+  ;; Deep solid fine `4x4x4` bricks fold inline into `CPDE_SOLID_FOLD_TAG` (`0` `RingPool` slots!).
+  (defn sync-nested-geometry! [g-coarse g-fine]
+    (let [blas-c (PdeGrid.blas g-coarse)
+          blas-f (PdeGrid.blas g-fine)
+          bdc    @(PyramidBlas64.bdim blas-c)
+          bdf    @(PyramidBlas64.bdim blas-f)
+          oc     (PdeGrid.origin g-coarse)
+          of     (PdeGrid.origin g-fine)
+          hc     @(PdeGrid.cell-h g-coarse)
+          hf     @(PdeGrid.cell-h g-fine)
+          bz-b   (byte-z)
+          uz     (u32-z)
+          omode  (Array.replicate 64 &bz-b)
+          odv    (Array.replicate 64 &0.0f)
+          omat   (Array.replicate 64 &bz-b)
+          lut-c  (PdeGrid.mat-lut g-coarse)
+          lut-f  (PdeGrid.mat-lut g-fine)
+          amb-c  (PdeGrid.solid-ambient g-coarse)
+          amb-f  (PdeGrid.solid-ambient g-fine)]
+      (do
+        (for [i 0 (min (Array.length lut-c) (Array.length lut-f))]
+          (Array.aset! lut-f i @(Array.unsafe-nth lut-c i)))
+        (for [c 0 (min (Array.length amb-c) (Array.length amb-f))]
+          (Array.aset! amb-f c @(Array.unsafe-nth amb-c c)))
+        (PdeGrid.set-solid-ch-mask! g-fine @(PdeGrid.solid-ch-mask g-coarse))
+        (for [fbz 0 bdf]
+          (for [fby 0 bdf]
+            (for [fbx 0 bdf]
+              (let [code (cpde-sample-nested-geom-brick-c
+                           (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                           (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                           (cinterop-u8-arr-ptr (PdeGrid.mat-pool g-coarse))
+                           (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-coarse))
+                           bdc @(PdeGrid.wall-mode g-coarse)
+                           @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                           @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                           fbx fby fbz
+                           (cinterop-u8-arr-ptr &omode)
+                           (cinterop-f32-arr-ptr &odv)
+                           (cinterop-u8-arr-ptr &omat))
+                    fbi  (PyramidBlas64.brick-index blas-f fbx fby fbz)
+                    fsl  @(Array.unsafe-nth (PyramidBlas64.dir blas-f) fbi)]
+                (if (= code 2)
+                  (let [m0 (Byte.to-int @(Array.unsafe-nth &omat 0))]
+                    (PyramidBlas64.set-folded-brick! blas-f (PdeGrid.pool g-fine) fbx fby fbz (cpde-solid-fold-payload m0)))
+                  (if (= code 0)
+                    (if (cpde-is-solid-fold fsl)
+                      (Array.aset! (PyramidBlas64.dir blas-f) fbi uz)
+                      (when (and (not (Uint32.= fsl uz)) (not (cblas-fold? fsl)))
+                        (let [pid  (cblas-payload-int fsl)
+                              hb   (* pid 8)
+                              hdrf (PyramidBlas64.headers blas-f)
+                              slo  @(Array.unsafe-nth hdrf (+ hb 2))
+                              shi  @(Array.unsafe-nth hdrf (+ hb 3))]
+                          (when (or (not (Uint32.= slo uz)) (not (Uint32.= shi uz)))
+                            (do
+                              (Array.aset! hdrf (+ hb 2) uz)
+                              (Array.aset! hdrf (+ hb 3) uz)
+                              (for [b 0 64]
+                                (do
+                                  (Array.aset! (PdeGrid.mat-pool g-fine) (+ (* pid 64) b) bz-b)
+                                  (Array.aset! (PdeGrid.sdf-pool g-fine) (+ (* pid 64) b) bz-b)))
+                              (sync-slot-f16-both! g-fine pid)
+                              (queue-unfolded-slot! g-fine pid))))))
+                    (let [pid (ensure-unfolded-for-geom! g-fine fbx fby fbz)]
+                      (when (> pid 0)
+                        (let [hb   (* pid 8)
+                              hdrf (PyramidBlas64.headers blas-f)
+                              mpf  (PdeGrid.mat-pool g-fine)
+                              spf  (PdeGrid.sdf-pool g-fine)
+                              nch  @(PdeGrid.n-ch g-fine)
+                              fbas (* (* pid nch) 64)
+                              ba   (PdeGrid.buf-a g-fine)
+                              bb   (PdeGrid.buf-b g-fine)
+                              samb (PdeGrid.solid-ambient g-fine)]
+                          (do
+                            (for [bit 0 64]
+                              (let [md  (Byte.to-int @(Array.unsafe-nth &omode bit))
+                                    mid (Byte.to-int @(Array.unsafe-nth &omat bit))
+                                    dv  (cinterop-f2d @(Array.unsafe-nth &odv bit))]
+                                (if (= md 2)
+                                  (write-sdf-bit! g-fine pid fbx fby fbz bit dv mid false)
+                                  (let [olo @(Array.unsafe-nth hdrf (+ hb 0))
+                                        ohi @(Array.unsafe-nth hdrf (+ hb 1))
+                                        slo @(Array.unsafe-nth hdrf (+ hb 2))
+                                        shi @(Array.unsafe-nth hdrf (+ hb 3))
+                                        alo @(Array.unsafe-nth hdrf (+ hb 4))
+                                        ahi @(Array.unsafe-nth hdrf (+ hb 5))]
+                                    (do
+                                      (Array.aset! spf (+ (* pid 64) bit) bz-b)
+                                      (Array.aset! mpf (+ (* pid 64) bit) (Byte.from-int (Int.bit-and mid 255)))
+                                      (if (= md 1)
+                                        (do
+                                          (for [c 0 nch]
+                                            (let [fv  (if (solid-ch? g-fine c) @(Array.unsafe-nth samb c) 0.0f)
+                                                  idx (+ fbas (+ (* c 64) bit))]
+                                              (do (Array.aset! ba idx fv) (Array.aset! bb idx fv))))
+                                          (Array.aset! hdrf (+ hb 0) (cblas-set-lo olo bit))
+                                          (Array.aset! hdrf (+ hb 1) (cblas-set-hi ohi bit))
+                                          (Array.aset! hdrf (+ hb 2) (cblas-set-lo slo bit))
+                                          (Array.aset! hdrf (+ hb 3) (cblas-set-hi shi bit))
+                                          (if (= @(PdeGrid.solid-ch-mask g-fine) 0)
+                                            (do
+                                              (Array.aset! hdrf (+ hb 4) (cblas-clr-lo alo bit))
+                                              (Array.aset! hdrf (+ hb 5) (cblas-clr-hi ahi bit)))
+                                            (do
+                                              (Array.aset! hdrf (+ hb 4) (cblas-set-lo alo bit))
+                                              (Array.aset! hdrf (+ hb 5) (cblas-set-hi ahi bit)))))
+                                        (do
+                                          (when (not (= mid 0))
+                                            (do
+                                              (Array.aset! hdrf (+ hb 0) (cblas-set-lo olo bit))
+                                              (Array.aset! hdrf (+ hb 1) (cblas-set-hi ohi bit))))
+                                          (Array.aset! hdrf (+ hb 2) (cblas-clr-lo slo bit))
+                                          (Array.aset! hdrf (+ hb 3) (cblas-clr-hi shi bit)))))))))
+                            (sync-slot-f16-both! g-fine pid)
+                            (sync-slot-ping-pong! g-fine pid)
+                            (queue-unfolded-slot! g-fine pid)))))))))))
+        (rebuild-pyramid-occ! blas-f)
+        (sync-nested-wall-motion! g-coarse g-fine))))
+
+  (defn- sync-nested-fine-slots! [g-fine collar-vox sync-f16?]
+    (let [blas-f (PdeGrid.blas g-fine)
+          bdf    @(PyramidBlas64.bdim blas-f)
+          fdim   (* bdf 4)
+          dirf   (PyramidBlas64.dir blas-f)
+          uz     (u32-z)]
+      (for [fbz 0 bdf]
+        (for [fby 0 bdf]
+          (for [fbx 0 bdf]
+            (let [in-c (or (<= collar-vox 0)
+                           (or (< (* fbx 4) collar-vox)
+                           (or (>= (+ (* fbx 4) 3) (- fdim collar-vox))
+                           (or (< (* fby 4) collar-vox)
+                           (or (>= (+ (* fby 4) 3) (- fdim collar-vox))
+                           (or (< (* fbz 4) collar-vox)
+                               (>= (+ (* fbz 4) 3) (- fdim collar-vox))))))))]
+              (when in-c
+                (let [sl @(Array.unsafe-nth dirf (PyramidBlas64.brick-index blas-f fbx fby fbz))]
+                  (when (and (not (Uint32.= sl uz)) (not (cblas-fold? sl)))
+                    (let [pid (cblas-payload-int sl)]
+                      (do
+                        (when sync-f16? (sync-slot-f16-both! g-fine pid))
+                        (sync-slot-ping-pong! g-fine pid)
+                        (queue-unfolded-slot! g-fine pid))))))))))))
+
+  ;; Wall-safe trilinear Coarse -> Fine prolongation (`collar-vox <= 0` => seed entire open domain;
+  ;; `collar-vox > 0` => update outer `collar-vox` boundary collar only)!
+  (defn prolongate-nested-halo-ex! [g-coarse g-fine collar-vox ch-mask is-f16?]
+    (let [nch (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))]
+      (if (<= nch 0)
+        0
+        (let [blas-c (PdeGrid.blas g-coarse)
+              blas-f (PdeGrid.blas g-fine)
+              bdc    @(PyramidBlas64.bdim blas-c)
+              bdf    @(PyramidBlas64.bdim blas-f)
+              nbf    (* (* bdf bdf) bdf)
+              bz-b   (byte-z)
+              wmarks (Array.replicate nbf &bz-b)
+              oc     (PdeGrid.origin g-coarse)
+              of     (PdeGrid.origin g-fine)
+              hc     @(PdeGrid.cell-h g-coarse)
+              hf     @(PdeGrid.cell-h g-fine)
+              wmc    @(PdeGrid.wall-mode g-coarse)
+              wepsf  @(PdeGrid.wake-eps g-fine)
+              nw     (if is-f16?
+                       (do
+                         (pack-to-f16! g-coarse)
+                         (cpde-scan-prolong-wake-f16-c
+                           (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                           (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                           (cinterop-u32-arr-ptr (src-f16 g-coarse))
+                           (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-coarse))
+                           bdc nch wmc
+                           @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                           (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+                           (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+                           (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-fine))
+                           bdf @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                           ch-mask collar-vox wepsf
+                           (cinterop-u8-arr-ptr &wmarks)))
+                       (cpde-scan-prolong-wake-f32-c
+                         (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                         (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                         (cinterop-f32-arr-ptr (src-buf g-coarse))
+                         (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-coarse))
+                         bdc nch wmc
+                         @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                         (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+                         (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+                         (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-fine))
+                         bdf @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                         ch-mask collar-vox wepsf
+                         (cinterop-u8-arr-ptr &wmarks)))]
+          (do
+            (when (> nw 0)
+              (let [gen  (+ @(PdeGrid.step-gen g-fine) 1)
+                    bdf2 (* bdf bdf)]
+                (do
+                  (PdeGrid.set-step-gen! g-fine gen)
+                  (for [fbi 0 nbf]
+                    (when (not (= (Byte.to-int @(Array.unsafe-nth &wmarks fbi)) 0))
+                      (let [fbz (/ fbi bdf2)
+                            rem (- fbi (* fbz bdf2))
+                            fby (/ rem bdf)
+                            fbx (- rem (* fby bdf))]
+                        (do
+                          (wake-brick-at! g-fine fbx fby fbz gen)
+                          (wake-brick-at! g-fine (- fbx 1) fby fbz gen)
+                          (wake-brick-at! g-fine (+ fbx 1) fby fbz gen)
+                          (wake-brick-at! g-fine fbx (- fby 1) fbz gen)
+                          (wake-brick-at! g-fine fbx (+ fby 1) fbz gen)
+                          (wake-brick-at! g-fine fbx fby (- fbz 1) gen)
+                          (wake-brick-at! g-fine fbx fby (+ fbz 1) gen))))))))
+            (if is-f16?
+              (let [_   (pack-to-f16! g-fine)
+                    cnt (cpde-prolongate-nested-f16-c
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                          (cinterop-u32-arr-ptr (src-f16 g-coarse))
+                          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-coarse))
+                          bdc nch wmc
+                          @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+                          (cinterop-u32-arr-ptr (src-f16 g-fine))
+                          bdf @(PdeGrid.solid-ch-mask g-fine)
+                          @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                          ch-mask collar-vox)]
+                (do
+                  (unpack-from-f16! g-fine)
+                  (sync-nested-fine-slots! g-fine collar-vox false)
+                  cnt))
+              (let [cnt (cpde-prolongate-nested-f32-c
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                          (cinterop-f32-arr-ptr (src-buf g-coarse))
+                          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-coarse))
+                          bdc nch wmc
+                          @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+                          (cinterop-f32-arr-ptr (src-buf g-fine))
+                          bdf @(PdeGrid.solid-ch-mask g-fine)
+                          @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                          ch-mask collar-vox)]
+                (do
+                  (sync-nested-fine-slots! g-fine collar-vox true)
+                  cnt))))))))
+
+  (defn prolongate-nested-halo! [g-coarse g-fine collar-vox]
+    (prolongate-nested-halo-ex! g-coarse g-fine collar-vox 0 false))
+
+  (defn seed-nested-from-coarse-ex! [g-coarse g-fine ch-mask is-f16?]
+    (prolongate-nested-halo-ex! g-coarse g-fine 0 ch-mask is-f16?))
+
+  (defn seed-nested-from-coarse! [g-coarse g-fine]
+    (prolongate-nested-halo-ex! g-coarse g-fine 0 0 false))
+
+  (defn- wake-coarse-for-nested! [g-coarse g-fine collar-vox include-ring?]
+    (let [blas-c (PdeGrid.blas g-coarse)
+          blas-f (PdeGrid.blas g-fine)
+          bdc    @(PyramidBlas64.bdim blas-c)
+          bdf    @(PyramidBlas64.bdim blas-f)
+          nbc    (* (* bdc bdc) bdc)
+          bz-b   (byte-z)
+          wmarks (Array.replicate nbc &bz-b)
+          oc     (PdeGrid.origin g-coarse)
+          of     (PdeGrid.origin g-fine)
+          nw     (cpde-scan-restrict-wake-c
+                   (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                   (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                   bdc @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+                   (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+                   bdf @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+                   collar-vox (if include-ring? 1 0)
+                   (cinterop-u8-arr-ptr &wmarks))]
+      (when (> nw 0)
+        (let [gen  (+ @(PdeGrid.step-gen g-coarse) 1)
+              bdc2 (* bdc bdc)]
+          (do
+            (PdeGrid.set-step-gen! g-coarse gen)
+            (for [cbi 0 nbc]
+              (when (not (= (Byte.to-int @(Array.unsafe-nth &wmarks cbi)) 0))
+                (let [cbz (/ cbi bdc2)
+                      rem (- cbi (* cbz bdc2))
+                      cby (/ rem bdc)
+                      cbx (- rem (* cby bdc))]
+                  (do
+                    (wake-brick-at! g-coarse cbx cby cbz gen)
+                    (wake-brick-at! g-coarse (- cbx 1) cby cbz gen)
+                    (wake-brick-at! g-coarse (+ cbx 1) cby cbz gen)
+                    (wake-brick-at! g-coarse cbx (- cby 1) cbz gen)
+                    (wake-brick-at! g-coarse cbx (+ cby 1) cbz gen)
+                    (wake-brick-at! g-coarse cbx cby (- cbz 1) gen)
+                    (wake-brick-at! g-coarse cbx cby (+ cbz 1) gen))))))))))
+
+  (defn- sync-coarse-nested-slots! [g-coarse g-fine pad-vox sync-f16?]
+    (let [oc   (PdeGrid.origin g-coarse)
+          of   (PdeGrid.origin g-fine)
+          hc   @(PdeGrid.cell-h g-coarse)
+          hf   @(PdeGrid.cell-h g-fine)
+          fsp  (* (Double.from-int (dim g-fine)) hf)
+          cdim (dim g-coarse)
+          cx0  (Int.clamp 0 (- cdim 1) (- (Double.round (Double.floor (/ (- @(Vector3.x of) @(Vector3.x oc)) hc))) pad-vox))
+          cx1  (Int.clamp 0 (- cdim 1) (+ (Double.round (Double.ceil  (/ (- (+ @(Vector3.x of) fsp) @(Vector3.x oc)) hc))) pad-vox))
+          cy0  (Int.clamp 0 (- cdim 1) (- (Double.round (Double.floor (/ (- @(Vector3.y of) @(Vector3.y oc)) hc))) pad-vox))
+          cy1  (Int.clamp 0 (- cdim 1) (+ (Double.round (Double.ceil  (/ (- (+ @(Vector3.y of) fsp) @(Vector3.y oc)) hc))) pad-vox))
+          cz0  (Int.clamp 0 (- cdim 1) (- (Double.round (Double.floor (/ (- @(Vector3.z of) @(Vector3.z oc)) hc))) pad-vox))
+          cz1  (Int.clamp 0 (- cdim 1) (+ (Double.round (Double.ceil  (/ (- (+ @(Vector3.z of) fsp) @(Vector3.z oc)) hc))) pad-vox))
+          blas (PdeGrid.blas g-coarse)
+          bd   @(PyramidBlas64.bdim blas)
+          bx0  (Int.clamp 0 (- bd 1) (/ cx0 4))
+          bx1  (Int.clamp 0 (- bd 1) (/ cx1 4))
+          by0  (Int.clamp 0 (- bd 1) (/ cy0 4))
+          by1  (Int.clamp 0 (- bd 1) (/ cy1 4))
+          bz0  (Int.clamp 0 (- bd 1) (/ cz0 4))
+          bz1  (Int.clamp 0 (- bd 1) (/ cz1 4))
+          uz   (u32-z)]
+      (for [bz bz0 (+ bz1 1)]
+        (for [by by0 (+ by1 1)]
+          (for [bx bx0 (+ bx1 1)]
+            (let [sl @(Array.unsafe-nth (PyramidBlas64.dir blas) (PyramidBlas64.brick-index blas bx by bz))]
+              (when (and (not (Uint32.= sl uz)) (not (cblas-fold? sl)))
+                (let [pid (cblas-payload-int sl)]
+                  (do
+                    (when sync-f16? (sync-slot-f16-both! g-coarse pid))
+                    (sync-slot-ping-pong! g-coarse pid)
+                    (queue-unfolded-slot! g-coarse pid))))))))))
+
+  ;; Beta-weighted conservative (`conserve-mask` bit = 1 => `sum(w_ov * beta_f * u_f) / beta_c`) and
+  ;; intensive (`conserve-mask` bit = 0 => `sum(w_ov * beta_f * u_f) / sum(w_ov * beta_f)`) Fine -> Coarse restriction!
+  (defn restrict-nested-to-coarse-ex! [g-fine g-coarse collar-vox ch-mask conserve-mask is-f16?]
+    (let [nch (min @(PdeGrid.n-ch g-fine) @(PdeGrid.n-ch g-coarse))]
+      (if (<= nch 0)
+        0
+        (let [_      (wake-coarse-for-nested! g-coarse g-fine collar-vox false)
+              blas-f (PdeGrid.blas g-fine)
+              blas-c (PdeGrid.blas g-coarse)
+              bdf    @(PyramidBlas64.bdim blas-f)
+              bdc    @(PyramidBlas64.bdim blas-c)
+              of     (PdeGrid.origin g-fine)
+              oc     (PdeGrid.origin g-coarse)
+              hf     @(PdeGrid.cell-h g-fine)
+              hc     @(PdeGrid.cell-h g-coarse)]
+          (if is-f16?
+            (do
+              (pack-to-f16! g-fine)
+              (pack-to-f16! g-coarse)
+              (let [cnt (cpde-restrict-nested-f16-c
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+                          (cinterop-u32-arr-ptr (src-f16 g-fine))
+                          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-fine))
+                          (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-fine))
+                          bdf nch @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                          (cinterop-u32-arr-ptr (src-f16 g-coarse))
+                          (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-coarse))
+                          bdc @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                          collar-vox ch-mask conserve-mask)]
+                (do
+                  (unpack-from-f16! g-coarse)
+                  (sync-coarse-nested-slots! g-coarse g-fine 0 false)
+                  cnt)))
+            (let [cnt (cpde-restrict-nested-f32-c
+                        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+                        (cinterop-f32-arr-ptr (src-buf g-fine))
+                        (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-fine))
+                        (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-fine))
+                        bdf nch @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                        (cinterop-f32-arr-ptr (src-buf g-coarse))
+                        (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-coarse))
+                        bdc @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                        collar-vox ch-mask conserve-mask)]
+              (do
+                (sync-coarse-nested-slots! g-coarse g-fine 0 true)
+                cnt)))))))
+
+  (defn restrict-nested-to-coarse! [g-fine g-coarse collar-vox conserve-mask]
+    (restrict-nested-to-coarse-ex! g-fine g-coarse collar-vox 0 conserve-mask false))
+
+  (defn- ensure-seam-ring-cap! [seam g-coarse g-fine]
+    (let [nch  (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+          bdc  (bdim g-coarse)
+          bdf  (bdim g-fine)
+          oc   (PdeGrid.origin g-coarse)
+          of   (PdeGrid.origin g-fine)
+          rvol (cpde-nested-seam-ring-vol-c
+                 bdc @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+                 bdf @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+                 @(PdeNestedSeam.collar-vox seam))
+          need (* rvol (max 1 nch))]
+      (do
+        (when (< (Array.length (PdeNestedSeam.coarse-core-m0 seam)) nch)
+          (do
+            (PdeNestedSeam.set-coarse-core-m0! seam (Array.replicate nch &0.0))
+            (PdeNestedSeam.set-fine-col-base!  seam (Array.replicate nch &0.0))
+            (PdeNestedSeam.set-fine-outflow!   seam (Array.replicate nch &0.0))))
+        (when (or (> rvol @(PdeNestedSeam.ring-cap seam))
+                  (< (Array.length (PdeNestedSeam.ring-base seam)) need))
+          (do
+            (PdeNestedSeam.set-ring-cap! seam rvol)
+            (PdeNestedSeam.set-ring-base! seam (Array.replicate need &0.0))
+            (PdeNestedSeam.set-ring-cur!  seam (Array.replicate need &0.0))
+            (PdeNestedSeam.set-ring-df!   seam (Array.replicate need &0.0))))
+        rvol)))
+
+  (defn- accumulate-seam-collar-delta! [seam g-coarse g-fine]
+    (let [nch    (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+          blas-f (PdeGrid.blas g-fine)
+          blas-c (PdeGrid.blas g-coarse)
+          of     (PdeGrid.origin g-fine)
+          oc     (PdeGrid.origin g-coarse)
+          rcap   @(PdeNestedSeam.ring-cap seam)
+          col-m  (Array.replicate (max 1 nch) &0.0)
+          fbase  (PdeNestedSeam.fine-col-base seam)
+          fout   (PdeNestedSeam.fine-outflow seam)
+          rbase  (PdeNestedSeam.ring-base seam)
+          rcur   (PdeNestedSeam.ring-cur seam)
+          rdf    (PdeNestedSeam.ring-df seam)]
+      (do
+        (cpde-nested-collar-ring-mass-c
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+          (cinterop-f32-arr-ptr (src-buf g-fine))
+          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-fine))
+          (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-fine))
+          @(PyramidBlas64.bdim blas-f) nch
+          @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+          @(PyramidBlas64.bdim blas-c)
+          @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+          @(PdeNestedSeam.collar-vox seam)
+          (cinterop-f64-arr-ptr &col-m)
+          (cinterop-f64-arr-ptr rcur)
+          rcap)
+        (for [c 0 nch]
+          (Array.aset! fout c
+            (+ @(Array.unsafe-nth fout c)
+               (- @(Array.unsafe-nth &col-m c) @(Array.unsafe-nth fbase c)))))
+        (let [nw (* rcap nch)]
+          (for [k 0 nw]
+            (Array.aset! rdf k
+              (+ @(Array.unsafe-nth rdf k)
+                 (- @(Array.unsafe-nth rcur k) @(Array.unsafe-nth rbase k)))))))))
+
+  ;; Begin a 2-way refluxed macro-step `[t, t + dt_c]`:
+  ;;   1. Snapshots `g-coarse` core mass at `t`,
+  ;;   2. Prolongates `g-coarse(t)` into `g-fine`'s outer `collar-vox` halo (setting `g-fine` closed-box `wall-mode = 1`
+  ;;      so fine flux entering the outer collar cannot leak out of `g-fine` between prolongations!),
+  ;;   3. Snapshots `g-fine`'s collar mass baseline (`M_f_collar^prolong` + per-ring-cell distribution).
+  (defn begin-nested-step! [seam g-coarse g-fine]
+    (let [nch    (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+          rvol   (ensure-seam-ring-cap! seam g-coarse g-fine)
+          rcap   @(PdeNestedSeam.ring-cap seam)
+          col    @(PdeNestedSeam.collar-vox seam)
+          blas-c (PdeGrid.blas g-coarse)
+          blas-f (PdeGrid.blas g-fine)
+          oc     (PdeGrid.origin g-coarse)
+          of     (PdeGrid.origin g-fine)
+          fout   (PdeNestedSeam.fine-outflow seam)
+          rdf    (PdeNestedSeam.ring-df seam)]
+      (when (and (> nch 0) (> rvol 0))
+        (do
+          (PdeGrid.set-wall-mode! g-fine 1)
+          (cpde-nested-coarse-core-mass-c
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+            (cinterop-f32-arr-ptr (src-buf g-coarse))
+            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-coarse))
+            (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-coarse))
+            @(PyramidBlas64.bdim blas-c) nch
+            @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+            @(PyramidBlas64.bdim blas-f)
+            @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+            col
+            (cinterop-f64-arr-ptr (PdeNestedSeam.coarse-core-m0 seam)))
+          (ignore (prolongate-nested-halo! g-coarse g-fine col))
+          (for [c 0 nch] (Array.aset! fout c 0.0))
+          (for [k 0 (* rcap nch)] (Array.aset! rdf k 0.0))
+          (cpde-nested-collar-ring-mass-c
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+            (cinterop-f32-arr-ptr (src-buf g-fine))
+            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-fine))
+            (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-fine))
+            @(PyramidBlas64.bdim blas-f) nch
+            @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+            @(PyramidBlas64.bdim blas-c)
+            @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+            col
+            (cinterop-f64-arr-ptr (PdeNestedSeam.fine-col-base seam))
+            (cinterop-f64-arr-ptr (PdeNestedSeam.ring-base seam))
+            rcap)
+          (PdeNestedSeam.set-active?! seam true)))))
+
+  ;; Mid-macrostep fine halo refresh (accumulates fine flux crossed so far before re-prolongating `g-fine`'s collar!).
+  (defn refresh-nested-halo! [seam g-coarse g-fine]
+    (when @(PdeNestedSeam.active? seam)
+      (let [nch    (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+            rcap   @(PdeNestedSeam.ring-cap seam)
+            col    @(PdeNestedSeam.collar-vox seam)
+            blas-f (PdeGrid.blas g-fine)
+            blas-c (PdeGrid.blas g-coarse)
+            of     (PdeGrid.origin g-fine)
+            oc     (PdeGrid.origin g-coarse)]
+        (do
+          (accumulate-seam-collar-delta! seam g-coarse g-fine)
+          (ignore (prolongate-nested-halo! g-coarse g-fine col))
+          (cpde-nested-collar-ring-mass-c
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+            (cinterop-f32-arr-ptr (src-buf g-fine))
+            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-fine))
+            (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-fine))
+            @(PyramidBlas64.bdim blas-f) nch
+            @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+            @(PyramidBlas64.bdim blas-c)
+            @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+            col
+            (cinterop-f64-arr-ptr (PdeNestedSeam.fine-col-base seam))
+            (cinterop-f64-arr-ptr (PdeNestedSeam.ring-base seam))
+            rcap)))))
+
+  ;; Complete a 2-way refluxed macro-step `[t, t + dt_c]`:
+  ;;   1. Harvests net fine outflow `Phi_f` into the collar and net coarse outflow `Phi_c = M_c(t) - M_c^{pre}(t+dt_c)`,
+  ;;   2. Restricts `g-fine`'s interior core onto `g-coarse` (`conserve-mask`),
+  ;;   3. Applies exact Berger-Colella seam reflux `Delta Phi = Phi_f - Phi_c` onto the 1-coarse-cell ring around the core!
+  (defn end-nested-step! [seam g-coarse g-fine]
+    (when @(PdeNestedSeam.active? seam)
+      (let [nch    (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+            col    @(PdeNestedSeam.collar-vox seam)
+            cmask  @(PdeNestedSeam.conserve-mask seam)
+            rmask  @(PdeNestedSeam.reflux-mask seam)
+            rcap   @(PdeNestedSeam.ring-cap seam)
+            blas-c (PdeGrid.blas g-coarse)
+            blas-f (PdeGrid.blas g-fine)
+            oc     (PdeGrid.origin g-coarse)
+            of     (PdeGrid.origin g-fine)
+            m0     (PdeNestedSeam.coarse-core-m0 seam)
+            m1     (Array.replicate (max 1 nch) &0.0)
+            fout   (PdeNestedSeam.fine-outflow seam)
+            dphi   (Array.replicate (max 1 nch) &0.0)]
+        (do
+          (accumulate-seam-collar-delta! seam g-coarse g-fine)
+          (cpde-nested-coarse-core-mass-c
+            (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+            (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+            (cinterop-f32-arr-ptr (src-buf g-coarse))
+            (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-coarse))
+            (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-coarse))
+            @(PyramidBlas64.bdim blas-c) nch
+            @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+            @(PyramidBlas64.bdim blas-f)
+            @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+            col
+            (cinterop-f64-arr-ptr &m1))
+          (for [c 0 nch]
+            (let [phi-c (- @(Array.unsafe-nth m0 c) @(Array.unsafe-nth &m1 c))
+                  phi-f @(Array.unsafe-nth fout c)]
+              (Array.aset! &dphi c (- phi-f phi-c))))
+          (wake-coarse-for-nested! g-coarse g-fine col (not (= rmask 0)))
+          (ignore (restrict-nested-to-coarse! g-fine g-coarse col cmask))
+          (when (not (= rmask 0))
+            (do
+              (cpde-nested-apply-reflux-c
+                (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                (cinterop-f32-arr-ptr (src-buf g-coarse))
+                (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-coarse))
+                @(PyramidBlas64.bdim blas-c) nch @(PdeGrid.wall-mode g-coarse)
+                @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+                @(PyramidBlas64.bdim blas-f)
+                @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+                col rmask
+                (cinterop-f64-arr-ptr &dphi)
+                (cinterop-f64-arr-ptr (PdeNestedSeam.ring-df seam))
+                rcap)
+              (sync-coarse-nested-slots! g-coarse g-fine 1 true)))
+          (PdeNestedSeam.set-active?! seam false)))))
+
+  ;; Compute exact composite multi-resolution integral `int_{Omega_c \ Omega_seam} beta_c u_c dV + int_{Omega_seam} beta_f u_f dV`!
+  (defn composite-nested-mass [g-coarse g-fine collar-vox ch]
+    (let [nch    (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+          blas-c (PdeGrid.blas g-coarse)
+          blas-f (PdeGrid.blas g-fine)
+          oc     (PdeGrid.origin g-coarse)
+          of     (PdeGrid.origin g-fine)]
+      (cpde-composite-nested-mass-c
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+        (cinterop-f32-arr-ptr (src-buf g-coarse))
+        (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-coarse))
+        (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-coarse))
+        @(PyramidBlas64.bdim blas-c) nch
+        @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) @(PdeGrid.cell-h g-coarse)
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-f))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-f))
+        (cinterop-f32-arr-ptr (src-buf g-fine))
+        (cinterop-f32-arr-ptr (PdeGrid.fold-pal g-fine))
+        (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-fine))
+        @(PyramidBlas64.bdim blas-f)
+        @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
+        collar-vox ch)))
 )

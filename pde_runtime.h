@@ -7,15 +7,15 @@
  * `6x6x6`-Apron PDE Runtime & Sparse Cut-Cell Poisson / Electrode Solver.
  *
  * Design:
- *   - Up to `CPDE_MAX_CH = 8` `float` channels per voxel inside active `4x4x4`
- *     bricks (`0` bytes in `P = 0` vacuum / quiescent space; `0` pool slots for
- *     100%-solid `FOLD_BIT` obstacle bricks!).
+ *   - Arbitrary `n_ch >= 1` `float` (or `:storage :f16` `pack2x16float`) channels
+ *     per voxel inside active `4x4x4` bricks (`0` bytes in `P = 0` vacuum /
+ *     quiescent space; `0` pool slots for 100%-solid `FOLD_BIT` obstacle bricks!).
  *   - Ping-pong out-of-place brick stepping (`src_pool -> dst_pool` across ONLY
  *     `n_active` awake bricks) guarantees 100% order-independence & exact flux
  *     antisymmetry across `4x4x4` brick faces on both CPU and 64-thread WebGPU.
- *   - Shared `6x6x6` (`216`-cell) apron loader populates `apron_u[ch][216]`,
- *     `apron_solid[216]`, and `apron_mat[216]` with identical boundary rules to
- *     the generated `@workgroup_size(4, 4, 4)` WGSL compute shader.
+ *   - Shared `6x6x6` (`216`-cell) / `8x8x8` (`512`-cell) apron loader populates
+ *     `apron_u[ch][avox]`, `apron_solid[avox]`, and `apron_mat[avox]` with identical
+ *     boundary rules to the generated `@workgroup_size(4, 4, 4)` WGSL compute shader.
  * ============================================================================ */
 
 #include <math.h>
@@ -25,7 +25,7 @@
 #include <string.h>
 #include "../carp-slab/carp_interop.h"
 
-#define CPDE_MAX_CH          8
+#define CPDE_STACK_CH        16   /* Inline stack fast-path threshold; larger `n_ch` auto-allocates on heap */
 #define CPDE_BRICK_DIM       4
 #define CPDE_BRICK_VOX       64
 #define CPDE_APRON_DIM       6
@@ -34,12 +34,31 @@
 #define CPDE_APRON8_VOX      512
 #define CPDE_MAT_LUT_WORDS   1024 /* 256 materials * 4 floats: [sigma, kappa, tensile_scale, is_dirichlet] */
 #define CPDE_FOLD_PAL_CAP    64
-#define CPDE_FOLD_PAL_WORDS  512  /* 64 state-palette slots * 8 channels */
+#define CPDE_WALL_KIN_CAP    8
+#define CPDE_WALL_KIN_STRIDE 10
+#define CPDE_WALL_KIN_WORDS  80   /* 8 moving-wall slots * 10 floats: [mat_id, vx, vy, vz, ox, oy, oz, px_g, py_g, pz_g] */
 #define CPDE_FOLD_BIT        0x80000000u
 #define CPDE_PAYLOAD30       0x3FFFFFFFu
 #define CPDE_FOLD_TAG_MASK   0x3FFF0000u
 #define CPDE_SOLID_FOLD_TAG  0x3FFF0000u /* Upper tag for 100%-solid FOLD_BIT bricks; low 8 bits = mat_id */
 #define CPDE_STATE_FOLD_TAG  0x3FFE0000u /* Upper tag for 100%-open uniform non-zero FOLD_BIT bricks; low 6 bits = pal_id */
+
+/* Explicit channel-set bitmask (`solid_mask`, `conserve_mask`, `reflux_mask`):
+ * `0` = none, `-1` = all channels `0..n_ch-1` (any `n_ch >= 1`), else bit `ch` (`0..30`). */
+static inline bool cpde_bits_has_ch(int mask, int ch) {
+    if (mask == 0) return false;
+    if (mask == -1) return true;
+    if (ch < 0 || ch >= 32) return false;
+    return (((uint32_t)mask >> (uint32_t)ch) & 1u) != 0u;
+}
+
+/* Optional channel filter mask (`ch_mask`, `adv_mask`):
+ * `0` or `-1` = all channels `0..n_ch-1` (any `n_ch >= 1`!), else bit `ch` (`0..30`). */
+static inline bool cpde_filter_has_ch(int mask, int ch) {
+    if (mask == 0 || mask == -1) return true;
+    if (ch < 0 || ch >= 32) return false;
+    return (((uint32_t)mask >> (uint32_t)ch) & 1u) != 0u;
+}
 
 static inline int cpde_apron_idx(int sx, int sy, int sz) {
     return (sz * CPDE_APRON_DIM + sy) * CPDE_APRON_DIM + sx;
@@ -247,6 +266,154 @@ static inline float cpde_cut_normal_comp(const float* sdf_ap, int adim, int sx, 
     return ((comp == 0) ? gx : ((comp == 1) ? gy : gz)) * inv_l;
 }
 
+/* ============================================================================
+ * Tag-Indexed 6-DOF Moving Cut-Cell Wall Kinematics (`u . n = v_wall . n`)
+ *   - Up to `CPDE_WALL_KIN_CAP = 8` solid material/body tags (`mat_id in 1..255`),
+ *     each storing `[mat_id, vlin_x, vlin_y, vlin_z, omg_x, omg_y, omg_z, piv_x_g, piv_y_g, piv_z_g]`
+ *     where `(piv_x_g, piv_y_g, piv_z_g) = world_pivot - grid.origin`.
+ *   - Exact FVM cut-face plane flux `F_{+-d} = alpha_{+-d} u_{+-d} + (1 - alpha_{+-d}) v_{wall,d}(x_{f,+-d})`
+ *     preserves `div(v_wall) == 0` to machine precision on arbitrary tilted/curved smooth SDF boundaries!
+ * ============================================================================ */
+static inline void cpde_eval_wall_vel_mat(
+    const float* wall_kin, int n_wkin, int mat_id,
+    float rx_g, float ry_g, float rz_g,
+    float* out_vx, float* out_vy, float* out_vz
+) {
+    *out_vx = 0.0f; *out_vy = 0.0f; *out_vz = 0.0f;
+    if (!wall_kin || n_wkin <= 0 || mat_id <= 0) return;
+    const int lim = (n_wkin < CPDE_WALL_KIN_CAP) ? n_wkin : CPDE_WALL_KIN_CAP;
+    for (int s = 0; s < lim; s++) {
+        const float* wk = &wall_kin[s * CPDE_WALL_KIN_STRIDE];
+        int mid = (int)(wk[0] + 0.5f);
+        if (mid == mat_id) {
+            float dx = rx_g - wk[7], dy = ry_g - wk[8], dz = rz_g - wk[9];
+            *out_vx = wk[1] + (wk[5] * dz - wk[6] * dy);
+            *out_vy = wk[2] + (wk[6] * dx - wk[4] * dz);
+            *out_vz = wk[3] + (wk[4] * dy - wk[5] * dx);
+            return;
+        }
+    }
+}
+
+static inline int cpde_face_solid_mat_apron(
+    const uint8_t* sol_ap, const uint8_t* mat_ap,
+    int adim, int sx, int sy, int sz, int inb
+) {
+    if (sol_ap[inb]) return (int)mat_ap[inb];
+    const int ad1 = adim - 1;
+    int best_d2 = 100;
+    int best_m  = 0;
+    int nbx = inb % adim, ntp = inb / adim, nby = ntp % adim, nbz = ntp / adim;
+    for (int dz = -1; dz <= 1; dz++) {
+        int qz = sz + dz;
+        if (qz < 0 || qz > ad1) continue;
+        for (int dy = -1; dy <= 1; dy++) {
+            int qy = sy + dy;
+            if (qy < 0 || qy > ad1) continue;
+            for (int dx = -1; dx <= 1; dx++) {
+                int qx = sx + dx;
+                if (qx < 0 || qx > ad1) continue;
+                int qi = cpde_apron_idx_d(adim, qx, qy, qz);
+                if (sol_ap[qi]) {
+                    int d2 = (dx * dx + dy * dy + dz * dz) * 2
+                           + ((qx - nbx) * (qx - nbx) + (qy - nby) * (qy - nby) + (qz - nbz) * (qz - nbz));
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_m  = (int)mat_ap[qi];
+                    }
+                }
+            }
+        }
+    }
+    return best_m;
+}
+
+static inline float cpde_wall_vel_face_apron(
+    const float* wall_kin, int n_wkin,
+    const uint8_t* sol_ap, const uint8_t* mat_ap,
+    int adim, int sx, int sy, int sz, int inb,
+    int axis, float face_off,
+    int gx, int gy, int gz, float cell_h
+) {
+    if (!wall_kin || n_wkin <= 0) return 0.0f;
+    int mid = cpde_face_solid_mat_apron(sol_ap, mat_ap, adim, sx, sy, sz, inb);
+    if (mid <= 0) return 0.0f;
+    float rx = ((float)gx + 0.5f + ((axis == 0) ? face_off : 0.0f)) * cell_h;
+    float ry = ((float)gy + 0.5f + ((axis == 1) ? face_off : 0.0f)) * cell_h;
+    float rz = ((float)gz + 0.5f + ((axis == 2) ? face_off : 0.0f)) * cell_h;
+    float wx, wy, wz;
+    cpde_eval_wall_vel_mat(wall_kin, n_wkin, mid, rx, ry, rz, &wx, &wy, &wz);
+    return (axis == 0) ? wx : ((axis == 1) ? wy : wz);
+}
+
+static inline float cpde_wall_vel_cell_comp_apron(
+    const float* wall_kin, int n_wkin,
+    const uint8_t* sol_ap, const uint8_t* mat_ap, const float* sdf_ap,
+    int adim, int halo, int bx, int by, int bz, int ai,
+    float cell_h, int comp
+) {
+    if (!wall_kin || n_wkin <= 0) return 0.0f;
+    int sx = ai % adim, tp = ai / adim, sy = tp % adim, sz = tp / adim;
+    int gx = bx * 4 + sx - halo, gy = by * 4 + sy - halo, gz = bz * 4 + sz - halo;
+    float rx = ((float)gx + 0.5f) * cell_h;
+    float ry = ((float)gy + 0.5f) * cell_h;
+    float rz = ((float)gz + 0.5f) * cell_h;
+    if (sol_ap[ai]) {
+        float wx, wy, wz;
+        cpde_eval_wall_vel_mat(wall_kin, n_wkin, (int)mat_ap[ai], rx, ry, rz, &wx, &wy, &wz);
+        return (comp == 0) ? wx : ((comp == 1) ? wy : wz);
+    }
+    const int ad1 = adim - 1;
+    const int nb6[6] = {
+        cpde_apron_idx_d(adim, (sx + 1 <= ad1) ? (sx + 1) : ad1, sy, sz),
+        cpde_apron_idx_d(adim, (sx - 1 >= 0)   ? (sx - 1) : 0,   sy, sz),
+        cpde_apron_idx_d(adim, sx, (sy + 1 <= ad1) ? (sy + 1) : ad1, sz),
+        cpde_apron_idx_d(adim, sx, (sy - 1 >= 0)   ? (sy - 1) : 0,   sz),
+        cpde_apron_idx_d(adim, sx, sy, (sz + 1 <= ad1) ? (sz + 1) : ad1),
+        cpde_apron_idx_d(adim, sx, sy, (sz - 1 >= 0)   ? (sz - 1) : 0)
+    };
+    const int ax6[6]  = {0, 0, 1, 1, 2, 2};
+    const float of6[6] = {0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f};
+    float dc = sdf_ap ? sdf_ap[ai] : 1.0f;
+    float w_sum = 0.0f, v_sum = 0.0f;
+    for (int d = 0; d < 6; d++) {
+        int inb = nb6[d];
+        float ap = sdf_ap ? cpde_cut_aperture(0u, dc, sol_ap[inb], sdf_ap[inb]) : (sol_ap[inb] ? 0.0f : 1.0f);
+        float bw = 1.0f - ap;
+        if (bw <= 1.0e-6f) continue;
+        int mid = cpde_face_solid_mat_apron(sol_ap, mat_ap, adim, sx, sy, sz, inb);
+        if (mid <= 0) { w_sum += bw; continue; }
+        float fx = rx + ((ax6[d] == 0) ? (of6[d] * cell_h) : 0.0f);
+        float fy = ry + ((ax6[d] == 1) ? (of6[d] * cell_h) : 0.0f);
+        float fz = rz + ((ax6[d] == 2) ? (of6[d] * cell_h) : 0.0f);
+        float wx, wy, wz;
+        cpde_eval_wall_vel_mat(wall_kin, n_wkin, mid, fx, fy, fz, &wx, &wy, &wz);
+        float vc = (comp == 0) ? wx : ((comp == 1) ? wy : wz);
+        w_sum += bw;
+        v_sum += bw * vc;
+    }
+    return (w_sum > 1.0e-6f) ? (v_sum / w_sum) : 0.0f;
+}
+
+static inline float cpde_op_div_moving_axis_d(
+    float vc, float vp, float vm,
+    const uint8_t* sol_ap, const uint8_t* mat_ap, const float* sdf_ap,
+    const float* wall_kin, int n_wkin,
+    int adim, int sx, int sy, int sz, int ic, int ip, int im,
+    int axis, int gx, int gy, int gz, float cell_h
+) {
+    float dc  = sdf_ap ? sdf_ap[ic] : 1.0f;
+    float app = sdf_ap ? cpde_cut_aperture(sol_ap[ic], dc, sol_ap[ip], sdf_ap[ip]) : (sol_ap[ip] ? 0.0f : 1.0f);
+    float apm = sdf_ap ? cpde_cut_aperture(sol_ap[ic], dc, sol_ap[im], sdf_ap[im]) : (sol_ap[im] ? 0.0f : 1.0f);
+    float fp  = app * (0.5f * (vc + vp));
+    float fm  = apm * (0.5f * (vm + vc));
+    if (n_wkin > 0 && wall_kin) {
+        if (app < 0.999999f) fp += (1.0f - app) * cpde_wall_vel_face_apron(wall_kin, n_wkin, sol_ap, mat_ap, adim, sx, sy, sz, ip, axis,  0.5f, gx, gy, gz, cell_h);
+        if (apm < 0.999999f) fm += (1.0f - apm) * cpde_wall_vel_face_apron(wall_kin, n_wkin, sol_ap, mat_ap, adim, sx, sy, sz, im, axis, -0.5f, gx, gy, gz, cell_h);
+    }
+    return fp - fm;
+}
+
 static inline void cpde_voxel_sol_sdf_global(
     const uint32_t* dir, const uint32_t* headers, const uint8_t* sdf_pool,
     int bdim, int wall_mode, int vx_raw, int vy_raw, int vz_raw,
@@ -309,7 +476,7 @@ static inline void cpde_load_apron6_sdf(
     int             bx,
     int             by,
     int             bz,
-    float           apron_u[CPDE_MAX_CH][CPDE_APRON_VOX],
+    float           (*apron_u)[CPDE_APRON_VOX],
     uint8_t         apron_solid[CPDE_APRON_VOX],
     uint8_t         apron_mat[CPDE_APRON_VOX],
     float           apron_sdf[CPDE_APRON_VOX]
@@ -398,7 +565,7 @@ static inline void cpde_load_apron6(
     int             bx,
     int             by,
     int             bz,
-    float           apron_u[CPDE_MAX_CH][CPDE_APRON_VOX],
+    float           (*apron_u)[CPDE_APRON_VOX],
     uint8_t         apron_solid[CPDE_APRON_VOX],
     uint8_t         apron_mat[CPDE_APRON_VOX]
 ) {
@@ -632,7 +799,11 @@ static inline double cpde_poisson_jacobi_sweep(
     float           cell_h,
     float           omega          /* Damped Jacobi relaxation factor (e.g. `0.85f`) */
 ) {
-    float apron_u[CPDE_MAX_CH][CPDE_APRON_VOX];
+    float apron_u_stk[CPDE_STACK_CH][CPDE_APRON_VOX];
+    float (*apron_u)[CPDE_APRON_VOX] = (n_ch <= CPDE_STACK_CH)
+        ? apron_u_stk
+        : (float (*)[CPDE_APRON_VOX])malloc((size_t)n_ch * CPDE_APRON_VOX * sizeof(float));
+    if (!apron_u) return 0.0;
     uint8_t apron_sol[CPDE_APRON_VOX];
     uint8_t apron_mat[CPDE_APRON_VOX];
     const float h2 = cell_h * cell_h;
@@ -731,6 +902,7 @@ static inline double cpde_poisson_jacobi_sweep(
             }
         }
     }
+    if (apron_u != apron_u_stk) free(apron_u);
     return max_delta;
 }
 
@@ -787,7 +959,7 @@ static inline void cpde_load_apron6_f16(
     int             bx,
     int             by,
     int             bz,
-    float           apron_u[CPDE_MAX_CH][CPDE_APRON_VOX],
+    float           (*apron_u)[CPDE_APRON_VOX],
     uint8_t         apron_solid[CPDE_APRON_VOX],
     uint8_t         apron_mat[CPDE_APRON_VOX]
 ) {
@@ -888,7 +1060,14 @@ static inline void cpde_poisson_coarse_correct_c(
         return;
     }
 
-    float apron_u[CPDE_MAX_CH][CPDE_APRON_VOX];
+    float apron_u_stk[CPDE_STACK_CH][CPDE_APRON_VOX];
+    float (*apron_u)[CPDE_APRON_VOX] = (n_ch <= CPDE_STACK_CH)
+        ? apron_u_stk
+        : (float (*)[CPDE_APRON_VOX])malloc((size_t)n_ch * CPDE_APRON_VOX * sizeof(float));
+    if (!apron_u) {
+        free(c_rhs); free(c_sig); free(c_err); free(c_dir);
+        return;
+    }
     uint8_t apron_sol[CPDE_APRON_VOX];
     uint8_t apron_mat[CPDE_APRON_VOX];
 
@@ -1030,16 +1209,19 @@ static inline void cpde_poisson_coarse_correct_c(
         }
     }
 
+    if (apron_u != apron_u_stk) free(apron_u);
     free(c_rhs); free(c_sig); free(c_err); free(c_dir);
 }
 
-/* Compute RHS `rhs_ch = -(1 / dt) * div_cut(vx, vy, vz)` and zero initial `p_ch` for Chorin projection */
+/* Compute RHS `rhs_ch = -(1 / dt) * div_moving(vx, vy, vz)` and zero initial `p_ch` for Chorin projection */
 static inline void cpde_vel_divergence_c(
     const uint32_t* dir,
     const uint32_t* headers,
     float*          buf_f,
     const uint8_t*  mat_pool,
     const uint8_t*  sdf_pool,
+    const float*    wall_kin,
+    int             n_wkin,
     int             bdim,
     int             n_ch,
     int             wall_mode,
@@ -1049,7 +1231,11 @@ static inline void cpde_vel_divergence_c(
     int             p_ch, int rhs_ch,
     float           cell_h, float dt
 ) {
-    float apron_u[CPDE_MAX_CH][CPDE_APRON_VOX];
+    float apron_u_stk[CPDE_STACK_CH][CPDE_APRON_VOX];
+    float (*apron_u)[CPDE_APRON_VOX] = (n_ch <= CPDE_STACK_CH)
+        ? apron_u_stk
+        : (float (*)[CPDE_APRON_VOX])malloc((size_t)n_ch * CPDE_APRON_VOX * sizeof(float));
+    if (!apron_u) return;
     uint8_t apron_sol[CPDE_APRON_VOX];
     uint8_t apron_mat[CPDE_APRON_VOX];
     float apron_sdf[CPDE_APRON_VOX];
@@ -1071,10 +1257,13 @@ static inline void cpde_vel_divergence_c(
         float* out_rhs = &buf_f[((size_t)pid * (size_t)n_ch + (size_t)rhs_ch) * 64u];
         for (int lz = 0; lz < 4; lz++) {
             int sz = lz + 1;
+            int gz = bz * 4 + lz;
             for (int ly = 0; ly < 4; ly++) {
                 int sy = ly + 1;
+                int gy = by * 4 + ly;
                 for (int lx = 0; lx < 4; lx++) {
                     int sx = lx + 1;
+                    int gx = bx * 4 + lx;
                     int bit = cpde_local_bit(lx, ly, lz);
                     int ic = cpde_apron_idx(sx, sy, sz);
                     out_p[bit] = 0.0f;
@@ -1086,32 +1275,33 @@ static inline void cpde_vel_divergence_c(
 
                     float dc   = apron_sdf[ic];
                     float cinv = cpde_cut_cap_inv(0u, dc);
-                    float axp  = cpde_cut_aperture(0u, dc, apron_sol[ixp], apron_sdf[ixp]);
-                    float axm  = cpde_cut_aperture(0u, dc, apron_sol[ixm], apron_sdf[ixm]);
-                    float ayp  = cpde_cut_aperture(0u, dc, apron_sol[iyp], apron_sdf[iyp]);
-                    float aym  = cpde_cut_aperture(0u, dc, apron_sol[iym], apron_sdf[iym]);
-                    float azp  = cpde_cut_aperture(0u, dc, apron_sol[izp], apron_sdf[izp]);
-                    float azm  = cpde_cut_aperture(0u, dc, apron_sol[izm], apron_sdf[izm]);
-
-                    float uc = apron_u[vx_ch][ic], vc = apron_u[vy_ch][ic], wc = apron_u[vz_ch][ic];
-                    float fx = axp * 0.5f * (uc + apron_u[vx_ch][ixp]) - axm * 0.5f * (apron_u[vx_ch][ixm] + uc);
-                    float fy = ayp * 0.5f * (vc + apron_u[vy_ch][iyp]) - aym * 0.5f * (apron_u[vy_ch][iym] + vc);
-                    float fz = azp * 0.5f * (wc + apron_u[vz_ch][izp]) - azm * 0.5f * (apron_u[vz_ch][izm] + wc);
+                    float fx = cpde_op_div_moving_axis_d(apron_u[vx_ch][ic], apron_u[vx_ch][ixp], apron_u[vx_ch][ixm],
+                                                         apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin,
+                                                         6, sx, sy, sz, ic, ixp, ixm, 0, gx, gy, gz, cell_h);
+                    float fy = cpde_op_div_moving_axis_d(apron_u[vy_ch][ic], apron_u[vy_ch][iyp], apron_u[vy_ch][iym],
+                                                         apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin,
+                                                         6, sx, sy, sz, ic, iyp, iym, 1, gx, gy, gz, cell_h);
+                    float fz = cpde_op_div_moving_axis_d(apron_u[vz_ch][ic], apron_u[vz_ch][izp], apron_u[vz_ch][izm],
+                                                         apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin,
+                                                         6, sx, sy, sz, ic, izp, izm, 2, gx, gy, gz, cell_h);
 
                     out_rhs[bit] = -(fx + fy + fz) * (cinv * inv_h_dt);
                 }
             }
         }
     }
+    if (apron_u != apron_u_stk) free(apron_u);
 }
 
-/* Measure exact FVM cut-cell `max |div(u)|` across all active open cells (`u_face` weighted by SDF apertures!) */
+/* Measure exact FVM cut-cell `max |div_moving(u)|` across all active open cells (`u . n = v_wall . n` on moving walls!) */
 static inline double cpde_vel_max_divergence_c(
     const uint32_t* dir,
     const uint32_t* headers,
     const float*    buf_f,
     const uint8_t*  mat_pool,
     const uint8_t*  sdf_pool,
+    const float*    wall_kin,
+    int             n_wkin,
     int             bdim,
     int             n_ch,
     int             wall_mode,
@@ -1120,7 +1310,11 @@ static inline double cpde_vel_max_divergence_c(
     int             vx_ch, int vy_ch, int vz_ch,
     float           cell_h
 ) {
-    float apron_u[CPDE_MAX_CH][CPDE_APRON_VOX];
+    float apron_u_stk[CPDE_STACK_CH][CPDE_APRON_VOX];
+    float (*apron_u)[CPDE_APRON_VOX] = (n_ch <= CPDE_STACK_CH)
+        ? apron_u_stk
+        : (float (*)[CPDE_APRON_VOX])malloc((size_t)n_ch * CPDE_APRON_VOX * sizeof(float));
+    if (!apron_u) return 0.0;
     uint8_t apron_sol[CPDE_APRON_VOX];
     uint8_t apron_mat[CPDE_APRON_VOX];
     float apron_sdf[CPDE_APRON_VOX];
@@ -1138,56 +1332,67 @@ static inline double cpde_vel_max_divergence_c(
                              bx, by, bz, apron_u, apron_sol, apron_mat, apron_sdf);
         for (int lz = 0; lz < 4; lz++) {
             int sz = lz + 1;
+            int gz = bz * 4 + lz;
             for (int ly = 0; ly < 4; ly++) {
                 int sy = ly + 1;
+                int gy = by * 4 + ly;
                 for (int lx = 0; lx < 4; lx++) {
                     int sx = lx + 1;
+                    int gx = bx * 4 + lx;
                     int ic = cpde_apron_idx(sx, sy, sz);
                     if (apron_sol[ic]) continue;
                     int ixp = cpde_apron_idx(sx + 1, sy, sz), ixm = cpde_apron_idx(sx - 1, sy, sz);
                     int iyp = cpde_apron_idx(sx, sy + 1, sz), iym = cpde_apron_idx(sx, sy - 1, sz);
                     int izp = cpde_apron_idx(sx, sy, sz + 1), izm = cpde_apron_idx(sx, sy, sz - 1);
-                    float dc   = apron_sdf[ic];
-                    float cinv = cpde_cut_cap_inv(0u, dc);
-                    float axp  = cpde_cut_aperture(0u, dc, apron_sol[ixp], apron_sdf[ixp]);
-                    float axm  = cpde_cut_aperture(0u, dc, apron_sol[ixm], apron_sdf[ixm]);
-                    float ayp  = cpde_cut_aperture(0u, dc, apron_sol[iyp], apron_sdf[iyp]);
-                    float aym  = cpde_cut_aperture(0u, dc, apron_sol[iym], apron_sdf[iym]);
-                    float azp  = cpde_cut_aperture(0u, dc, apron_sol[izp], apron_sdf[izp]);
-                    float azm  = cpde_cut_aperture(0u, dc, apron_sol[izm], apron_sdf[izm]);
-                    float uc = apron_u[vx_ch][ic], vc = apron_u[vy_ch][ic], wc = apron_u[vz_ch][ic];
-                    float fx = axp * 0.5f * (uc + apron_u[vx_ch][ixp]) - axm * 0.5f * (apron_u[vx_ch][ixm] + uc);
-                    float fy = ayp * 0.5f * (vc + apron_u[vy_ch][iyp]) - aym * 0.5f * (apron_u[vy_ch][iym] + vc);
-                    float fz = azp * 0.5f * (wc + apron_u[vz_ch][izp]) - azm * 0.5f * (apron_u[vz_ch][izm] + wc);
+                    float cinv = cpde_cut_cap_inv(0u, apron_sdf[ic]);
+                    float fx = cpde_op_div_moving_axis_d(apron_u[vx_ch][ic], apron_u[vx_ch][ixp], apron_u[vx_ch][ixm],
+                                                         apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin,
+                                                         6, sx, sy, sz, ic, ixp, ixm, 0, gx, gy, gz, cell_h);
+                    float fy = cpde_op_div_moving_axis_d(apron_u[vy_ch][ic], apron_u[vy_ch][iyp], apron_u[vy_ch][iym],
+                                                         apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin,
+                                                         6, sx, sy, sz, ic, iyp, iym, 1, gx, gy, gz, cell_h);
+                    float fz = cpde_op_div_moving_axis_d(apron_u[vz_ch][ic], apron_u[vz_ch][izp], apron_u[vz_ch][izm],
+                                                         apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin,
+                                                         6, sx, sy, sz, ic, izp, izm, 2, gx, gy, gz, cell_h);
                     double dv = fabs((double)(fx + fy + fz) * (double)(cinv * inv_h));
                     if (dv > max_div) max_div = dv;
                 }
             }
         }
     }
+    if (apron_u != apron_u_stk) free(apron_u);
     return max_div;
 }
 
 static inline float cpde_vel_proj_axis(
     float u_old, const float p_ap[CPDE_APRON_VOX],
-    const uint8_t sol_ap[CPDE_APRON_VOX], const float sdf_ap[CPDE_APRON_VOX],
-    int ic, int ip, int im, float dt_inv_h
+    const uint8_t sol_ap[CPDE_APRON_VOX], const uint8_t mat_ap[CPDE_APRON_VOX], const float sdf_ap[CPDE_APRON_VOX],
+    const float* wall_kin, int n_wkin,
+    int sx, int sy, int sz, int ic, int ip, int im,
+    int axis, int gx, int gy, int gz, float cell_h, float dt_inv_h
 ) {
     float dc = sdf_ap[ic];
     float ap = cpde_cut_aperture(sol_ap[ic], dc, sol_ap[ip], sdf_ap[ip]);
     float am = cpde_cut_aperture(sol_ap[ic], dc, sol_ap[im], sdf_ap[im]);
     float asum = ap + am;
-    if (asum <= 1.0e-6f) return 0.0f;
+    if (asum <= 1.0e-6f) {
+        if (!wall_kin || n_wkin <= 0) return 0.0f;
+        float vp = cpde_wall_vel_face_apron(wall_kin, n_wkin, sol_ap, mat_ap, 6, sx, sy, sz, ip, axis,  0.5f, gx, gy, gz, cell_h);
+        float vm = cpde_wall_vel_face_apron(wall_kin, n_wkin, sol_ap, mat_ap, 6, sx, sy, sz, im, axis, -0.5f, gx, gy, gz, cell_h);
+        return 0.5f * (vp + vm);
+    }
     return u_old - dt_inv_h * ((ap * (p_ap[ip] - p_ap[ic]) + am * (p_ap[ic] - p_ap[im])) / asum);
 }
 
-/* Subtract cut-cell consistent `dt * grad_cut(p_ch)` from `(vx_ch, vy_ch, vz_ch)` and return post-projection `max |div u|` */
+/* Subtract cut-cell consistent `dt * grad_cut(p_ch)` from `(vx_ch, vy_ch, vz_ch)` and return post-projection `max |div_moving u|` */
 static inline double cpde_vel_subtract_grad_p_c(
     const uint32_t* dir,
     const uint32_t* headers,
     float*          buf_f,
     const uint8_t*  mat_pool,
     const uint8_t*  sdf_pool,
+    const float*    wall_kin,
+    int             n_wkin,
     int             bdim,
     int             n_ch,
     int             wall_mode,
@@ -1196,7 +1401,11 @@ static inline double cpde_vel_subtract_grad_p_c(
     int             vx_ch, int vy_ch, int vz_ch, int p_ch,
     float           cell_h, float dt
 ) {
-    float apron_u[CPDE_MAX_CH][CPDE_APRON_VOX];
+    float apron_u_stk[CPDE_STACK_CH][CPDE_APRON_VOX];
+    float (*apron_u)[CPDE_APRON_VOX] = (n_ch <= CPDE_STACK_CH)
+        ? apron_u_stk
+        : (float (*)[CPDE_APRON_VOX])malloc((size_t)n_ch * CPDE_APRON_VOX * sizeof(float));
+    if (!apron_u) return 0.0;
     uint8_t apron_sol[CPDE_APRON_VOX];
     uint8_t apron_mat[CPDE_APRON_VOX];
     float apron_sdf[CPDE_APRON_VOX];
@@ -1220,25 +1429,29 @@ static inline double cpde_vel_subtract_grad_p_c(
 
         for (int lz = 0; lz < 4; lz++) {
             int sz = lz + 1;
+            int gz = bz * 4 + lz;
             for (int ly = 0; ly < 4; ly++) {
                 int sy = ly + 1;
+                int gy = by * 4 + ly;
                 for (int lx = 0; lx < 4; lx++) {
                     int sx = lx + 1;
+                    int gx = bx * 4 + lx;
                     int bit = cpde_local_bit(lx, ly, lz);
                     int ic = cpde_apron_idx(sx, sy, sz);
                     if (apron_sol[ic]) { ux[bit] = 0.0f; uy[bit] = 0.0f; uz[bit] = 0.0f; continue; }
                     int ixp = cpde_apron_idx(sx + 1, sy, sz), ixm = cpde_apron_idx(sx - 1, sy, sz);
                     int iyp = cpde_apron_idx(sx, sy + 1, sz), iym = cpde_apron_idx(sx, sy - 1, sz);
                     int izp = cpde_apron_idx(sx, sy, sz + 1), izm = cpde_apron_idx(sx, sy, sz - 1);
-                    ux[bit] = cpde_vel_proj_axis(apron_u[vx_ch][ic], apron_u[p_ch], apron_sol, apron_sdf, ic, ixp, ixm, dt_inv_h);
-                    uy[bit] = cpde_vel_proj_axis(apron_u[vy_ch][ic], apron_u[p_ch], apron_sol, apron_sdf, ic, iyp, iym, dt_inv_h);
-                    uz[bit] = cpde_vel_proj_axis(apron_u[vz_ch][ic], apron_u[p_ch], apron_sol, apron_sdf, ic, izp, izm, dt_inv_h);
+                    ux[bit] = cpde_vel_proj_axis(apron_u[vx_ch][ic], apron_u[p_ch], apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin, sx, sy, sz, ic, ixp, ixm, 0, gx, gy, gz, cell_h, dt_inv_h);
+                    uy[bit] = cpde_vel_proj_axis(apron_u[vy_ch][ic], apron_u[p_ch], apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin, sx, sy, sz, ic, iyp, iym, 1, gx, gy, gz, cell_h, dt_inv_h);
+                    uz[bit] = cpde_vel_proj_axis(apron_u[vz_ch][ic], apron_u[p_ch], apron_sol, apron_mat, apron_sdf, wall_kin, n_wkin, sx, sy, sz, ic, izp, izm, 2, gx, gy, gz, cell_h, dt_inv_h);
                 }
             }
         }
     }
 
-    return cpde_vel_max_divergence_c(dir, headers, buf_f, mat_pool, sdf_pool, bdim, n_ch, wall_mode,
+    if (apron_u != apron_u_stk) free(apron_u);
+    return cpde_vel_max_divergence_c(dir, headers, buf_f, mat_pool, sdf_pool, wall_kin, n_wkin, bdim, n_ch, wall_mode,
                                      active_bricks, n_active, vx_ch, vy_ch, vz_ch, cell_h);
 }
 
@@ -1279,13 +1492,13 @@ static inline float cpde_eval_pressure_cell(
 }
 
 static inline float cpde_eval_pressure_fold(
-    const float* fold_pal, int pal_id, int p_or_rho_ch, int temp_ch, float r_gas
+    const float* fold_pal, int n_ch, int pal_id, int p_or_rho_ch, int temp_ch, float r_gas
 ) {
-    if (!fold_pal) return 0.0f;
-    int b = (pal_id & 63) * CPDE_MAX_CH;
-    float v0 = fold_pal[b + p_or_rho_ch];
+    if (!fold_pal || n_ch <= 0) return 0.0f;
+    size_t b = (size_t)(pal_id & 63) * (size_t)n_ch;
+    float v0 = fold_pal[b + (size_t)p_or_rho_ch];
     if (temp_ch >= 0 && r_gas > 0.0f) {
-        return v0 * r_gas * fold_pal[b + temp_ch];
+        return v0 * r_gas * fold_pal[b + (size_t)temp_ch];
     }
     return v0;
 }
@@ -1332,7 +1545,7 @@ static inline void cpde_integrate_wall_wrench_ex(
                 if ((sl & CPDE_FOLD_BIT) != 0u) {
                     uint32_t pay = sl & CPDE_PAYLOAD30;
                     if ((pay & CPDE_FOLD_TAG_MASK) == CPDE_STATE_FOLD_TAG) {
-                        p_val = (double)cpde_eval_pressure_fold(fold_pal, (int)(pay & 0x3Fu), p_or_rho_ch, temp_ch, (float)r_gas);
+                        p_val = (double)cpde_eval_pressure_fold(fold_pal, n_ch, (int)(pay & 0x3Fu), p_or_rho_ch, temp_ch, (float)r_gas);
                         d_me  = 1.5f;
                     } else {
                         continue;
@@ -1505,7 +1718,7 @@ static inline void cpde_load_apron_conj(
     const float* fold_pal, const float* solid_amb, int solid_mask,
     int bdim, int n_ch, int wall_mode, int bx, int by, int bz,
     int adim, int halo,
-    float apron_u[CPDE_MAX_CH][CPDE_APRON8_VOX],
+    float (*apron_u)[CPDE_APRON8_VOX],
     uint8_t apron_solid[CPDE_APRON8_VOX],
     uint8_t apron_mat[CPDE_APRON8_VOX],
     float apron_sdf[CPDE_APRON8_VOX]
@@ -1527,7 +1740,7 @@ static inline void cpde_load_apron_conj(
                     apron_mat[aidx]   = s;
                     if (apron_sdf) apron_sdf[aidx] = s ? -1.0f : 1.0f;
                     for (int c = 0; c < n_ch; c++) {
-                        apron_u[c][aidx] = (wall_mode == 1 && (solid_mask & (1 << c)) != 0 && solid_amb) ? solid_amb[c] : 0.0f;
+                        apron_u[c][aidx] = (wall_mode == 1 && cpde_bits_has_ch(solid_mask, c) && solid_amb) ? solid_amb[c] : 0.0f;
                     }
                     continue;
                 }
@@ -1549,14 +1762,14 @@ static inline void cpde_load_apron_conj(
                         apron_mat[aidx]   = (uint8_t)(pay & 0xFFu);
                         if (apron_sdf) apron_sdf[aidx] = -1.5f;
                         for (int c = 0; c < n_ch; c++) {
-                            apron_u[c][aidx] = ((solid_mask & (1 << c)) != 0 && solid_amb) ? solid_amb[c] : 0.0f;
+                            apron_u[c][aidx] = (cpde_bits_has_ch(solid_mask, c) && solid_amb) ? solid_amb[c] : 0.0f;
                         }
                     } else if (tag == CPDE_STATE_FOLD_TAG) {
                         apron_solid[aidx] = 0u; apron_mat[aidx] = 0u;
                         if (apron_sdf) apron_sdf[aidx] = 1.5f;
-                        int pal_id = (int)(pay & 0x3Fu);
+                        size_t pal_id = (size_t)(pay & 0x3Fu);
                         for (int c = 0; c < n_ch; c++) {
-                            apron_u[c][aidx] = fold_pal ? fold_pal[pal_id * CPDE_MAX_CH + c] : 0.0f;
+                            apron_u[c][aidx] = fold_pal ? fold_pal[pal_id * (size_t)n_ch + (size_t)c] : 0.0f;
                         }
                     } else {
                         apron_solid[aidx] = 0u; apron_mat[aidx] = 0u;
@@ -1574,7 +1787,7 @@ static inline void cpde_load_apron_conj(
                     size_t base = (size_t)pid * (size_t)n_ch * 64u + (size_t)bit;
                     if (is_sol) {
                         for (int c = 0; c < n_ch; c++) {
-                            apron_u[c][aidx] = ((solid_mask & (1 << c)) != 0) ? src_f[base + (size_t)c * 64u] : 0.0f;
+                            apron_u[c][aidx] = cpde_bits_has_ch(solid_mask, c) ? src_f[base + (size_t)c * 64u] : 0.0f;
                         }
                     } else {
                         for (int c = 0; c < n_ch; c++) apron_u[c][aidx] = src_f[base + (size_t)c * 64u];
@@ -1589,7 +1802,7 @@ static inline void cpde_load_apron_ex(
     const uint32_t* dir, const uint32_t* headers, const float* src_f, const uint8_t* mat_pool,
     int bdim, int n_ch, int wall_mode, int bx, int by, int bz,
     int adim, int halo,
-    float apron_u[CPDE_MAX_CH][CPDE_APRON8_VOX],
+    float (*apron_u)[CPDE_APRON8_VOX],
     uint8_t apron_solid[CPDE_APRON8_VOX],
     uint8_t apron_mat[CPDE_APRON8_VOX]
 ) {
@@ -1604,7 +1817,7 @@ static inline void cpde_load_apron_f16_conj(
     const float* fold_pal, const float* solid_amb, int solid_mask,
     int bdim, int n_ch, int wall_mode, int bx, int by, int bz,
     int adim, int halo,
-    float apron_u[CPDE_MAX_CH][CPDE_APRON8_VOX],
+    float (*apron_u)[CPDE_APRON8_VOX],
     uint8_t apron_solid[CPDE_APRON8_VOX],
     uint8_t apron_mat[CPDE_APRON8_VOX],
     float apron_sdf[CPDE_APRON8_VOX]
@@ -1627,7 +1840,7 @@ static inline void cpde_load_apron_f16_conj(
                     apron_mat[aidx]   = s;
                     if (apron_sdf) apron_sdf[aidx] = s ? -1.0f : 1.0f;
                     for (int c = 0; c < n_ch; c++) {
-                        apron_u[c][aidx] = (wall_mode == 1 && (solid_mask & (1 << c)) != 0 && solid_amb) ? solid_amb[c] : 0.0f;
+                        apron_u[c][aidx] = (wall_mode == 1 && cpde_bits_has_ch(solid_mask, c) && solid_amb) ? solid_amb[c] : 0.0f;
                     }
                     continue;
                 }
@@ -1649,14 +1862,14 @@ static inline void cpde_load_apron_f16_conj(
                         apron_mat[aidx]   = (uint8_t)(pay & 0xFFu);
                         if (apron_sdf) apron_sdf[aidx] = -1.5f;
                         for (int c = 0; c < n_ch; c++) {
-                            apron_u[c][aidx] = ((solid_mask & (1 << c)) != 0 && solid_amb) ? solid_amb[c] : 0.0f;
+                            apron_u[c][aidx] = (cpde_bits_has_ch(solid_mask, c) && solid_amb) ? solid_amb[c] : 0.0f;
                         }
                     } else if (tag == CPDE_STATE_FOLD_TAG) {
                         apron_solid[aidx] = 0u; apron_mat[aidx] = 0u;
                         if (apron_sdf) apron_sdf[aidx] = 1.5f;
-                        int pal_id = (int)(pay & 0x3Fu);
+                        size_t pal_id = (size_t)(pay & 0x3Fu);
                         for (int c = 0; c < n_ch; c++) {
-                            apron_u[c][aidx] = fold_pal ? fold_pal[pal_id * CPDE_MAX_CH + c] : 0.0f;
+                            apron_u[c][aidx] = fold_pal ? fold_pal[pal_id * (size_t)n_ch + (size_t)c] : 0.0f;
                         }
                     } else {
                         apron_solid[aidx] = 0u; apron_mat[aidx] = 0u;
@@ -1679,8 +1892,8 @@ static inline void cpde_load_apron_f16_conj(
                             float v0, v1;
                             cinterop_unpack2x16(src_h[h_base + (size_t)pr * 64u], &v0, &v1);
                             int c0 = pr * 2, c1 = c0 + 1;
-                            apron_u[c0][aidx] = (!is_sol || (solid_mask & (1 << c0)) != 0) ? v0 : 0.0f;
-                            if (c1 < n_ch) apron_u[c1][aidx] = (!is_sol || (solid_mask & (1 << c1)) != 0) ? v1 : 0.0f;
+                            apron_u[c0][aidx] = (!is_sol || cpde_bits_has_ch(solid_mask, c0)) ? v0 : 0.0f;
+                            if (c1 < n_ch) apron_u[c1][aidx] = (!is_sol || cpde_bits_has_ch(solid_mask, c1)) ? v1 : 0.0f;
                         }
                     }
                 }
@@ -1693,7 +1906,7 @@ static inline void cpde_load_apron_f16_ex(
     const uint32_t* dir, const uint32_t* headers, const uint32_t* src_h, const uint8_t* mat_pool,
     int bdim, int n_ch, int wall_mode, int bx, int by, int bz,
     int adim, int halo,
-    float apron_u[CPDE_MAX_CH][CPDE_APRON8_VOX],
+    float (*apron_u)[CPDE_APRON8_VOX],
     uint8_t apron_solid[CPDE_APRON8_VOX],
     uint8_t apron_mat[CPDE_APRON8_VOX]
 ) {
@@ -2106,7 +2319,7 @@ static inline float cpde_eikonal_read_nb(
     if ((sl & CPDE_FOLD_BIT) != 0u) {
         uint32_t pay = sl & CPDE_PAYLOAD30;
         if ((pay & CPDE_FOLD_TAG_MASK) == CPDE_STATE_FOLD_TAG && fold_pal) {
-            return fold_pal[(pay & 0x3Fu) * CPDE_MAX_CH + (uint32_t)dist_ch];
+            return fold_pal[(size_t)(pay & 0x3Fu) * (size_t)n_ch + (size_t)dist_ch];
         }
         return CPDE_EIKONAL_INF;
     }
@@ -2128,7 +2341,7 @@ static inline double cpde_solve_eikonal_fsm_c(
 ) {
     if (dist_ch < 0 || dist_ch >= n_ch || cell_h <= 1e-12f) return 0.0;
     const int nb = bdim * bdim * bdim;
-    const bool conj_dist = ((solid_mask & (1 << dist_ch)) != 0);
+    const bool conj_dist = cpde_bits_has_ch(solid_mask, dist_ch);
     const float inf_cut = CPDE_EIKONAL_INF * 0.5f;
 
     if (reset_non_seeds != 0) {
@@ -2280,14 +2493,18 @@ static inline double cpde_helmholtz_jacobi_sweep_ex(
     int phi_ch, int rhs_ch, int temp_ch, int lut_mode,
     float helm_alpha, float coeff_scale, float cell_h, float omega
 ) {
-    float apron_u[CPDE_MAX_CH][CPDE_APRON8_VOX];
+    float apron_u_stk[CPDE_STACK_CH][CPDE_APRON8_VOX];
+    float (*apron_u)[CPDE_APRON8_VOX] = (n_ch <= CPDE_STACK_CH)
+        ? apron_u_stk
+        : (float (*)[CPDE_APRON8_VOX])malloc((size_t)n_ch * CPDE_APRON8_VOX * sizeof(float));
+    if (!apron_u) return 0.0;
     uint8_t apron_sol[CPDE_APRON8_VOX];
     uint8_t apron_mat[CPDE_APRON8_VOX];
     float apron_sdf[CPDE_APRON8_VOX];
     const float h2 = cell_h * cell_h;
     const float diag_h = fmaxf(0.0f, helm_alpha) * h2;
     const int bd2 = bdim * bdim;
-    const bool conj_phi = ((solid_mask & (1 << phi_ch)) != 0);
+    const bool conj_phi = cpde_bits_has_ch(solid_mask, phi_ch);
     double max_delta = 0.0;
 
     for (int a = 0; a < n_active; a++) {
@@ -2366,7 +2583,9 @@ static inline double cpde_helmholtz_jacobi_sweep_ex(
                         p_sum += w_f * apron_u[phi_ch][inb];
                     }
 
-                    float rhs_v = (rhs_ch >= 0) ? apron_u[rhs_ch][ic] : 0.0f;
+                    float rhs_v = (rhs_ch >= 0 && (!apron_sol[ic] || conj_phi))
+                        ? src_f[slot_base + (size_t)rhs_ch * 64u + (size_t)bit]
+                        : ((rhs_ch >= 0) ? apron_u[rhs_ch][ic] : 0.0f);
                     float p_old = apron_u[phi_ch][ic];
                     float denom = beta_me * diag_h + w_sum;
                     float p_new = p_old;
@@ -2381,6 +2600,7 @@ static inline double cpde_helmholtz_jacobi_sweep_ex(
             }
         }
     }
+    if (apron_u != apron_u_stk) free(apron_u);
     return max_delta;
 }
 
@@ -2406,8 +2626,8 @@ static inline void cpde_ellip_sample_voxel(
     uint8_t* out_sol, uint8_t* out_mat, float* out_dvox, float* out_phi, float* out_tmp
 ) {
     const int gvox = bdim * 4;
-    const bool conj_phi = ((solid_mask & (1 << phi_ch)) != 0);
-    const bool conj_tmp = (temp_ch >= 0) && ((solid_mask & (1 << temp_ch)) != 0);
+    const bool conj_phi = cpde_bits_has_ch(solid_mask, phi_ch);
+    const bool conj_tmp = (temp_ch >= 0) && cpde_bits_has_ch(solid_mask, temp_ch);
     bool oob = (vx_raw < 0 || vx_raw >= gvox || vy_raw < 0 || vy_raw >= gvox || vz_raw < 0 || vz_raw >= gvox);
     if (oob && wall_mode != 0) {
         uint8_t s = (wall_mode == 1) ? 1u : 0u;
@@ -2436,10 +2656,10 @@ static inline void cpde_ellip_sample_voxel(
             *out_phi  = (conj_phi && solid_amb) ? solid_amb[phi_ch] : 0.0f;
             *out_tmp  = (conj_tmp && solid_amb) ? solid_amb[temp_ch] : 0.0f;
         } else if (tag == CPDE_STATE_FOLD_TAG) {
-            int pal_id = (int)(pay & 0x3Fu);
+            size_t pal_id = (size_t)(pay & 0x3Fu);
             *out_sol  = 0u; *out_mat = 0u; *out_dvox = 1.5f;
-            *out_phi  = fold_pal ? fold_pal[pal_id * CPDE_MAX_CH + phi_ch] : 0.0f;
-            *out_tmp  = (temp_ch >= 0 && fold_pal) ? fold_pal[pal_id * CPDE_MAX_CH + temp_ch] : 295.0f;
+            *out_phi  = fold_pal ? fold_pal[pal_id * (size_t)n_ch + (size_t)phi_ch] : 0.0f;
+            *out_tmp  = (temp_ch >= 0 && fold_pal) ? fold_pal[pal_id * (size_t)n_ch + (size_t)temp_ch] : 295.0f;
         } else {
             *out_sol  = 0u; *out_mat = 0u; *out_dvox = 1.5f;
             *out_phi  = (phi_ch == 0) ? ((float)(pay & 0xFFFFu) * (1.0f / 256.0f)) : 0.0f;
@@ -2489,9 +2709,9 @@ static inline double cpde_helmholtz_rbsor_sweep_ex(
     const float inv_h2 = 1.0f / h2;
     const float diag_h = fmaxf(0.0f, helm_alpha) * h2;
     const int bd2 = bdim * bdim;
-    const bool conj_phi = ((solid_mask & (1 << phi_ch)) != 0);
-    const bool conj_rhs = (rhs_ch >= 0) && ((solid_mask & (1 << rhs_ch)) != 0);
-    const bool conj_tmp = (temp_ch >= 0) && ((solid_mask & (1 << temp_ch)) != 0);
+    const bool conj_phi = cpde_bits_has_ch(solid_mask, phi_ch);
+    const bool conj_rhs = (rhs_ch >= 0) && cpde_bits_has_ch(solid_mask, rhs_ch);
+    const bool conj_tmp = (temp_ch >= 0) && cpde_bits_has_ch(solid_mask, temp_ch);
 
     float ap_phi[CPDE_APRON_VOX];
     float ap_tmp[CPDE_APRON_VOX];
@@ -2588,7 +2808,7 @@ static inline double cpde_helmholtz_rbsor_sweep_ex(
                             p_sum += w_f * ap_phi[inb];
                         }
 
-                        float rhs_v = (in_rhs && (!ap_sol[ic] || conj_rhs)) ? in_rhs[bit] : 0.0f;
+                        float rhs_v = (in_rhs && (!ap_sol[ic] || conj_phi || conj_rhs)) ? in_rhs[bit] : 0.0f;
                         float p_old = ap_phi[ic];
                         float denom = beta_me * diag_h + w_sum;
                         if (denom > 1e-8f) {
@@ -2777,9 +2997,9 @@ static inline double cpde_solve_helmholtz_pcg_ex(
     const int gvox = bdim * 4;
     const double inv_h2 = 1.0 / (cell_h * cell_h);
     const double alpha_pos = (helm_alpha > 0.0) ? helm_alpha : 0.0;
-    const bool conj_phi = ((solid_mask & (1 << phi_ch)) != 0);
-    const bool conj_rhs = (rhs_ch >= 0) && ((solid_mask & (1 << rhs_ch)) != 0);
-    const bool conj_tmp = (temp_ch >= 0) && ((solid_mask & (1 << temp_ch)) != 0);
+    const bool conj_phi = cpde_bits_has_ch(solid_mask, phi_ch);
+    const bool conj_rhs = (rhs_ch >= 0) && cpde_bits_has_ch(solid_mask, rhs_ch);
+    const bool conj_tmp = (temp_ch >= 0) && cpde_bits_has_ch(solid_mask, temp_ch);
 
     int* brick_to_act = (int*)malloc((size_t)nb * sizeof(int));
     int* cell_dof     = (int*)malloc((size_t)n_active * 64u * sizeof(int));
@@ -2888,7 +3108,7 @@ static inline double cpde_solve_helmholtz_pcg_ex(
         double beta_me = conj_phi ? 1.0 : (double)cpde_cut_vol(is_sol_me, d_me);
 
         x_vec[id] = (double)phi_buf[sbase + (size_t)phi_ch * 64u];
-        double rhs_v = (rhs_ch >= 0 && (!is_sol_me || conj_rhs))
+        double rhs_v = (rhs_ch >= 0 && (!is_sol_me || conj_phi || conj_rhs))
             ? (beta_me * (double)phi_buf[sbase + (size_t)rhs_ch * 64u])
             : 0.0;
 
@@ -3408,7 +3628,14 @@ static inline void cpde_helmholtz_coarse_correct_c(
         return;
     }
 
-    float apron_u[CPDE_MAX_CH][CPDE_APRON_VOX];
+    float apron_u_stk[CPDE_STACK_CH][CPDE_APRON_VOX];
+    float (*apron_u)[CPDE_APRON_VOX] = (n_ch <= CPDE_STACK_CH)
+        ? apron_u_stk
+        : (float (*)[CPDE_APRON_VOX])malloc((size_t)n_ch * CPDE_APRON_VOX * sizeof(float));
+    if (!apron_u) {
+        free(c_rhs); free(c_sig); free(c_vol); free(c_err); free(c_dir); free(c_mask);
+        return;
+    }
     uint8_t apron_sol[CPDE_APRON_VOX];
     uint8_t apron_mat[CPDE_APRON_VOX];
     float apron_sdf[CPDE_APRON_VOX];
@@ -3571,6 +3798,7 @@ static inline void cpde_helmholtz_coarse_correct_c(
         }
     }
 
+    if (apron_u != apron_u_stk) free(apron_u);
     free(c_rhs); free(c_sig); free(c_vol); free(c_err); free(c_dir); free(c_mask);
 }
 
@@ -3629,7 +3857,7 @@ static inline int cpde_scan_thin_wall_ruptures_lut_ex(
                 if ((sl & CPDE_FOLD_BIT) != 0u) {
                     uint32_t pay = sl & CPDE_PAYLOAD30;
                     if ((pay & CPDE_FOLD_TAG_MASK) == CPDE_STATE_FOLD_TAG) {
-                        p_val = (double)cpde_eval_pressure_fold(fold_pal, (int)(pay & 0x3Fu), p_or_rho_ch, temp_ch, (float)r_gas);
+                        p_val = (double)cpde_eval_pressure_fold(fold_pal, n_ch, (int)(pay & 0x3Fu), p_or_rho_ch, temp_ch, (float)r_gas);
                     } else {
                         continue;
                     }
@@ -3830,7 +4058,7 @@ static inline double cpde_eval_trilinear_ex(
                     if (tag == CPDE_SOLID_FOLD_TAG) continue;
                     w_sum += w;
                     if (tag == CPDE_STATE_FOLD_TAG) {
-                        if (fold_pal) v_sum += w * (double)fold_pal[(pay & 0x3Fu) * CPDE_MAX_CH + (uint32_t)ch];
+                        if (fold_pal) v_sum += w * (double)fold_pal[(size_t)(pay & 0x3Fu) * (size_t)n_ch + (size_t)ch];
                     } else if (ch == 0) {
                         v_sum += w * ((double)(pay & 0xFFFFu) * (1.0 / 256.0));
                     }
@@ -3862,7 +4090,7 @@ static inline double cpde_eval_trilinear_c(
  *     `0.5 * max_{open nb6} |fin_v - u_nb|`, dropping to `0.0` in calm uniform pressurized rooms (`460 kPa, 298 K`)! */
 static inline float cpde_eq_metric_c(
     float fin_v, int ch, int ic,
-    const float ap_u[CPDE_MAX_CH][CPDE_APRON8_VOX],
+    const float (*ap_u)[CPDE_APRON8_VOX],
     const uint8_t ap_sol[CPDE_APRON8_VOX],
     const float* solid_amb,
     int ixp, int ixm, int iyp, int iym, int izp, int izm,
@@ -4062,7 +4290,7 @@ static inline void cpde_channel_com_c(
                     if (tag == CPDE_SOLID_FOLD_TAG) continue;
                     double mv = 0.0;
                     if (tag == CPDE_STATE_FOLD_TAG && fold_pal) {
-                        mv = (double)fold_pal[(pay & 0x3Fu) * CPDE_MAX_CH + (uint32_t)mass_ch];
+                        mv = (double)fold_pal[(size_t)(pay & 0x3Fu) * (size_t)n_ch + (size_t)mass_ch];
                     } else if (mass_ch == 0) {
                         mv = (double)(pay & 0xFFFFu) * (1.0 / 256.0);
                     }
@@ -4354,7 +4582,7 @@ static inline float cpde_eval_char_stencil_f32(
         if (kd == 1u) {
             v = buf_f[((size_t)st->pid[k] * (size_t)n_ch + (size_t)ch) * 64u + (size_t)st->bit[k]];
         } else if (kd == 2u) {
-            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * CPDE_MAX_CH + (size_t)ch];
+            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * (size_t)n_ch + (size_t)ch];
         } else if (kd == 3u) {
             if (ch == 0) v = st->leg_v0[k];
         }
@@ -4386,7 +4614,7 @@ static inline float cpde_eval_char_stencil_hat_f32(
             const float* bf = (st->awake[k] != 0u) ? hat_f : src_f;
             v = bf[((size_t)st->pid[k] * (size_t)n_ch + (size_t)ch) * 64u + (size_t)st->bit[k]];
         } else if (kd == 2u) {
-            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * CPDE_MAX_CH + (size_t)ch];
+            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * (size_t)n_ch + (size_t)ch];
         } else if (kd == 3u) {
             if (ch == 0) v = st->leg_v0[k];
         }
@@ -4410,7 +4638,7 @@ static inline float cpde_eval_char_stencil_f16(
         if (kd == 1u) {
             v = cpde_read_f16_chan_cell(buf_h, n_ch, st->pid[k], ch, (int)st->bit[k]);
         } else if (kd == 2u) {
-            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * CPDE_MAX_CH + (size_t)ch];
+            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * (size_t)n_ch + (size_t)ch];
         } else if (kd == 3u) {
             if (ch == 0) v = st->leg_v0[k];
         }
@@ -4441,7 +4669,7 @@ static inline float cpde_eval_char_stencil_hat_f16(
             const uint32_t* bh = (st->awake[k] != 0u) ? hat_h : src_h;
             v = cpde_read_f16_chan_cell(bh, n_ch, st->pid[k], ch, (int)st->bit[k]);
         } else if (kd == 2u) {
-            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * CPDE_MAX_CH + (size_t)ch];
+            if (fold_pal) v = fold_pal[(size_t)st->pid[k] * (size_t)n_ch + (size_t)ch];
         } else if (kd == 3u) {
             if (ch == 0) v = st->leg_v0[k];
         }
@@ -4583,7 +4811,7 @@ static inline int cpde_scan_advect_frontier_c(
 
                     float pk = 0.0f;
                     for (int c = 0; c < n_ch; c++) {
-                        if (((adv_mask >> c) & 1) == 0) continue;
+                        if (!cpde_filter_has_ch(adv_mask, c)) continue;
                         float cv = src_h
                             ? cpde_read_f16_chan_cell(src_h, n_ch, pid, c, bit)
                             : src_f[sbase + (size_t)c * 64u + (size_t)bit];
@@ -4737,7 +4965,7 @@ static inline double cpde_advect_char_f32_c(
                     int bit = cpde_local_bit(lx, ly, lz);
                     if (cpde_hdr_bit(hdr8, 2, bit)) {
                         for (int c = 0; c < n_ch; c++) {
-                            bool conj = ((solid_mask >> c) & 1) != 0;
+                            bool conj = cpde_bits_has_ch(solid_mask, c);
                             float fv = conj ? src_f[sbase + (size_t)c * 64u + (size_t)bit] : 0.0f;
                             dst_f[sbase + (size_t)c * 64u + (size_t)bit] = fv;
                             if (conj && do_life) {
@@ -4780,13 +5008,12 @@ static inline double cpde_advect_char_f32_c(
 
                     float cell_pk = 0.0f;
                     float adv_pk  = 0.0f;
-                    float fin_v[CPDE_MAX_CH];
-                    for (int c = 0; c < CPDE_MAX_CH; c++) fin_v[c] = 0.0f;
+                    float fvx = 0.0f, fvy = 0.0f, fvz = 0.0f;
                     for (int c = 0; c < n_ch; c++) {
                         float u_old = src_f[sbase + (size_t)c * 64u + (size_t)bit];
                         float fin = u_old;
                         float umin = u_old, umax = u_old;
-                        bool is_adv = ((adv_mask >> c) & 1) != 0;
+                        bool is_adv = cpde_filter_has_ch(adv_mask, c);
                         if (is_adv) {
                             if (pass_mode <= 1) {
                                 fin = cpde_eval_char_stencil_f32(&st_char, src_f, fold_pal, n_ch, c, &umin, &umax);
@@ -4807,7 +5034,9 @@ static inline double cpde_advect_char_f32_c(
                                 }
                             }
                         }
-                        fin_v[c] = fin;
+                        if (c == vx_ch) fvx = fin;
+                        if (c == vy_ch) fvy = fin;
+                        if (c == vz_ch) fvz = fin;
                         dst_f[sbase + (size_t)c * 64u + (size_t)bit] = fin;
 
                         if (do_life) {
@@ -4836,7 +5065,7 @@ static inline double cpde_advect_char_f32_c(
                             dil_mask = cpde_adv_corridor_dil(
                                 dir, headers, bdim, wall_mode, bx, by, bz,
                                 p0x, p0y, p0z,
-                                doh * fin_v[vx_ch], doh * fin_v[vy_ch], doh * fin_v[vz_ch],
+                                doh * fvx, doh * fvy, doh * fvz,
                                 dil_mask);
                         }
                     }
@@ -4892,35 +5121,34 @@ static inline double cpde_advect_char_f16_c(
                     const bool  do_life = (pass_mode == 0 || pass_mode == 3);
                     const float dir_sgn = (pass_mode == 2) ? 1.0f : -1.0f;
                     int bit = cpde_local_bit(lx, ly, lz);
-                    float u_old[CPDE_MAX_CH];
-                    for (int pr = 0; pr < npairs; pr++) {
-                        float v0, v1;
-                        cinterop_unpack2x16(src_h[hbase + (size_t)pr * 64u + (size_t)bit], &v0, &v1);
-                        u_old[pr * 2] = v0;
-                        if (pr * 2 + 1 < n_ch) u_old[pr * 2 + 1] = v1;
-                    }
 
                     if (cpde_hdr_bit(hdr8, 2, bit)) {
-                        float svals[CPDE_MAX_CH];
-                        for (int c = 0; c < CPDE_MAX_CH; c++) svals[c] = 0.0f;
-                        for (int c = 0; c < n_ch; c++) {
-                            bool conj = ((solid_mask >> c) & 1) != 0;
-                            svals[c] = conj ? u_old[c] : 0.0f;
-                            if (conj && do_life) {
-                                float amb = solid_amb ? solid_amb[c] : 0.0f;
-                                float da  = fabsf(svals[c] - amb);
-                                if (da > bpeak) bpeak = da;
-                            }
-                        }
                         for (int pr = 0; pr < npairs; pr++) {
+                            float v0, v1;
+                            cinterop_unpack2x16(src_h[hbase + (size_t)pr * 64u + (size_t)bit], &v0, &v1);
                             int c0 = pr * 2, c1 = c0 + 1;
-                            dst_h[hbase + (size_t)pr * 64u + (size_t)bit] =
-                                cinterop_pack2x16(svals[c0], (c1 < n_ch) ? svals[c1] : 0.0f);
+                            bool conj0 = cpde_bits_has_ch(solid_mask, c0);
+                            bool conj1 = (c1 < n_ch) && cpde_bits_has_ch(solid_mask, c1);
+                            float s0 = conj0 ? v0 : 0.0f;
+                            float s1 = conj1 ? v1 : 0.0f;
+                            if (conj0 && do_life) {
+                                float amb0 = solid_amb ? solid_amb[c0] : 0.0f;
+                                float da0  = fabsf(s0 - amb0);
+                                if (da0 > bpeak) bpeak = da0;
+                            }
+                            if (conj1 && do_life) {
+                                float amb1 = solid_amb ? solid_amb[c1] : 0.0f;
+                                float da1  = fabsf(s1 - amb1);
+                                if (da1 > bpeak) bpeak = da1;
+                            }
+                            dst_h[hbase + (size_t)pr * 64u + (size_t)bit] = cinterop_pack2x16(s0, s1);
                         }
                         continue;
                     }
 
-                    float vx0 = u_old[vx_ch], vy0 = u_old[vy_ch], vz0 = u_old[vz_ch];
+                    float vx0 = cpde_read_f16_chan_cell(src_h, n_ch, pid, vx_ch, bit);
+                    float vy0 = cpde_read_f16_chan_cell(src_h, n_ch, pid, vy_ch, bit);
+                    float vz0 = cpde_read_f16_chan_cell(src_h, n_ch, pid, vz_ch, bit);
                     double spd = sqrt((double)vx0 * (double)vx0 + (double)vy0 * (double)vy0 + (double)vz0 * (double)vz0);
                     if (spd > max_spd) max_spd = spd;
 
@@ -4946,57 +5174,72 @@ static inline double cpde_advect_char_f16_c(
                     cpde_build_char_stencil(dir, headers, bdim, wall_mode, pdx, pdy, pdz, &st_char);
                     bool near_wall = hm || hf || st_char.near_bdy;
 
-                    float fin_v[CPDE_MAX_CH];
-                    float sprd_v[CPDE_MAX_CH];
-                    for (int c = 0; c < CPDE_MAX_CH; c++) { fin_v[c] = 0.0f; sprd_v[c] = 0.0f; }
-
-                    for (int c = 0; c < n_ch; c++) {
-                        float fin = u_old[c];
-                        float umin = fin, umax = fin;
-                        if (((adv_mask >> c) & 1) != 0) {
-                            if (pass_mode <= 1) {
-                                fin = cpde_eval_char_stencil_f16(&st_char, src_h, fold_pal, n_ch, c, &umin, &umax);
-                            } else if (pass_mode == 2) {
-                                if (near_wall) {
-                                    fin = u_old[c];
-                                } else {
-                                    float u_chk = cpde_eval_char_stencil_hat_f16(&st_char, hat_h, src_h, fold_pal, n_ch, c);
-                                    fin = u_old[c] + 0.5f * (u_old[c] - u_chk);
-                                }
-                            } else {
-                                float u_sl = cpde_eval_char_stencil_f16(&st_char, src_h, fold_pal, n_ch, c, &umin, &umax);
-                                if (near_wall) {
-                                    fin = u_sl;
-                                } else {
-                                    float u_bf = cpde_eval_char_stencil_hat_f16(&st_char, hat_h, src_h, fold_pal, n_ch, c);
-                                    fin = cpde_clamp(u_bf, umin, umax);
-                                }
-                            }
-                        }
-                        fin_v[c]  = fin;
-                        sprd_v[c] = umax - umin;
-                    }
-
                     float cell_pk = 0.0f;
                     float adv_pk  = 0.0f;
-                    float qfin_v[CPDE_MAX_CH];
-                    for (int c = 0; c < CPDE_MAX_CH; c++) qfin_v[c] = 0.0f;
+                    float qvx = 0.0f, qvy = 0.0f, qvz = 0.0f;
                     for (int pr = 0; pr < npairs; pr++) {
+                        float u0, u1;
+                        cinterop_unpack2x16(src_h[hbase + (size_t)pr * 64u + (size_t)bit], &u0, &u1);
                         int c0 = pr * 2, c1 = c0 + 1;
-                        uint32_t pkw = cinterop_pack2x16(fin_v[c0], (c1 < n_ch) ? fin_v[c1] : 0.0f);
+                        float fin0 = u0, umin0 = u0, umax0 = u0;
+                        bool adv0 = cpde_filter_has_ch(adv_mask, c0);
+                        if (adv0) {
+                            if (pass_mode <= 1) {
+                                fin0 = cpde_eval_char_stencil_f16(&st_char, src_h, fold_pal, n_ch, c0, &umin0, &umax0);
+                            } else if (pass_mode == 2) {
+                                if (!near_wall) {
+                                    float u_chk = cpde_eval_char_stencil_hat_f16(&st_char, hat_h, src_h, fold_pal, n_ch, c0);
+                                    fin0 = u0 + 0.5f * (u0 - u_chk);
+                                }
+                            } else {
+                                float u_sl = cpde_eval_char_stencil_f16(&st_char, src_h, fold_pal, n_ch, c0, &umin0, &umax0);
+                                if (near_wall) fin0 = u_sl;
+                                else fin0 = cpde_clamp(cpde_eval_char_stencil_hat_f16(&st_char, hat_h, src_h, fold_pal, n_ch, c0), umin0, umax0);
+                            }
+                        }
+                        float sprd0 = umax0 - umin0;
+
+                        float fin1 = 0.0f, sprd1 = 0.0f;
+                        bool adv1 = false;
+                        if (c1 < n_ch) {
+                            fin1 = u1;
+                            float umin1 = u1, umax1 = u1;
+                            adv1 = cpde_filter_has_ch(adv_mask, c1);
+                            if (adv1) {
+                                if (pass_mode <= 1) {
+                                    fin1 = cpde_eval_char_stencil_f16(&st_char, src_h, fold_pal, n_ch, c1, &umin1, &umax1);
+                                } else if (pass_mode == 2) {
+                                    if (!near_wall) {
+                                        float u_chk = cpde_eval_char_stencil_hat_f16(&st_char, hat_h, src_h, fold_pal, n_ch, c1);
+                                        fin1 = u1 + 0.5f * (u1 - u_chk);
+                                    }
+                                } else {
+                                    float u_sl = cpde_eval_char_stencil_f16(&st_char, src_h, fold_pal, n_ch, c1, &umin1, &umax1);
+                                    if (near_wall) fin1 = u_sl;
+                                    else fin1 = cpde_clamp(cpde_eval_char_stencil_hat_f16(&st_char, hat_h, src_h, fold_pal, n_ch, c1), umin1, umax1);
+                                }
+                            }
+                            sprd1 = umax1 - umin1;
+                        }
+
+                        uint32_t pkw = cinterop_pack2x16(fin0, fin1);
                         dst_h[hbase + (size_t)pr * 64u + (size_t)bit] = pkw;
                         if (do_life) {
                             float q0, q1;
                             cinterop_unpack2x16(pkw, &q0, &q1);
-                            qfin_v[c0] = q0;
-                            float a0 = (feps <= 0.0f) ? fabsf(q0) : (8.0f * fabsf(q0 - u_old[c0]) + sprd_v[c0]);
+                            if (c0 == vx_ch) qvx = q0;
+                            if (c0 == vy_ch) qvy = q0;
+                            if (c0 == vz_ch) qvz = q0;
+                            float a0 = (feps <= 0.0f) ? fabsf(q0) : (8.0f * fabsf(q0 - u0) + sprd0);
                             if (a0 > cell_pk) cell_pk = a0;
-                            if (((adv_mask >> c0) & 1) != 0 && a0 > adv_pk) adv_pk = a0;
+                            if (adv0 && a0 > adv_pk) adv_pk = a0;
                             if (c1 < n_ch) {
-                                qfin_v[c1] = q1;
-                                float a1 = (feps <= 0.0f) ? fabsf(q1) : (8.0f * fabsf(q1 - u_old[c1]) + sprd_v[c1]);
+                                if (c1 == vx_ch) qvx = q1;
+                                if (c1 == vy_ch) qvy = q1;
+                                if (c1 == vz_ch) qvz = q1;
+                                float a1 = (feps <= 0.0f) ? fabsf(q1) : (8.0f * fabsf(q1 - u1) + sprd1);
                                 if (a1 > cell_pk) cell_pk = a1;
-                                if (((adv_mask >> c1) & 1) != 0 && a1 > adv_pk) adv_pk = a1;
+                                if (adv1 && a1 > adv_pk) adv_pk = a1;
                             }
                         }
                     }
@@ -5018,7 +5261,7 @@ static inline double cpde_advect_char_f16_c(
                             dil_mask = cpde_adv_corridor_dil(
                                 dir, headers, bdim, wall_mode, bx, by, bz,
                                 p0x, p0y, p0z,
-                                doh * qfin_v[vx_ch], doh * qfin_v[vy_ch], doh * qfin_v[vz_ch],
+                                doh * qvx, doh * qvy, doh * qvz,
                                 dil_mask);
                         }
                     }
@@ -5031,6 +5274,1315 @@ static inline double cpde_advect_char_f16_c(
         }
     }
     return max_spd;
+}
+
+/* ============================================================================
+ * 2-Way Telescoping / Nested `PdeGrid` Coupling:
+ *   1. Sub-Voxel SDF & Binary Cut-Cell Geometry Refinement (`cpde_sample_nested_geom_brick_c`)
+ *   2. Wall-Safe Coarse -> Fine Halo & Seed Prolongation (`:f32` & `:storage :f16`)
+ *   3. Beta-Weighted Fine -> Coarse Conservative & Intensive Restriction (`:f32` & `:storage :f16`)
+ *   4. PDE-Blind Exact 2-Way Berger-Colella Seam Refluxing (`Phi_f - Phi_c` on 1-cell ring)
+ * ============================================================================ */
+
+static inline void cpde_voxel_geom_detail_global(
+    const uint32_t* dir, const uint32_t* headers,
+    const uint8_t* mat_pool, const uint8_t* sdf_pool,
+    int bdim, int wall_mode, int vx_raw, int vy_raw, int vz_raw,
+    uint8_t* out_sol, uint8_t* out_mat, uint8_t* out_has_sdf, float* out_dvox
+) {
+    const int gvox = bdim * 4;
+    bool oob = (vx_raw < 0 || vx_raw >= gvox || vy_raw < 0 || vy_raw >= gvox || vz_raw < 0 || vz_raw >= gvox);
+    if (oob && wall_mode != 0) {
+        uint8_t s = (wall_mode == 1) ? 1u : 0u;
+        *out_sol = s; *out_mat = s; *out_has_sdf = 0u; *out_dvox = s ? -1.0f : 1.0f;
+        return;
+    }
+    int vx = (wall_mode == 0) ? cpde_wrap_coord(vx_raw, gvox) : vx_raw;
+    int vy = (wall_mode == 0) ? cpde_wrap_coord(vy_raw, gvox) : vy_raw;
+    int vz = (wall_mode == 0) ? cpde_wrap_coord(vz_raw, gvox) : vz_raw;
+    uint32_t sl = dir[((vz >> 2) * bdim + (vy >> 2)) * bdim + (vx >> 2)];
+    if (sl == 0u) {
+        *out_sol = 0u; *out_mat = 0u; *out_has_sdf = 0u; *out_dvox = 1.5f;
+        return;
+    }
+    if ((sl & CPDE_FOLD_BIT) != 0u) {
+        uint32_t pay = sl & CPDE_PAYLOAD30;
+        bool is_s = ((pay & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG);
+        *out_sol = is_s ? 1u : 0u;
+        *out_mat = is_s ? (uint8_t)(pay & 0xFFu) : 0u;
+        *out_has_sdf = 0u;
+        *out_dvox = is_s ? -1.5f : 1.5f;
+        return;
+    }
+    uint32_t pid = sl & CPDE_PAYLOAD30;
+    int bit = cpde_local_bit(vx & 3, vy & 3, vz & 3);
+    uint8_t is_s = cpde_hdr_bit(&headers[(size_t)pid * 8u], 2, bit) ? 1u : 0u;
+    uint8_t mv   = mat_pool ? mat_pool[(size_t)pid * 64u + (size_t)bit] : (is_s ? 1u : 0u);
+    uint8_t sq   = sdf_pool ? sdf_pool[(size_t)pid * 64u + (size_t)bit] : 0u;
+    *out_sol = is_s;
+    *out_mat = mv;
+    *out_has_sdf = (sq != 0u) ? 1u : 0u;
+    *out_dvox = cpde_decode_sdf_vox(sq, is_s);
+}
+
+/* Refine coarse cut-cell geometry onto fine `4x4x4` brick `(fbx, fby, fbz)`:
+ *   - Returns `2` if all 64 fine voxels are deep solid (`mode == 1` or `dv <= -1.55`) with uniform `out_mat[0]`.
+ *   - Returns `0` if all 64 fine voxels are deep open vacuum (`mode == 0` or `dv >= 1.65`) with `mat == 0`.
+ *   - Returns `1` otherwise (`out_mode[b]`: `0` = binary open, `1` = binary solid, `2` = smooth SDF `out_dv[b]`). */
+static inline int cpde_sample_nested_geom_brick_c(
+    const uint32_t* dir_c, const uint32_t* hdr_c,
+    const uint8_t* mp_c, const uint8_t* sp_c,
+    int bdim_c, int wm_c,
+    double ox_c, double oy_c, double oz_c, double h_c,
+    double ox_f, double oy_f, double oz_f, double h_f,
+    int fbx, int fby, int fbz,
+    uint8_t* out_mode, float* out_dv, uint8_t* out_mat
+) {
+    if (!dir_c || !hdr_c || h_c <= 1e-12 || h_f <= 1e-12) return 0;
+    const double inv_hc = 1.0 / h_c;
+    const double hc_over_hf = h_c / h_f;
+    bool all_open_vac = true;
+    bool all_deep_sol = true;
+    uint8_t first_mat = 0u;
+
+    for (int lz = 0; lz < 4; lz++) {
+        for (int ly = 0; ly < 4; ly++) {
+            for (int lx = 0; lx < 4; lx++) {
+                int bit = cpde_local_bit(lx, ly, lz);
+                double wx = ox_f + ((double)(fbx * 4 + lx) + 0.5) * h_f;
+                double wy = oy_f + ((double)(fby * 4 + ly) + 0.5) * h_f;
+                double wz = oz_f + ((double)(fbz * 4 + lz) + 0.5) * h_f;
+                double ucx = (wx - ox_c) * inv_hc;
+                double ucy = (wy - oy_c) * inv_hc;
+                double ucz = (wz - oz_c) * inv_hc;
+                int ncx = (int)floor(ucx), ncy = (int)floor(ucy), ncz = (int)floor(ucz);
+
+                double sx = ucx - 0.5, sy = ucy - 0.5, sz = ucz - 0.5;
+                int i0 = (int)floor(sx), j0 = (int)floor(sy), k0 = (int)floor(sz);
+                float fx = (float)(sx - (double)i0), fy = (float)(sy - (double)j0), fz = (float)(sz - (double)k0);
+
+                bool any_sdf = false;
+                float d_acc = 0.0f;
+                float best_sol_w = -1.0f;
+                uint8_t best_sol_mat = 1u;
+
+                for (int dz = 0; dz <= 1; dz++) {
+                    float wz_w = dz ? fz : (1.0f - fz);
+                    for (int dy = 0; dy <= 1; dy++) {
+                        float wy_w = wz_w * (dy ? fy : (1.0f - fy));
+                        for (int dx = 0; dx <= 1; dx++) {
+                            float w = wy_w * (dx ? fx : (1.0f - fx));
+                            uint8_t c_sol = 0u, c_mat = 0u, c_hs = 0u;
+                            float c_dv = 1.5f;
+                            cpde_voxel_geom_detail_global(
+                                dir_c, hdr_c, mp_c, sp_c, bdim_c, wm_c,
+                                i0 + dx, j0 + dy, k0 + dz,
+                                &c_sol, &c_mat, &c_hs, &c_dv);
+                            if (c_hs) any_sdf = true;
+                            d_acc += w * c_dv;
+                            if (c_sol && c_mat != 0u && w > best_sol_w) {
+                                best_sol_w   = w;
+                                best_sol_mat = c_mat;
+                            }
+                        }
+                    }
+                }
+
+                if (any_sdf) {
+                    float dv_f = (float)((double)d_acc * hc_over_hf);
+                    uint8_t c_sol = 0u, c_mat = 0u, c_hs = 0u;
+                    float c_dv = 1.5f;
+                    cpde_voxel_geom_detail_global(
+                        dir_c, hdr_c, mp_c, sp_c, bdim_c, wm_c,
+                        ncx, ncy, ncz, &c_sol, &c_mat, &c_hs, &c_dv);
+                    uint8_t fmat = (dv_f <= -0.35f)
+                        ? ((best_sol_w >= 0.0f) ? best_sol_mat : ((c_mat != 0u) ? c_mat : 1u))
+                        : ((!c_sol && c_mat != 0u) ? c_mat : 0u);
+                    out_mode[bit] = 2u;
+                    out_dv[bit]   = dv_f;
+                    out_mat[bit]  = fmat;
+                    if (bit == 0) first_mat = fmat;
+                    if (!(dv_f >= 1.65f && fmat == 0u)) all_open_vac = false;
+                    if (!(dv_f <= -1.55f && fmat == first_mat && fmat != 0u)) all_deep_sol = false;
+                } else {
+                    uint8_t c_sol = 0u, c_mat = 0u, c_hs = 0u;
+                    float c_dv = 1.5f;
+                    cpde_voxel_geom_detail_global(
+                        dir_c, hdr_c, mp_c, sp_c, bdim_c, wm_c,
+                        ncx, ncy, ncz, &c_sol, &c_mat, &c_hs, &c_dv);
+                    uint8_t fmat = c_sol ? ((c_mat != 0u) ? c_mat : 1u) : c_mat;
+                    out_mode[bit] = c_sol ? 1u : 0u;
+                    out_dv[bit]   = c_sol ? -1.5f : 1.5f;
+                    out_mat[bit]  = fmat;
+                    if (bit == 0) first_mat = fmat;
+                    if (c_sol || fmat != 0u) all_open_vac = false;
+                    if (!c_sol || fmat != first_mat || fmat == 0u) all_deep_sol = false;
+                }
+            }
+        }
+    }
+    if (all_deep_sol && first_mat != 0u) return 2;
+    if (all_open_vac) return 0;
+    return 1;
+}
+
+/* Compute maximal coarse-cell index box `[cx0, cx1) x [cy0, cy1) x [cz0, cz1)` inscribed inside
+ * `g-fine`'s evolved core `[O_f + collar_vox * h_f, O_f + (fdim - collar_vox) * h_f]`. */
+static inline bool cpde_nested_inscribed_coarse_box(
+    int bdim_c, double ox_c, double oy_c, double oz_c, double h_c,
+    int bdim_f, double ox_f, double oy_f, double oz_f, double h_f,
+    int collar_vox,
+    int* out_cx0, int* out_cx1,
+    int* out_cy0, int* out_cy1,
+    int* out_cz0, int* out_cz1
+) {
+    const int cdim = bdim_c * 4;
+    const int fdim = bdim_f * 4;
+    const int col  = (collar_vox > 0) ? collar_vox : 0;
+    if (cdim <= 0 || fdim <= 2 * col || h_c <= 1e-12 || h_f <= 1e-12) {
+        *out_cx0 = *out_cx1 = *out_cy0 = *out_cy1 = *out_cz0 = *out_cz1 = 0;
+        return false;
+    }
+    const double eps    = 1.0e-5 * h_f;
+    const double inv_hc = 1.0 / h_c;
+    const double bmin_x = ox_f + (double)col * h_f;
+    const double bmax_x = ox_f + (double)(fdim - col) * h_f;
+    const double bmin_y = oy_f + (double)col * h_f;
+    const double bmax_y = oy_f + (double)(fdim - col) * h_f;
+    const double bmin_z = oz_f + (double)col * h_f;
+    const double bmax_z = oz_f + (double)(fdim - col) * h_f;
+
+    int cx0 = (int)ceil((bmin_x - eps - ox_c) * inv_hc);
+    int cx1 = (int)floor((bmax_x + eps - ox_c) * inv_hc);
+    int cy0 = (int)ceil((bmin_y - eps - oy_c) * inv_hc);
+    int cy1 = (int)floor((bmax_y + eps - oy_c) * inv_hc);
+    int cz0 = (int)ceil((bmin_z - eps - oz_c) * inv_hc);
+    int cz1 = (int)floor((bmax_z + eps - oz_c) * inv_hc);
+
+    if (cx0 < 0) cx0 = 0;
+    if (cx1 > cdim) cx1 = cdim;
+    if (cy0 < 0) cy0 = 0;
+    if (cy1 > cdim) cy1 = cdim;
+    if (cz0 < 0) cz0 = 0;
+    if (cz1 > cdim) cz1 = cdim;
+
+    *out_cx0 = cx0; *out_cx1 = cx1;
+    *out_cy0 = cy0; *out_cy1 = cy1;
+    *out_cz0 = cz0; *out_cz1 = cz1;
+    return (cx0 < cx1) && (cy0 < cy1) && (cz0 < cz1);
+}
+
+static inline bool cpde_fine_brick_in_collar(int fbx, int fby, int fbz, int bdim_f, int collar_vox) {
+    if (collar_vox <= 0) return true;
+    const int fdim = bdim_f * 4;
+    const int vx0 = fbx * 4, vx3 = vx0 + 3;
+    const int vy0 = fby * 4, vy3 = vy0 + 3;
+    const int vz0 = fbz * 4, vz3 = vz0 + 3;
+    return (vx0 < collar_vox) || (vx3 >= fdim - collar_vox) ||
+           (vy0 < collar_vox) || (vy3 >= fdim - collar_vox) ||
+           (vz0 < collar_vox) || (vz3 >= fdim - collar_vox);
+}
+
+static inline bool cpde_brick_is_awake_or_solid_fold(
+    const uint32_t* dir, const uint32_t* hdr, int bdim, int bx, int by, int bz
+) {
+    if (bx < 0 || bx >= bdim || by < 0 || by >= bdim || bz < 0 || bz >= bdim) return true;
+    uint32_t sl = dir[(bz * bdim + by) * bdim + bx];
+    if (sl == 0u) return false;
+    if ((sl & CPDE_FOLD_BIT) != 0u) {
+        return (((sl & CPDE_PAYLOAD30) & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG);
+    }
+    uint32_t pid = sl & CPDE_PAYLOAD30;
+    const uint32_t* h8 = &hdr[(size_t)pid * 8u];
+    return (h8[4] | h8[5]) != 0u;
+}
+
+static inline bool cpde_brick_or_nbr6_needs_wake(
+    const uint32_t* dir, const uint32_t* hdr, int bdim, int bx, int by, int bz
+) {
+    if (!cpde_brick_is_awake_or_solid_fold(dir, hdr, bdim, bx, by, bz)) return true;
+    if (!cpde_brick_is_awake_or_solid_fold(dir, hdr, bdim, bx - 1, by, bz)) return true;
+    if (!cpde_brick_is_awake_or_solid_fold(dir, hdr, bdim, bx + 1, by, bz)) return true;
+    if (!cpde_brick_is_awake_or_solid_fold(dir, hdr, bdim, bx, by - 1, bz)) return true;
+    if (!cpde_brick_is_awake_or_solid_fold(dir, hdr, bdim, bx, by + 1, bz)) return true;
+    if (!cpde_brick_is_awake_or_solid_fold(dir, hdr, bdim, bx, by, bz - 1)) return true;
+    if (!cpde_brick_is_awake_or_solid_fold(dir, hdr, bdim, bx, by, bz + 1)) return true;
+    return false;
+}
+
+/* Scan fine bricks overlapping the prolongation domain (`collar_vox <= 0` => full,
+ * `collar_vox > 0` => outer collar) whose brick OR 6-neighbor halo is asleep/folded/empty,
+ * and mark `out_wake_f[fbi] = 1` when `g-coarse` carries `|u| > wake_eps_f`. */
+static inline int cpde_scan_prolong_wake_c(
+    const uint32_t* dir_c, const uint32_t* hdr_c,
+    const float* src_c_f, const uint32_t* src_c_h, const float* fpal_c,
+    int bdim_c, int n_ch, int wm_c,
+    double ox_c, double oy_c, double oz_c, double h_c,
+    const uint32_t* dir_f, const uint32_t* hdr_f, const float* fpal_f,
+    int bdim_f, double ox_f, double oy_f, double oz_f, double h_f,
+    int ch_mask, int collar_vox, double wake_eps_f,
+    uint8_t* out_wake_f
+) {
+    if (!dir_c || !hdr_c || (!src_c_f && !src_c_h) || !dir_f || !hdr_f || !out_wake_f) return 0;
+    if (bdim_c <= 0 || bdim_f <= 0 || h_c <= 1e-12 || h_f <= 1e-12 || n_ch <= 0) return 0;
+    const int nbf  = bdim_f * bdim_f * bdim_f;
+    const int fdim = bdim_f * 4;
+    memset(out_wake_f, 0, (size_t)nbf);
+    bool any_ch = false;
+    for (int c = 0; c < n_ch; c++) { if (cpde_filter_has_ch(ch_mask, c)) { any_ch = true; break; } }
+    if (!any_ch) return 0;
+
+    const double inv_hc = 1.0 / h_c;
+    const float  weps   = (float)wake_eps_f;
+    int n_woken = 0;
+
+    for (int fbz = 0; fbz < bdim_f; fbz++) {
+        for (int fby = 0; fby < bdim_f; fby++) {
+            for (int fbx = 0; fbx < bdim_f; fbx++) {
+                if (!cpde_fine_brick_in_collar(fbx, fby, fbz, bdim_f, collar_vox)) continue;
+                int fbi = (fbz * bdim_f + fby) * bdim_f + fbx;
+                uint32_t fsl = dir_f[fbi];
+                bool is_stfold = false;
+                uint32_t st_pal = 0u;
+                const uint32_t* fhdr8 = NULL;
+                if (fsl != 0u) {
+                    if ((fsl & CPDE_FOLD_BIT) != 0u) {
+                        uint32_t pay = fsl & CPDE_PAYLOAD30;
+                        if ((pay & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG) continue;
+                        if ((pay & CPDE_FOLD_TAG_MASK) == CPDE_STATE_FOLD_TAG) {
+                            is_stfold = true;
+                            st_pal = pay & 0x3Fu;
+                        }
+                    } else {
+                        uint32_t fpid = fsl & CPDE_PAYLOAD30;
+                        fhdr8 = &hdr_f[(size_t)fpid * 8u];
+                    }
+                }
+                if (!cpde_brick_or_nbr6_needs_wake(dir_f, hdr_f, bdim_f, fbx, fby, fbz)) continue;
+
+                bool wake_this = false;
+                for (int lz = 0; lz < 4 && !wake_this; lz++) {
+                    int fz = fbz * 4 + lz;
+                    for (int ly = 0; ly < 4 && !wake_this; ly++) {
+                        int fy = fby * 4 + ly;
+                        for (int lx = 0; lx < 4 && !wake_this; lx++) {
+                            int fx = fbx * 4 + lx;
+                            if (collar_vox > 0 &&
+                                fx >= collar_vox && fx < fdim - collar_vox &&
+                                fy >= collar_vox && fy < fdim - collar_vox &&
+                                fz >= collar_vox && fz < fdim - collar_vox) {
+                                continue;
+                            }
+                            int bit = cpde_local_bit(lx, ly, lz);
+                            if (fhdr8 && cpde_hdr_bit(fhdr8, 2, bit)) continue;
+
+                            float pcx = (float)(((ox_f + ((double)fx + 0.5) * h_f) - ox_c) * inv_hc);
+                            float pcy = (float)(((oy_f + ((double)fy + 0.5) * h_f) - oy_c) * inv_hc);
+                            float pcz = (float)(((oz_f + ((double)fz + 0.5) * h_f) - oz_c) * inv_hc);
+                            CpdeCharStencil st;
+                            cpde_build_char_stencil(dir_c, hdr_c, bdim_c, wm_c, pcx, pcy, pcz, &st);
+                            float wtot = 0.0f;
+                            for (int k = 0; k < 8; k++) wtot += st.w[k];
+                            if (wtot <= 0.5f) continue;
+
+                            for (int c = 0; c < n_ch; c++) {
+                                if (!cpde_filter_has_ch(ch_mask, c)) continue;
+                                float vc = src_c_h
+                                    ? cpde_eval_char_stencil_f16(&st, src_c_h, fpal_c, n_ch, c, NULL, NULL)
+                                    : cpde_eval_char_stencil_f32(&st, src_c_f, fpal_c, n_ch, c, NULL, NULL);
+                                float base_v = (is_stfold && fpal_f)
+                                    ? fpal_f[(size_t)st_pal * (size_t)n_ch + (size_t)c]
+                                    : 0.0f;
+                                if (fabsf(vc - base_v) > weps) {
+                                    wake_this = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (wake_this) {
+                    out_wake_f[fbi] = 1u;
+                    n_woken++;
+                }
+            }
+        }
+    }
+    return n_woken;
+}
+
+/* Wall-Safe Trilinear Coarse -> Fine Prolongation (`:f32`)!
+ *   - `collar_vox <= 0`: seeds all open fine cells `[0..fdim)^3`.
+ *   - `collar_vox > 0` : updates only outer `collar_vox` fine boundary collar cells. */
+static inline int cpde_prolongate_nested_f32_c(
+    const uint32_t* dir_c, const uint32_t* hdr_c, const float* src_c, const float* fpal_c,
+    int bdim_c, int n_ch, int wm_c,
+    double ox_c, double oy_c, double oz_c, double h_c,
+    const uint32_t* dir_f, const uint32_t* hdr_f, float* dst_f,
+    int bdim_f, int solid_mask_f,
+    double ox_f, double oy_f, double oz_f, double h_f,
+    int ch_mask, int collar_vox
+) {
+    if (!dir_c || !hdr_c || !src_c || !dir_f || !hdr_f || !dst_f) return 0;
+    if (bdim_c <= 0 || bdim_f <= 0 || h_c <= 1e-12 || h_f <= 1e-12 || n_ch <= 0) return 0;
+    const int fdim  = bdim_f * 4;
+    bool any_ch = false;
+    for (int c = 0; c < n_ch; c++) { if (cpde_filter_has_ch(ch_mask, c)) { any_ch = true; break; } }
+    if (!any_ch) return 0;
+    const double inv_hc = 1.0 / h_c;
+    int touched_bricks = 0;
+
+    for (int fbz = 0; fbz < bdim_f; fbz++) {
+        for (int fby = 0; fby < bdim_f; fby++) {
+            for (int fbx = 0; fbx < bdim_f; fbx++) {
+                if (!cpde_fine_brick_in_collar(fbx, fby, fbz, bdim_f, collar_vox)) continue;
+                int fbi = (fbz * bdim_f + fby) * bdim_f + fbx;
+                uint32_t fsl = dir_f[fbi];
+                if (fsl == 0u || (fsl & CPDE_FOLD_BIT) != 0u) continue;
+                uint32_t fpid = fsl & CPDE_PAYLOAD30;
+                const uint32_t* fhdr8 = &hdr_f[(size_t)fpid * 8u];
+                size_t fbase = (size_t)fpid * (size_t)n_ch * 64u;
+                bool any_vox = false;
+
+                for (int lz = 0; lz < 4; lz++) {
+                    int fz = fbz * 4 + lz;
+                    for (int ly = 0; ly < 4; ly++) {
+                        int fy = fby * 4 + ly;
+                        for (int lx = 0; lx < 4; lx++) {
+                            int fx = fbx * 4 + lx;
+                            if (collar_vox > 0 &&
+                                fx >= collar_vox && fx < fdim - collar_vox &&
+                                fy >= collar_vox && fy < fdim - collar_vox &&
+                                fz >= collar_vox && fz < fdim - collar_vox) {
+                                continue;
+                            }
+                            int bit = cpde_local_bit(lx, ly, lz);
+                            bool is_sol = cpde_hdr_bit(fhdr8, 2, bit);
+                            if (is_sol && solid_mask_f == 0) continue;
+
+                            float pcx = (float)(((ox_f + ((double)fx + 0.5) * h_f) - ox_c) * inv_hc);
+                            float pcy = (float)(((oy_f + ((double)fy + 0.5) * h_f) - oy_c) * inv_hc);
+                            float pcz = (float)(((oz_f + ((double)fz + 0.5) * h_f) - oz_c) * inv_hc);
+                            CpdeCharStencil st;
+                            cpde_build_char_stencil(dir_c, hdr_c, bdim_c, wm_c, pcx, pcy, pcz, &st);
+                            float wtot = 0.0f;
+                            for (int k = 0; k < 8; k++) wtot += st.w[k];
+                            if (wtot <= 0.5f) continue;
+
+                            for (int c = 0; c < n_ch; c++) {
+                                if (!cpde_filter_has_ch(ch_mask, c)) continue;
+                                if (is_sol && !cpde_bits_has_ch(solid_mask_f, c)) continue;
+                                dst_f[fbase + (size_t)c * 64u + (size_t)bit] =
+                                    cpde_eval_char_stencil_f32(&st, src_c, fpal_c, n_ch, c, NULL, NULL);
+                            }
+                            any_vox = true;
+                        }
+                    }
+                }
+                if (any_vox) touched_bricks++;
+            }
+        }
+    }
+    return touched_bricks;
+}
+
+/* Wall-Safe Trilinear Coarse -> Fine Prolongation (`:storage :f16` `pack2x16float`)! */
+static inline int cpde_prolongate_nested_f16_c(
+    const uint32_t* dir_c, const uint32_t* hdr_c, const uint32_t* src_c_h, const float* fpal_c,
+    int bdim_c, int n_ch, int wm_c,
+    double ox_c, double oy_c, double oz_c, double h_c,
+    const uint32_t* dir_f, const uint32_t* hdr_f, uint32_t* dst_f_h,
+    int bdim_f, int solid_mask_f,
+    double ox_f, double oy_f, double oz_f, double h_f,
+    int ch_mask, int collar_vox
+) {
+    if (!dir_c || !hdr_c || !src_c_h || !dir_f || !hdr_f || !dst_f_h) return 0;
+    if (bdim_c <= 0 || bdim_f <= 0 || h_c <= 1e-12 || h_f <= 1e-12 || n_ch <= 0) return 0;
+    const int fdim   = bdim_f * 4;
+    const int npairs = (n_ch + 1) >> 1;
+    bool any_ch = false;
+    for (int c = 0; c < n_ch; c++) { if (cpde_filter_has_ch(ch_mask, c)) { any_ch = true; break; } }
+    if (!any_ch) return 0;
+    const double inv_hc = 1.0 / h_c;
+    int touched_bricks = 0;
+
+    for (int fbz = 0; fbz < bdim_f; fbz++) {
+        for (int fby = 0; fby < bdim_f; fby++) {
+            for (int fbx = 0; fbx < bdim_f; fbx++) {
+                if (!cpde_fine_brick_in_collar(fbx, fby, fbz, bdim_f, collar_vox)) continue;
+                int fbi = (fbz * bdim_f + fby) * bdim_f + fbx;
+                uint32_t fsl = dir_f[fbi];
+                if (fsl == 0u || (fsl & CPDE_FOLD_BIT) != 0u) continue;
+                uint32_t fpid = fsl & CPDE_PAYLOAD30;
+                const uint32_t* fhdr8 = &hdr_f[(size_t)fpid * 8u];
+                size_t hbase = (size_t)fpid * (size_t)npairs * 64u;
+                bool any_vox = false;
+
+                for (int lz = 0; lz < 4; lz++) {
+                    int fz = fbz * 4 + lz;
+                    for (int ly = 0; ly < 4; ly++) {
+                        int fy = fby * 4 + ly;
+                        for (int lx = 0; lx < 4; lx++) {
+                            int fx = fbx * 4 + lx;
+                            if (collar_vox > 0 &&
+                                fx >= collar_vox && fx < fdim - collar_vox &&
+                                fy >= collar_vox && fy < fdim - collar_vox &&
+                                fz >= collar_vox && fz < fdim - collar_vox) {
+                                continue;
+                            }
+                            int bit = cpde_local_bit(lx, ly, lz);
+                            bool is_sol = cpde_hdr_bit(fhdr8, 2, bit);
+                            if (is_sol && solid_mask_f == 0) continue;
+
+                            float pcx = (float)(((ox_f + ((double)fx + 0.5) * h_f) - ox_c) * inv_hc);
+                            float pcy = (float)(((oy_f + ((double)fy + 0.5) * h_f) - oy_c) * inv_hc);
+                            float pcz = (float)(((oz_f + ((double)fz + 0.5) * h_f) - oz_c) * inv_hc);
+                            CpdeCharStencil st;
+                            cpde_build_char_stencil(dir_c, hdr_c, bdim_c, wm_c, pcx, pcy, pcz, &st);
+                            float wtot = 0.0f;
+                            for (int k = 0; k < 8; k++) wtot += st.w[k];
+                            if (wtot <= 0.5f) continue;
+
+                            for (int pr = 0; pr < npairs; pr++) {
+                                float v0, v1;
+                                cinterop_unpack2x16(dst_f_h[hbase + (size_t)pr * 64u + (size_t)bit], &v0, &v1);
+                                int c0 = pr * 2, c1 = c0 + 1;
+                                if (cpde_filter_has_ch(ch_mask, c0) && (!is_sol || cpde_bits_has_ch(solid_mask_f, c0))) {
+                                    v0 = cpde_eval_char_stencil_f16(&st, src_c_h, fpal_c, n_ch, c0, NULL, NULL);
+                                }
+                                if (c1 < n_ch) {
+                                    if (cpde_filter_has_ch(ch_mask, c1) && (!is_sol || cpde_bits_has_ch(solid_mask_f, c1))) {
+                                        v1 = cpde_eval_char_stencil_f16(&st, src_c_h, fpal_c, n_ch, c1, NULL, NULL);
+                                    }
+                                } else {
+                                    v1 = 0.0f;
+                                }
+                                dst_f_h[hbase + (size_t)pr * 64u + (size_t)bit] = cinterop_pack2x16(v0, v1);
+                            }
+                            any_vox = true;
+                        }
+                    }
+                }
+                if (any_vox) touched_bricks++;
+            }
+        }
+    }
+    return touched_bricks;
+}
+
+/* Scan coarse bricks overlapping `g-fine`'s core (`+ 1-cell reflux ring` when `include_ring != 0`)
+ * that need to be woken before restriction / seam refluxing! */
+static inline int cpde_scan_restrict_wake_c(
+    const uint32_t* dir_c, const uint32_t* hdr_c,
+    int bdim_c, double ox_c, double oy_c, double oz_c, double h_c,
+    const uint32_t* dir_f,
+    int bdim_f, double ox_f, double oy_f, double oz_f, double h_f,
+    int collar_vox, int include_ring,
+    uint8_t* out_wake_c
+) {
+    if (!dir_c || !hdr_c || !dir_f || !out_wake_c || bdim_c <= 0 || bdim_f <= 0) return 0;
+    const int nbc = bdim_c * bdim_c * bdim_c;
+    memset(out_wake_c, 0, (size_t)nbc);
+    int cx0, cx1, cy0, cy1, cz0, cz1;
+    if (!cpde_nested_inscribed_coarse_box(
+            bdim_c, ox_c, oy_c, oz_c, h_c,
+            bdim_f, ox_f, oy_f, oz_f, h_f, collar_vox,
+            &cx0, &cx1, &cy0, &cy1, &cz0, &cz1)) {
+        return 0;
+    }
+
+    bool any_fine_open = false;
+    const int nbf = bdim_f * bdim_f * bdim_f;
+    for (int i = 0; i < nbf; i++) {
+        uint32_t fsl = dir_f[i];
+        if (fsl == 0u) continue;
+        if ((fsl & CPDE_FOLD_BIT) != 0u &&
+            ((fsl & CPDE_PAYLOAD30) & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG) {
+            continue;
+        }
+        any_fine_open = true;
+        break;
+    }
+    if (!any_fine_open) return 0;
+
+    const int pad  = (include_ring != 0) ? 1 : 0;
+    const int cdim = bdim_c * 4;
+    int vx0 = (cx0 - pad > 0) ? (cx0 - pad) : 0;
+    int vx1 = (cx1 - 1 + pad < cdim - 1) ? (cx1 - 1 + pad) : (cdim - 1);
+    int vy0 = (cy0 - pad > 0) ? (cy0 - pad) : 0;
+    int vy1 = (cy1 - 1 + pad < cdim - 1) ? (cy1 - 1 + pad) : (cdim - 1);
+    int vz0 = (cz0 - pad > 0) ? (cz0 - pad) : 0;
+    int vz1 = (cz1 - 1 + pad < cdim - 1) ? (cz1 - 1 + pad) : (cdim - 1);
+    if (vx0 > vx1 || vy0 > vy1 || vz0 > vz1) return 0;
+
+    const double inv_hf = 1.0 / h_f;
+    const double pad_w  = (double)pad * h_c;
+    int n_woken = 0;
+    for (int cbz = (vz0 >> 2); cbz <= (vz1 >> 2); cbz++) {
+        for (int cby = (vy0 >> 2); cby <= (vy1 >> 2); cby++) {
+            for (int cbx = (vx0 >> 2); cbx <= (vx1 >> 2); cbx++) {
+                int cbi = (cbz * bdim_c + cby) * bdim_c + cbx;
+                uint32_t csl = dir_c[cbi];
+                if (csl != 0u && (csl & CPDE_FOLD_BIT) != 0u) {
+                    if (((csl & CPDE_PAYLOAD30) & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG) continue;
+                }
+                if (!cpde_brick_or_nbr6_needs_wake(dir_c, hdr_c, bdim_c, cbx, cby, cbz)) continue;
+
+                double bx_min = ox_c + (double)(cbx * 4) * h_c - pad_w;
+                double bx_max = ox_c + (double)(cbx * 4 + 4) * h_c + pad_w;
+                double by_min = oy_c + (double)(cby * 4) * h_c - pad_w;
+                double by_max = oy_c + (double)(cby * 4 + 4) * h_c + pad_w;
+                double bz_min = oz_c + (double)(cbz * 4) * h_c - pad_w;
+                double bz_max = oz_c + (double)(cbz * 4 + 4) * h_c + pad_w;
+
+                int fbx0 = (int)floor((bx_min - ox_f) * inv_hf) >> 2;
+                int fbx1 = (int)ceil((bx_max - ox_f) * inv_hf) >> 2;
+                int fby0 = (int)floor((by_min - oy_f) * inv_hf) >> 2;
+                int fby1 = (int)ceil((by_max - oy_f) * inv_hf) >> 2;
+                int fbz0 = (int)floor((bz_min - oz_f) * inv_hf) >> 2;
+                int fbz1 = (int)ceil((bz_max - oz_f) * inv_hf) >> 2;
+                if (fbx0 < 0) fbx0 = 0;
+                if (fbx1 >= bdim_f) fbx1 = bdim_f - 1;
+                if (fby0 < 0) fby0 = 0;
+                if (fby1 >= bdim_f) fby1 = bdim_f - 1;
+                if (fbz0 < 0) fbz0 = 0;
+                if (fbz1 >= bdim_f) fbz1 = bdim_f - 1;
+
+                bool has_active_fine = false;
+                for (int fz = fbz0; fz <= fbz1 && !has_active_fine; fz++) {
+                    for (int fy = fby0; fy <= fby1 && !has_active_fine; fy++) {
+                        for (int fx = fbx0; fx <= fbx1 && !has_active_fine; fx++) {
+                            uint32_t fsl = dir_f[(fz * bdim_f + fy) * bdim_f + fx];
+                            if (fsl == 0u) continue;
+                            if ((fsl & CPDE_FOLD_BIT) != 0u &&
+                                ((fsl & CPDE_PAYLOAD30) & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG) {
+                                continue;
+                            }
+                            has_active_fine = true;
+                        }
+                    }
+                }
+                if (has_active_fine) {
+                    out_wake_c[cbi] = 1u;
+                    n_woken++;
+                }
+            }
+        }
+    }
+    return n_woken;
+}
+
+/* Beta-Weighted Conservative & Intensive Fine -> Coarse Restriction (`:f32`)!
+ *   - Channels in `conserve_mask` preserve exact cut-cell integral `h_c^3 * beta_c * u_c == sum(V_{f cap c} * beta_f * u_f)`.
+ *   - Channels outside `conserve_mask` compute intensive volume-weighted average `sum(w_ov * beta_f * u_f) / sum(w_ov * beta_f)`. */
+static inline int cpde_restrict_nested_f32_c(
+    const uint32_t* dir_f, const uint32_t* hdr_f, const float* src_f,
+    const float* fpal_f, const uint8_t* sp_f,
+    int bdim_f, int n_ch,
+    double ox_f, double oy_f, double oz_f, double h_f,
+    const uint32_t* dir_c, const uint32_t* hdr_c, float* dst_c,
+    const uint8_t* sp_c,
+    int bdim_c,
+    double ox_c, double oy_c, double oz_c, double h_c,
+    int collar_vox, int ch_mask, int conserve_mask
+) {
+    if (!dir_f || !hdr_f || !src_f || !dir_c || !hdr_c || !dst_c || n_ch <= 0) return 0;
+    int cx0, cx1, cy0, cy1, cz0, cz1;
+    if (!cpde_nested_inscribed_coarse_box(
+            bdim_c, ox_c, oy_c, oz_c, h_c,
+            bdim_f, ox_f, oy_f, oz_f, h_f, collar_vox,
+            &cx0, &cx1, &cy0, &cy1, &cz0, &cz1)) {
+        return 0;
+    }
+    bool any_ch = false;
+    for (int c = 0; c < n_ch; c++) { if (cpde_filter_has_ch(ch_mask, c)) { any_ch = true; break; } }
+    if (!any_ch) return 0;
+    const int fdim   = bdim_f * 4;
+    const double inv_hf  = 1.0 / h_f;
+    const double inv_hc3 = 1.0 / (h_c * h_c * h_c);
+    double acc_stk[CPDE_STACK_CH];
+    double* acc = (n_ch <= CPDE_STACK_CH) ? acc_stk : (double*)malloc((size_t)n_ch * sizeof(double));
+    if (!acc) return 0;
+    int restricted_cells = 0;
+
+    for (int cz = cz0; cz < cz1; cz++) {
+        double zc0 = oz_c + (double)cz * h_c;
+        double zc1 = zc0 + h_c;
+        int fz0 = (int)floor((zc0 - oz_f) * inv_hf);
+        int fz1 = (int)ceil((zc1 - oz_f) * inv_hf);
+        if (fz0 < 0) fz0 = 0;
+        if (fz1 > fdim) fz1 = fdim;
+
+        for (int cy = cy0; cy < cy1; cy++) {
+            double yc0 = oy_c + (double)cy * h_c;
+            double yc1 = yc0 + h_c;
+            int fy0 = (int)floor((yc0 - oy_f) * inv_hf);
+            int fy1 = (int)ceil((yc1 - oy_f) * inv_hf);
+            if (fy0 < 0) fy0 = 0;
+            if (fy1 > fdim) fy1 = fdim;
+
+            for (int cx = cx0; cx < cx1; cx++) {
+                int cbi = ((cz >> 2) * bdim_c + (cy >> 2)) * bdim_c + (cx >> 2);
+                uint32_t csl = dir_c[cbi];
+                if (csl == 0u || (csl & CPDE_FOLD_BIT) != 0u) continue;
+                uint32_t cpid = csl & CPDE_PAYLOAD30;
+                const uint32_t* chdr8 = &hdr_c[(size_t)cpid * 8u];
+                int cbit = cpde_local_bit(cx & 3, cy & 3, cz & 3);
+                if (cpde_hdr_bit(chdr8, 2, cbit)) continue;
+
+                uint8_t csq = sp_c ? sp_c[(size_t)cpid * 64u + (size_t)cbit] : 0u;
+                double beta_c = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(csq, 0u));
+
+                double xc0 = ox_c + (double)cx * h_c;
+                double xc1 = xc0 + h_c;
+                int fx0 = (int)floor((xc0 - ox_f) * inv_hf);
+                int fx1 = (int)ceil((xc1 - ox_f) * inv_hf);
+                if (fx0 < 0) fx0 = 0;
+                if (fx1 > fdim) fx1 = fdim;
+
+                double b_sum = 0.0;
+                for (int c = 0; c < n_ch; c++) acc[c] = 0.0;
+
+                for (int fz = fz0; fz < fz1; fz++) {
+                    double zf0 = oz_f + (double)fz * h_f;
+                    double lz_ov = fmin(zc1, zf0 + h_f) - fmax(zc0, zf0);
+                    if (lz_ov <= 0.0) continue;
+                    for (int fy = fy0; fy < fy1; fy++) {
+                        double yf0 = oy_f + (double)fy * h_f;
+                        double ly_ov = fmin(yc1, yf0 + h_f) - fmax(yc0, yf0);
+                        if (ly_ov <= 0.0) continue;
+                        double yz_ov = lz_ov * ly_ov;
+                        for (int fx = fx0; fx < fx1; fx++) {
+                            double xf0 = ox_f + (double)fx * h_f;
+                            double lx_ov = fmin(xc1, xf0 + h_f) - fmax(xc0, xf0);
+                            if (lx_ov <= 0.0) continue;
+                            double w_ov = (lx_ov * yz_ov) * inv_hc3;
+
+                            uint32_t fsl = dir_f[((fz >> 2) * bdim_f + (fy >> 2)) * bdim_f + (fx >> 2)];
+                            if (fsl == 0u) {
+                                b_sum += w_ov;
+                                continue;
+                            }
+                            if ((fsl & CPDE_FOLD_BIT) != 0u) {
+                                uint32_t pay = fsl & CPDE_PAYLOAD30;
+                                uint32_t tag = pay & CPDE_FOLD_TAG_MASK;
+                                if (tag == CPDE_SOLID_FOLD_TAG) continue;
+                                b_sum += w_ov;
+                                if (tag == CPDE_STATE_FOLD_TAG && fpal_f) {
+                                    uint32_t pal = pay & 0x3Fu;
+                                    for (int c = 0; c < n_ch; c++) {
+                                        if (cpde_filter_has_ch(ch_mask, c)) {
+                                            acc[c] += w_ov * (double)fpal_f[(size_t)pal * (size_t)n_ch + (size_t)c];
+                                        }
+                                    }
+                                } else if (cpde_filter_has_ch(ch_mask, 0)) {
+                                    acc[0] += w_ov * ((double)(pay & 0xFFFFu) * (1.0 / 256.0));
+                                }
+                            } else {
+                                uint32_t fpid = fsl & CPDE_PAYLOAD30;
+                                int fbit = cpde_local_bit(fx & 3, fy & 3, fz & 3);
+                                if (cpde_hdr_bit(&hdr_f[(size_t)fpid * 8u], 2, fbit)) continue;
+                                uint8_t fsq = sp_f ? sp_f[(size_t)fpid * 64u + (size_t)fbit] : 0u;
+                                double beta_f = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(fsq, 0u));
+                                double wb = w_ov * beta_f;
+                                b_sum += wb;
+                                size_t fbase = (size_t)fpid * (size_t)n_ch * 64u + (size_t)fbit;
+                                for (int c = 0; c < n_ch; c++) {
+                                    if (cpde_filter_has_ch(ch_mask, c)) {
+                                        acc[c] += wb * (double)src_f[fbase + (size_t)c * 64u];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                size_t cbase = (size_t)cpid * (size_t)n_ch * 64u + (size_t)cbit;
+                for (int c = 0; c < n_ch; c++) {
+                    if (!cpde_filter_has_ch(ch_mask, c)) continue;
+                    bool cons = cpde_bits_has_ch(conserve_mask, c);
+                    double out_v = cons
+                        ? (acc[c] / fmax(1.0e-7, beta_c))
+                        : ((b_sum > 1.0e-7) ? (acc[c] / b_sum) : 0.0);
+                    dst_c[cbase + (size_t)c * 64u] = (float)out_v;
+                }
+                restricted_cells++;
+            }
+        }
+    }
+    if (acc != acc_stk) free(acc);
+    return restricted_cells;
+}
+
+/* Beta-Weighted Conservative & Intensive Fine -> Coarse Restriction (`:storage :f16` `pack2x16float`)! */
+static inline int cpde_restrict_nested_f16_c(
+    const uint32_t* dir_f, const uint32_t* hdr_f, const uint32_t* src_f_h,
+    const float* fpal_f, const uint8_t* sp_f,
+    int bdim_f, int n_ch,
+    double ox_f, double oy_f, double oz_f, double h_f,
+    const uint32_t* dir_c, const uint32_t* hdr_c, uint32_t* dst_c_h,
+    const uint8_t* sp_c,
+    int bdim_c,
+    double ox_c, double oy_c, double oz_c, double h_c,
+    int collar_vox, int ch_mask, int conserve_mask
+) {
+    if (!dir_f || !hdr_f || !src_f_h || !dir_c || !hdr_c || !dst_c_h || n_ch <= 0) return 0;
+    int cx0, cx1, cy0, cy1, cz0, cz1;
+    if (!cpde_nested_inscribed_coarse_box(
+            bdim_c, ox_c, oy_c, oz_c, h_c,
+            bdim_f, ox_f, oy_f, oz_f, h_f, collar_vox,
+            &cx0, &cx1, &cy0, &cy1, &cz0, &cz1)) {
+        return 0;
+    }
+    const int npairs = (n_ch + 1) >> 1;
+    bool any_ch = false;
+    for (int c = 0; c < n_ch; c++) { if (cpde_filter_has_ch(ch_mask, c)) { any_ch = true; break; } }
+    if (!any_ch) return 0;
+    const int fdim   = bdim_f * 4;
+    const double inv_hf  = 1.0 / h_f;
+    const double inv_hc3 = 1.0 / (h_c * h_c * h_c);
+    double acc_stk[CPDE_STACK_CH];
+    double* acc = (n_ch <= CPDE_STACK_CH) ? acc_stk : (double*)malloc((size_t)n_ch * sizeof(double));
+    if (!acc) return 0;
+    int restricted_cells = 0;
+
+    for (int cz = cz0; cz < cz1; cz++) {
+        double zc0 = oz_c + (double)cz * h_c;
+        double zc1 = zc0 + h_c;
+        int fz0 = (int)floor((zc0 - oz_f) * inv_hf);
+        int fz1 = (int)ceil((zc1 - oz_f) * inv_hf);
+        if (fz0 < 0) fz0 = 0;
+        if (fz1 > fdim) fz1 = fdim;
+
+        for (int cy = cy0; cy < cy1; cy++) {
+            double yc0 = oy_c + (double)cy * h_c;
+            double yc1 = yc0 + h_c;
+            int fy0 = (int)floor((yc0 - oy_f) * inv_hf);
+            int fy1 = (int)ceil((yc1 - oy_f) * inv_hf);
+            if (fy0 < 0) fy0 = 0;
+            if (fy1 > fdim) fy1 = fdim;
+
+            for (int cx = cx0; cx < cx1; cx++) {
+                int cbi = ((cz >> 2) * bdim_c + (cy >> 2)) * bdim_c + (cx >> 2);
+                uint32_t csl = dir_c[cbi];
+                if (csl == 0u || (csl & CPDE_FOLD_BIT) != 0u) continue;
+                uint32_t cpid = csl & CPDE_PAYLOAD30;
+                const uint32_t* chdr8 = &hdr_c[(size_t)cpid * 8u];
+                int cbit = cpde_local_bit(cx & 3, cy & 3, cz & 3);
+                if (cpde_hdr_bit(chdr8, 2, cbit)) continue;
+
+                uint8_t csq = sp_c ? sp_c[(size_t)cpid * 64u + (size_t)cbit] : 0u;
+                double beta_c = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(csq, 0u));
+
+                double xc0 = ox_c + (double)cx * h_c;
+                double xc1 = xc0 + h_c;
+                int fx0 = (int)floor((xc0 - ox_f) * inv_hf);
+                int fx1 = (int)ceil((xc1 - ox_f) * inv_hf);
+                if (fx0 < 0) fx0 = 0;
+                if (fx1 > fdim) fx1 = fdim;
+
+                double b_sum = 0.0;
+                for (int c = 0; c < n_ch; c++) acc[c] = 0.0;
+
+                for (int fz = fz0; fz < fz1; fz++) {
+                    double zf0 = oz_f + (double)fz * h_f;
+                    double lz_ov = fmin(zc1, zf0 + h_f) - fmax(zc0, zf0);
+                    if (lz_ov <= 0.0) continue;
+                    for (int fy = fy0; fy < fy1; fy++) {
+                        double yf0 = oy_f + (double)fy * h_f;
+                        double ly_ov = fmin(yc1, yf0 + h_f) - fmax(yc0, yf0);
+                        if (ly_ov <= 0.0) continue;
+                        double yz_ov = lz_ov * ly_ov;
+                        for (int fx = fx0; fx < fx1; fx++) {
+                            double xf0 = ox_f + (double)fx * h_f;
+                            double lx_ov = fmin(xc1, xf0 + h_f) - fmax(xc0, xf0);
+                            if (lx_ov <= 0.0) continue;
+                            double w_ov = (lx_ov * yz_ov) * inv_hc3;
+
+                            uint32_t fsl = dir_f[((fz >> 2) * bdim_f + (fy >> 2)) * bdim_f + (fx >> 2)];
+                            if (fsl == 0u) {
+                                b_sum += w_ov;
+                                continue;
+                            }
+                            if ((fsl & CPDE_FOLD_BIT) != 0u) {
+                                uint32_t pay = fsl & CPDE_PAYLOAD30;
+                                uint32_t tag = pay & CPDE_FOLD_TAG_MASK;
+                                if (tag == CPDE_SOLID_FOLD_TAG) continue;
+                                b_sum += w_ov;
+                                if (tag == CPDE_STATE_FOLD_TAG && fpal_f) {
+                                    uint32_t pal = pay & 0x3Fu;
+                                    for (int c = 0; c < n_ch; c++) {
+                                        if (cpde_filter_has_ch(ch_mask, c)) {
+                                            acc[c] += w_ov * (double)fpal_f[(size_t)pal * (size_t)n_ch + (size_t)c];
+                                        }
+                                    }
+                                } else if (cpde_filter_has_ch(ch_mask, 0)) {
+                                    acc[0] += w_ov * ((double)(pay & 0xFFFFu) * (1.0 / 256.0));
+                                }
+                            } else {
+                                uint32_t fpid = fsl & CPDE_PAYLOAD30;
+                                int fbit = cpde_local_bit(fx & 3, fy & 3, fz & 3);
+                                if (cpde_hdr_bit(&hdr_f[(size_t)fpid * 8u], 2, fbit)) continue;
+                                uint8_t fsq = sp_f ? sp_f[(size_t)fpid * 64u + (size_t)fbit] : 0u;
+                                double beta_f = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(fsq, 0u));
+                                double wb = w_ov * beta_f;
+                                b_sum += wb;
+                                for (int c = 0; c < n_ch; c++) {
+                                    if (cpde_filter_has_ch(ch_mask, c)) {
+                                        acc[c] += wb * (double)cpde_read_f16_chan_cell(src_f_h, n_ch, fpid, c, fbit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                size_t chbase = (size_t)cpid * (size_t)npairs * 64u;
+                for (int pr = 0; pr < npairs; pr++) {
+                    float v0, v1;
+                    cinterop_unpack2x16(dst_c_h[chbase + (size_t)pr * 64u + (size_t)cbit], &v0, &v1);
+                    int c0 = pr * 2, c1 = c0 + 1;
+                    if (cpde_filter_has_ch(ch_mask, c0)) {
+                        bool cons0 = cpde_bits_has_ch(conserve_mask, c0);
+                        v0 = (float)(cons0 ? (acc[c0] / fmax(1.0e-7, beta_c)) : ((b_sum > 1.0e-7) ? (acc[c0] / b_sum) : 0.0));
+                    }
+                    if (c1 < n_ch) {
+                        if (cpde_filter_has_ch(ch_mask, c1)) {
+                            bool cons1 = cpde_bits_has_ch(conserve_mask, c1);
+                            v1 = (float)(cons1 ? (acc[c1] / fmax(1.0e-7, beta_c)) : ((b_sum > 1.0e-7) ? (acc[c1] / b_sum) : 0.0));
+                        }
+                    } else {
+                        v1 = 0.0f;
+                    }
+                    dst_c_h[chbase + (size_t)pr * 64u + (size_t)cbit] = cinterop_pack2x16(v0, v1);
+                }
+                restricted_cells++;
+            }
+        }
+    }
+    if (acc != acc_stk) free(acc);
+    return restricted_cells;
+}
+
+/* Return bounding volume `(cx1 - cx0 + 2) * (cy1 - cy0 + 2) * (cz1 - cz0 + 2)` of the 1-coarse-cell reflux ring box. */
+static inline int cpde_nested_seam_ring_vol_c(
+    int bdim_c, double ox_c, double oy_c, double oz_c, double h_c,
+    int bdim_f, double ox_f, double oy_f, double oz_f, double h_f,
+    int collar_vox
+) {
+    int cx0, cx1, cy0, cy1, cz0, cz1;
+    if (!cpde_nested_inscribed_coarse_box(
+            bdim_c, ox_c, oy_c, oz_c, h_c,
+            bdim_f, ox_f, oy_f, oz_f, h_f, collar_vox,
+            &cx0, &cx1, &cy0, &cy1, &cz0, &cz1)) {
+        return 0;
+    }
+    return (cx1 - cx0 + 2) * (cy1 - cy0 + 2) * (cz1 - cz0 + 2);
+}
+
+/* Integrate signed coarse mass `sum_{c in [cx0..cx1)} h_c^3 * beta_c * u_c` for all channels `0..n_ch-1`. */
+static inline void cpde_nested_coarse_core_mass_c(
+    const uint32_t* dir_c, const uint32_t* hdr_c, const float* src_c,
+    const float* fpal_c, const uint8_t* sp_c,
+    int bdim_c, int n_ch, double ox_c, double oy_c, double oz_c, double h_c,
+    int bdim_f, double ox_f, double oy_f, double oz_f, double h_f,
+    int collar_vox, double* out_mass
+) {
+    if (!out_mass || n_ch <= 0) return;
+    for (int c = 0; c < n_ch; c++) out_mass[c] = 0.0;
+    if (!dir_c || !hdr_c || !src_c) return;
+    int cx0, cx1, cy0, cy1, cz0, cz1;
+    if (!cpde_nested_inscribed_coarse_box(
+            bdim_c, ox_c, oy_c, oz_c, h_c,
+            bdim_f, ox_f, oy_f, oz_f, h_f, collar_vox,
+            &cx0, &cx1, &cy0, &cy1, &cz0, &cz1)) {
+        return;
+    }
+    const double vol_c = h_c * h_c * h_c;
+    for (int cz = cz0; cz < cz1; cz++) {
+        for (int cy = cy0; cy < cy1; cy++) {
+            for (int cx = cx0; cx < cx1; cx++) {
+                uint32_t sl = dir_c[((cz >> 2) * bdim_c + (cy >> 2)) * bdim_c + (cx >> 2)];
+                if (sl == 0u) continue;
+                if ((sl & CPDE_FOLD_BIT) != 0u) {
+                    uint32_t pay = sl & CPDE_PAYLOAD30;
+                    uint32_t tag = pay & CPDE_FOLD_TAG_MASK;
+                    if (tag == CPDE_SOLID_FOLD_TAG) continue;
+                    if (tag == CPDE_STATE_FOLD_TAG && fpal_c) {
+                        uint32_t pal = pay & 0x3Fu;
+                        for (int c = 0; c < n_ch; c++) {
+                            out_mass[c] += vol_c * (double)fpal_c[(size_t)pal * (size_t)n_ch + (size_t)c];
+                        }
+                    } else {
+                        out_mass[0] += vol_c * ((double)(pay & 0xFFFFu) * (1.0 / 256.0));
+                    }
+                } else {
+                    uint32_t pid = sl & CPDE_PAYLOAD30;
+                    int bit = cpde_local_bit(cx & 3, cy & 3, cz & 3);
+                    if (cpde_hdr_bit(&hdr_c[(size_t)pid * 8u], 2, bit)) continue;
+                    uint8_t sq = sp_c ? sp_c[(size_t)pid * 64u + (size_t)bit] : 0u;
+                    double beta = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(sq, 0u));
+                    double dv = vol_c * beta;
+                    size_t fbase = (size_t)pid * (size_t)n_ch * 64u + (size_t)bit;
+                    for (int c = 0; c < n_ch; c++) {
+                        out_mass[c] += dv * (double)src_c[fbase + (size_t)c * 64u];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Integrate fine exterior collar mass `sum_{f} V_{f \ Omega_seam} * beta_f * u_f` across `0..n_ch-1`
+ * AND bin each fine collar cell into its nearest coarse ring cell `[cx0-1..cx1] x [cy0-1..cy1] x [cz0-1..cz1]`. */
+static inline void cpde_nested_collar_ring_mass_c(
+    const uint32_t* dir_f, const uint32_t* hdr_f, const float* src_f,
+    const float* fpal_f, const uint8_t* sp_f,
+    int bdim_f, int n_ch, double ox_f, double oy_f, double oz_f, double h_f,
+    int bdim_c, double ox_c, double oy_c, double oz_c, double h_c,
+    int collar_vox,
+    double* out_collar_mass, double* out_ring_mass, int ring_cap_cells
+) {
+    if (!out_collar_mass || n_ch <= 0) return;
+    for (int c = 0; c < n_ch; c++) out_collar_mass[c] = 0.0;
+    if (out_ring_mass && ring_cap_cells > 0) {
+        memset(out_ring_mass, 0, (size_t)ring_cap_cells * (size_t)n_ch * sizeof(double));
+    }
+    if (!dir_f || !hdr_f || !src_f) return;
+    int cx0, cx1, cy0, cy1, cz0, cz1;
+    if (!cpde_nested_inscribed_coarse_box(
+            bdim_c, ox_c, oy_c, oz_c, h_c,
+            bdim_f, ox_f, oy_f, oz_f, h_f, collar_vox,
+            &cx0, &cx1, &cy0, &cy1, &cz0, &cz1)) {
+        return;
+    }
+
+    const double sx0 = ox_c + (double)cx0 * h_c, sx1 = ox_c + (double)cx1 * h_c;
+    const double sy0 = oy_c + (double)cy0 * h_c, sy1 = oy_c + (double)cy1 * h_c;
+    const double sz0 = oz_c + (double)cz0 * h_c, sz1 = oz_c + (double)cz1 * h_c;
+    const double vol_f  = h_f * h_f * h_f;
+    const double inv_hc = 1.0 / h_c;
+    const int rx_dim = cx1 - cx0 + 2;
+    const int ry_dim = cy1 - cy0 + 2;
+    const int rz_dim = cz1 - cz0 + 2;
+    const int r_vol  = rx_dim * ry_dim * rz_dim;
+
+    for (int fbz = 0; fbz < bdim_f; fbz++) {
+        double bz0 = oz_f + (double)(fbz * 4) * h_f;
+        double bz1 = bz0 + 4.0 * h_f;
+        for (int fby = 0; fby < bdim_f; fby++) {
+            double by0 = oy_f + (double)(fby * 4) * h_f;
+            double by1 = by0 + 4.0 * h_f;
+            for (int fbx = 0; fbx < bdim_f; fbx++) {
+                double bx0 = ox_f + (double)(fbx * 4) * h_f;
+                double bx1 = bx0 + 4.0 * h_f;
+                if (bx0 >= sx0 + 1e-9 && bx1 <= sx1 - 1e-9 &&
+                    by0 >= sy0 + 1e-9 && by1 <= sy1 - 1e-9 &&
+                    bz0 >= sz0 + 1e-9 && bz1 <= sz1 - 1e-9) {
+                    continue;
+                }
+                uint32_t fsl = dir_f[(fbz * bdim_f + fby) * bdim_f + fbx];
+                if (fsl == 0u) continue;
+                bool is_fold = (fsl & CPDE_FOLD_BIT) != 0u;
+                uint32_t pay = fsl & CPDE_PAYLOAD30;
+                if (is_fold && (pay & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG) continue;
+
+                const uint32_t* fhdr8 = is_fold ? NULL : &hdr_f[(size_t)pay * 8u];
+                for (int lz = 0; lz < 4; lz++) {
+                    int fz = fbz * 4 + lz;
+                    double z0 = oz_f + (double)fz * h_f, z1 = z0 + h_f;
+                    double iz = fmax(0.0, fmin(sz1, z1) - fmax(sz0, z0));
+                    for (int ly = 0; ly < 4; ly++) {
+                        int fy = fby * 4 + ly;
+                        double y0 = oy_f + (double)fy * h_f, y1 = y0 + h_f;
+                        double iy = fmax(0.0, fmin(sy1, y1) - fmax(sy0, y0));
+                        for (int lx = 0; lx < 4; lx++) {
+                            int fx = fbx * 4 + lx;
+                            double x0 = ox_f + (double)fx * h_f, x1 = x0 + h_f;
+                            double ix = fmax(0.0, fmin(sx1, x1) - fmax(sx0, x0));
+                            double v_ext = vol_f - (ix * iy * iz);
+                            if (v_ext <= 1.0e-15 * vol_f) continue;
+
+                            int bit = cpde_local_bit(lx, ly, lz);
+                            if (!is_fold && cpde_hdr_bit(fhdr8, 2, bit)) continue;
+                            double beta = 1.0;
+                            if (!is_fold) {
+                                uint8_t sq = sp_f ? sp_f[(size_t)pay * 64u + (size_t)bit] : 0u;
+                                beta = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(sq, 0u));
+                            }
+                            double dv = v_ext * beta;
+
+                            int rix = (int)floor(((0.5 * (x0 + x1)) - ox_c) * inv_hc) - (cx0 - 1);
+                            int riy = (int)floor(((0.5 * (y0 + y1)) - oy_c) * inv_hc) - (cy0 - 1);
+                            int riz = (int)floor(((0.5 * (z0 + z1)) - oz_c) * inv_hc) - (cz0 - 1);
+                            if (rix < 0) rix = 0;
+                            if (rix >= rx_dim) rix = rx_dim - 1;
+                            if (riy < 0) riy = 0;
+                            if (riy >= ry_dim) riy = ry_dim - 1;
+                            if (riz < 0) riz = 0;
+                            if (riz >= rz_dim) riz = rz_dim - 1;
+                            int r_idx = (riz * ry_dim + riy) * rx_dim + rix;
+
+                            for (int c = 0; c < n_ch; c++) {
+                                double uv = 0.0;
+                                if (is_fold) {
+                                    if ((pay & CPDE_FOLD_TAG_MASK) == CPDE_STATE_FOLD_TAG && fpal_f) {
+                                        uv = (double)fpal_f[(size_t)(pay & 0x3Fu) * (size_t)n_ch + (size_t)c];
+                                    } else if (c == 0) {
+                                        uv = (double)(pay & 0xFFFFu) * (1.0 / 256.0);
+                                    }
+                                } else {
+                                    uv = (double)src_f[((size_t)pay * (size_t)n_ch + (size_t)c) * 64u + (size_t)bit];
+                                }
+                                double dm = dv * uv;
+                                out_collar_mass[c] += dm;
+                                if (out_ring_mass && r_vol <= ring_cap_cells) {
+                                    out_ring_mass[(size_t)r_idx * (size_t)n_ch + (size_t)c] += dm;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Apply exact 2-way Berger-Colella seam reflux `delta_phi[c] = Phi_f[c] - Phi_c[c]` onto the 1-coarse-cell
+ * open ring surrounding `[cx0..cx1) x [cy0..cy1) x [cz0..cz1)`, weighted locally by `ring_df` flux activity! */
+static inline void cpde_nested_apply_reflux_c(
+    const uint32_t* dir_c, const uint32_t* hdr_c, float* dst_c, const uint8_t* sp_c,
+    int bdim_c, int n_ch, int wm_c,
+    double ox_c, double oy_c, double oz_c, double h_c,
+    int bdim_f, double ox_f, double oy_f, double oz_f, double h_f,
+    int collar_vox, int reflux_mask,
+    const double* delta_phi8, const double* ring_df, int ring_cap_cells
+) {
+    if (!dir_c || !hdr_c || !dst_c || !delta_phi8 || n_ch <= 0 || reflux_mask == 0) return;
+    int cx0, cx1, cy0, cy1, cz0, cz1;
+    if (!cpde_nested_inscribed_coarse_box(
+            bdim_c, ox_c, oy_c, oz_c, h_c,
+            bdim_f, ox_f, oy_f, oz_f, h_f, collar_vox,
+            &cx0, &cx1, &cy0, &cy1, &cz0, &cz1)) {
+        return;
+    }
+    const int cdim   = bdim_c * 4;
+    const int rx_dim = cx1 - cx0 + 2;
+    const int ry_dim = cy1 - cy0 + 2;
+    const int rz_dim = cz1 - cz0 + 2;
+    const int r_vol  = rx_dim * ry_dim * rz_dim;
+    const double vol_c = h_c * h_c * h_c;
+
+    for (int c = 0; c < n_ch; c++) {
+        if (!cpde_bits_has_ch(reflux_mask, c)) continue;
+        double dphi = delta_phi8[c];
+        if (fabs(dphi) <= 1.0e-15) continue;
+        double sgn = (dphi >= 0.0) ? 1.0 : -1.0;
+
+        double act_w_sum  = 0.0;
+        double beta_w_sum = 0.0;
+
+        for (int riz = 0; riz < rz_dim; riz++) {
+            int cz_raw = (cz0 - 1) + riz;
+            for (int riy = 0; riy < ry_dim; riy++) {
+                int cy_raw = (cy0 - 1) + riy;
+                for (int rix = 0; rix < rx_dim; rix++) {
+                    int cx_raw = (cx0 - 1) + rix;
+                    if (cx_raw >= cx0 && cx_raw < cx1 &&
+                        cy_raw >= cy0 && cy_raw < cy1 &&
+                        cz_raw >= cz0 && cz_raw < cz1) {
+                        continue;
+                    }
+                    bool oob = (cx_raw < 0 || cx_raw >= cdim || cy_raw < 0 || cy_raw >= cdim || cz_raw < 0 || cz_raw >= cdim);
+                    if (oob && wm_c != 0) continue;
+                    int cx = (wm_c == 0) ? cpde_wrap_coord(cx_raw, cdim) : cx_raw;
+                    int cy = (wm_c == 0) ? cpde_wrap_coord(cy_raw, cdim) : cy_raw;
+                    int cz = (wm_c == 0) ? cpde_wrap_coord(cz_raw, cdim) : cz_raw;
+
+                    uint32_t csl = dir_c[((cz >> 2) * bdim_c + (cy >> 2)) * bdim_c + (cx >> 2)];
+                    if (csl == 0u || (csl & CPDE_FOLD_BIT) != 0u) continue;
+                    uint32_t cpid = csl & CPDE_PAYLOAD30;
+                    int cbit = cpde_local_bit(cx & 3, cy & 3, cz & 3);
+                    if (cpde_hdr_bit(&hdr_c[(size_t)cpid * 8u], 2, cbit)) continue;
+
+                    uint8_t csq = sp_c ? sp_c[(size_t)cpid * 64u + (size_t)cbit] : 0u;
+                    double beta_c = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(csq, 0u));
+                    beta_w_sum += beta_c;
+
+                    if (ring_df && r_vol <= ring_cap_cells) {
+                        int r_idx = (riz * ry_dim + riy) * rx_dim + rix;
+                        double df = sgn * ring_df[(size_t)r_idx * (size_t)n_ch + (size_t)c];
+                        if (df > 0.0) act_w_sum += df;
+                    }
+                }
+            }
+        }
+
+        if (beta_w_sum <= 1.0e-12) continue;
+        bool use_act = (act_w_sum > 1.0e-14);
+        double norm_inv = 1.0 / (use_act ? act_w_sum : beta_w_sum);
+
+        for (int riz = 0; riz < rz_dim; riz++) {
+            int cz_raw = (cz0 - 1) + riz;
+            for (int riy = 0; riy < ry_dim; riy++) {
+                int cy_raw = (cy0 - 1) + riy;
+                for (int rix = 0; rix < rx_dim; rix++) {
+                    int cx_raw = (cx0 - 1) + rix;
+                    if (cx_raw >= cx0 && cx_raw < cx1 &&
+                        cy_raw >= cy0 && cy_raw < cy1 &&
+                        cz_raw >= cz0 && cz_raw < cz1) {
+                        continue;
+                    }
+                    bool oob = (cx_raw < 0 || cx_raw >= cdim || cy_raw < 0 || cy_raw >= cdim || cz_raw < 0 || cz_raw >= cdim);
+                    if (oob && wm_c != 0) continue;
+                    int cx = (wm_c == 0) ? cpde_wrap_coord(cx_raw, cdim) : cx_raw;
+                    int cy = (wm_c == 0) ? cpde_wrap_coord(cy_raw, cdim) : cy_raw;
+                    int cz = (wm_c == 0) ? cpde_wrap_coord(cz_raw, cdim) : cz_raw;
+
+                    uint32_t csl = dir_c[((cz >> 2) * bdim_c + (cy >> 2)) * bdim_c + (cx >> 2)];
+                    if (csl == 0u || (csl & CPDE_FOLD_BIT) != 0u) continue;
+                    uint32_t cpid = csl & CPDE_PAYLOAD30;
+                    int cbit = cpde_local_bit(cx & 3, cy & 3, cz & 3);
+                    if (cpde_hdr_bit(&hdr_c[(size_t)cpid * 8u], 2, cbit)) continue;
+
+                    uint8_t csq = sp_c ? sp_c[(size_t)cpid * 64u + (size_t)cbit] : 0u;
+                    double beta_c = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(csq, 0u));
+
+                    double w = beta_c;
+                    if (use_act) {
+                        int r_idx = (riz * ry_dim + riy) * rx_dim + rix;
+                        double df = sgn * ring_df[(size_t)r_idx * (size_t)n_ch + (size_t)c];
+                        w = (df > 0.0) ? df : 0.0;
+                    }
+                    if (w <= 0.0) continue;
+
+                    double dm_cell = dphi * (w * norm_inv);
+                    double du_cell = dm_cell / (vol_c * fmax(1.0e-7, beta_c));
+                    size_t idx = ((size_t)cpid * (size_t)n_ch + (size_t)c) * 64u + (size_t)cbit;
+                    dst_c[idx] = (float)((double)dst_c[idx] + du_cell);
+                }
+            }
+        }
+    }
+}
+
+/* Signed composite multi-resolution integral `int_{Omega_c \ Omega_seam} beta_c u_c dV + int_{Omega_seam} beta_f u_f dV`! */
+static inline double cpde_composite_nested_mass_c(
+    const uint32_t* dir_c, const uint32_t* hdr_c, const float* src_c,
+    const float* fpal_c, const uint8_t* sp_c,
+    int bdim_c, int n_ch, double ox_c, double oy_c, double oz_c, double h_c,
+    const uint32_t* dir_f, const uint32_t* hdr_f, const float* src_f,
+    const float* fpal_f, const uint8_t* sp_f,
+    int bdim_f, double ox_f, double oy_f, double oz_f, double h_f,
+    int collar_vox, int ch
+) {
+    if (!dir_c || !hdr_c || !src_c || !dir_f || !hdr_f || !src_f || ch < 0 || ch >= n_ch) return 0.0;
+    int cx0 = 0, cx1 = 0, cy0 = 0, cy1 = 0, cz0 = 0, cz1 = 0;
+    bool has_seam = cpde_nested_inscribed_coarse_box(
+        bdim_c, ox_c, oy_c, oz_c, h_c,
+        bdim_f, ox_f, oy_f, oz_f, h_f, collar_vox,
+        &cx0, &cx1, &cy0, &cy1, &cz0, &cz1);
+
+    const double vol_c = h_c * h_c * h_c;
+    double m_total = 0.0;
+
+    for (int cbz = 0; cbz < bdim_c; cbz++) {
+        for (int cby = 0; cby < bdim_c; cby++) {
+            for (int cbx = 0; cbx < bdim_c; cbx++) {
+                uint32_t sl = dir_c[(cbz * bdim_c + cby) * bdim_c + cbx];
+                if (sl == 0u) continue;
+                bool is_fold = (sl & CPDE_FOLD_BIT) != 0u;
+                uint32_t pay = sl & CPDE_PAYLOAD30;
+                if (is_fold && (pay & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG) continue;
+                const uint32_t* h8 = is_fold ? NULL : &hdr_c[(size_t)pay * 8u];
+
+                for (int lz = 0; lz < 4; lz++) {
+                    int cz = cbz * 4 + lz;
+                    for (int ly = 0; ly < 4; ly++) {
+                        int cy = cby * 4 + ly;
+                        for (int lx = 0; lx < 4; lx++) {
+                            int cx = cbx * 4 + lx;
+                            if (has_seam &&
+                                cx >= cx0 && cx < cx1 &&
+                                cy >= cy0 && cy < cy1 &&
+                                cz >= cz0 && cz < cz1) {
+                                continue;
+                            }
+                            int bit = cpde_local_bit(lx, ly, lz);
+                            if (!is_fold && cpde_hdr_bit(h8, 2, bit)) continue;
+                            double beta = 1.0;
+                            double uv   = 0.0;
+                            if (is_fold) {
+                                if ((pay & CPDE_FOLD_TAG_MASK) == CPDE_STATE_FOLD_TAG && fpal_c) {
+                                    uv = (double)fpal_c[(size_t)(pay & 0x3Fu) * (size_t)n_ch + (size_t)ch];
+                                } else if (ch == 0) {
+                                    uv = (double)(pay & 0xFFFFu) * (1.0 / 256.0);
+                                }
+                            } else {
+                                uint8_t sq = sp_c ? sp_c[(size_t)pay * 64u + (size_t)bit] : 0u;
+                                beta = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(sq, 0u));
+                                uv   = (double)src_c[((size_t)pay * (size_t)n_ch + (size_t)ch) * 64u + (size_t)bit];
+                            }
+                            m_total += vol_c * beta * uv;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!has_seam) return m_total;
+
+    const double sx0 = ox_c + (double)cx0 * h_c, sx1 = ox_c + (double)cx1 * h_c;
+    const double sy0 = oy_c + (double)cy0 * h_c, sy1 = oy_c + (double)cy1 * h_c;
+    const double sz0 = oz_c + (double)cz0 * h_c, sz1 = oz_c + (double)cz1 * h_c;
+
+    for (int fbz = 0; fbz < bdim_f; fbz++) {
+        for (int fby = 0; fby < bdim_f; fby++) {
+            for (int fbx = 0; fbx < bdim_f; fbx++) {
+                uint32_t fsl = dir_f[(fbz * bdim_f + fby) * bdim_f + fbx];
+                if (fsl == 0u) continue;
+                bool is_fold = (fsl & CPDE_FOLD_BIT) != 0u;
+                uint32_t pay = fsl & CPDE_PAYLOAD30;
+                if (is_fold && (pay & CPDE_FOLD_TAG_MASK) == CPDE_SOLID_FOLD_TAG) continue;
+                const uint32_t* fh8 = is_fold ? NULL : &hdr_f[(size_t)pay * 8u];
+
+                for (int lz = 0; lz < 4; lz++) {
+                    double z0 = oz_f + (double)(fbz * 4 + lz) * h_f;
+                    double iz = fmax(0.0, fmin(sz1, z0 + h_f) - fmax(sz0, z0));
+                    if (iz <= 0.0) continue;
+                    for (int ly = 0; ly < 4; ly++) {
+                        double y0 = oy_f + (double)(fby * 4 + ly) * h_f;
+                        double iy = fmax(0.0, fmin(sy1, y0 + h_f) - fmax(sy0, y0));
+                        if (iy <= 0.0) continue;
+                        for (int lx = 0; lx < 4; lx++) {
+                            double x0 = ox_f + (double)(fbx * 4 + lx) * h_f;
+                            double ix = fmax(0.0, fmin(sx1, x0 + h_f) - fmax(sx0, x0));
+                            if (ix <= 0.0) continue;
+                            double v_in = ix * iy * iz;
+                            int bit = cpde_local_bit(lx, ly, lz);
+                            if (!is_fold && cpde_hdr_bit(fh8, 2, bit)) continue;
+                            double beta = 1.0;
+                            double uv   = 0.0;
+                            if (is_fold) {
+                                if ((pay & CPDE_FOLD_TAG_MASK) == CPDE_STATE_FOLD_TAG && fpal_f) {
+                                    uv = (double)fpal_f[(size_t)(pay & 0x3Fu) * (size_t)n_ch + (size_t)ch];
+                                } else if (ch == 0) {
+                                    uv = (double)(pay & 0xFFFFu) * (1.0 / 256.0);
+                                }
+                            } else {
+                                uint8_t sq = sp_f ? sp_f[(size_t)pay * 64u + (size_t)bit] : 0u;
+                                beta = (double)cpde_cut_vol(0u, cpde_decode_sdf_vox(sq, 0u));
+                                uv   = (double)src_f[((size_t)pay * (size_t)n_ch + (size_t)ch) * 64u + (size_t)bit];
+                            }
+                            m_total += v_in * beta * uv;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return m_total;
 }
 
 #endif /* CARP_PDE_RUNTIME_H */

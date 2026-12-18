@@ -358,14 +358,19 @@ static inline uint32_t cpde_pack_nav(
 }
 
 static inline uint32_t cpde_pack_cfg(
-    float* cfg, int bdim, int wall_mode, double cell_h, double dt_sub,
+    float* cfg, uint32_t n_ch, int bdim, int wall_mode, double cell_h, double dt_sub,
     double wake_eps, int na, int pcap, float rk_blend,
     const double* params, int n_params,
     const float* mat_lut, const float* fold_pal, const float* solid_amb,
+    const float* wall_kin, int n_wkin,
     double fold_eps, int solid_ch_mask
 ) {
     uint32_t loff = 8u + (uint32_t)(n_params > 0 ? n_params : 0);
-    uint32_t ntot = loff + 1552u;
+    uint32_t eoff = loff + 1024u;
+    uint32_t woff = eoff + 8u;
+    uint32_t aoff = woff + 80u;
+    uint32_t poff = aoff + n_ch;
+    uint32_t ntot = poff + 64u * n_ch;
     memset(cfg, 0, (size_t)ntot * sizeof(float));
     cfg[0] = (float)bdim;
     cfg[1] = (float)wall_mode;
@@ -376,16 +381,22 @@ static inline uint32_t cpde_pack_cfg(
     cfg[6] = (float)pcap;
     cfg[7] = rk_blend;
     for (int p = 0; p < n_params; p++) cfg[8 + p] = (float)params[p];
-    if (mat_lut)   memcpy(cfg + loff,         mat_lut,   1024u * sizeof(float));
-    if (fold_pal)  memcpy(cfg + loff + 1024u, fold_pal,  512u  * sizeof(float));
-    if (solid_amb) memcpy(cfg + loff + 1536u, solid_amb, 8u    * sizeof(float));
-    cfg[loff + 1544u] = (float)fold_eps;
-    cfg[loff + 1545u] = (float)solid_ch_mask;
+    if (mat_lut) memcpy(cfg + loff, mat_lut, 1024u * sizeof(float));
+    cfg[eoff + 0u] = (float)fold_eps;
+    cfg[eoff + 1u] = (solid_ch_mask < 0) ? -1.0f : (float)(solid_ch_mask & 0xFFFF);
     if (mat_lut) {
-        cfg[loff + 1546u] = mat_lut[1024];
-        cfg[loff + 1547u] = mat_lut[1025];
-        cfg[loff + 1548u] = mat_lut[1026];
+        cfg[eoff + 2u] = mat_lut[1024];
+        cfg[eoff + 3u] = mat_lut[1025];
+        cfg[eoff + 4u] = mat_lut[1026];
     }
+    int nw = (n_wkin < 0) ? 0 : ((n_wkin > 8) ? 8 : n_wkin);
+    cfg[eoff + 5u] = (float)nw;
+    cfg[eoff + 6u] = (solid_ch_mask < 0) ? -1.0f : (float)((solid_ch_mask >> 16) & 0x7FFF);
+    if (wall_kin && nw > 0) {
+        memcpy(cfg + woff, wall_kin, (size_t)(nw * 10) * sizeof(float));
+    }
+    if (solid_amb && n_ch > 0u) memcpy(cfg + aoff, solid_amb, (size_t)n_ch * sizeof(float));
+    if (fold_pal && n_ch > 0u)  memcpy(cfg + poff, fold_pal,  (size_t)(64u * n_ch) * sizeof(float));
     return ntot;
 }
 
@@ -536,7 +547,7 @@ static int cpde_async_session_init(
     s->pcap            = pcap;
     s->n_ch            = n_ch;
     s->max_params      = mp;
-    s->cfg_floats      = 8u + mp + 1552u;
+    s->cfg_floats      = 8u + mp + 1112u + 65u * n_ch;
     s->nav_words       = ndir + pcap * CPDE_NAV_SLOT_WORDS + mact;
     s->rk_stages       = (uint32_t)rks;
     s->is_f16          = is_f16 ? 1u : 0u;
@@ -713,6 +724,8 @@ static int cpde_async_session_queue_substeps(
     const float* mat_lut,
     const float* fold_pal,
     const float* solid_amb,
+    const float* wall_kin,
+    int n_wkin,
     int wall_mode,
     double cell_h,
     double wake_eps,
@@ -749,8 +762,9 @@ static int cpde_async_session_queue_substeps(
                                 (const uint32_t*)cpu_words, s->stride_u32, s->pcap, s->cpu_dirty_bmap);
 
     int np_clamp = (n_params < 0) ? 0 : ((n_params > (int)s->max_params) ? (int)s->max_params : n_params);
-    uint32_t n_cfg = cpde_pack_cfg(s->cfg_scratch[0], (int)s->bdim, wall_mode, cell_h, dt_sub, wake_eps, na,
-                                   (int)s->pcap, 0.0f, params, np_clamp, mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
+    uint32_t n_cfg = cpde_pack_cfg(s->cfg_scratch[0], s->n_ch, (int)s->bdim, wall_mode, cell_h, dt_sub, wake_eps, na,
+                                   (int)s->pcap, 0.0f, params, np_clamp, mat_lut, fold_pal, solid_amb,
+                                   wall_kin, n_wkin, fold_eps, solid_ch_mask);
     wgpuQueueWriteBuffer(queue, s->b_cfg[0], 0ull, s->cfg_scratch[0], (uint64_t)n_cfg * 4ull);
     if (s->rk_stages == 2u) {
         memcpy(s->cfg_scratch[1], s->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
@@ -970,7 +984,6 @@ static int cpde_async_session_harvest(
  *     with `0` mid-pass `wgpuQueueWriteBuffer` calls and `0` synchronous GPU fences!
  * ============================================================================ */
 
-#define CPDE_UTIL_CFG_FLOATS 1572u
 #define CPDE_MAX_UCFG        24
 #define CPDE_MAX_ACFG        12
 #define CPDE_MAX_PIPE_OPS    16
@@ -995,10 +1008,10 @@ typedef struct CpdeMetaScanUni {
     uint32_t act_off;
     uint32_t n_ch;
     uint32_t flags;
-    uint32_t ch_mask;
+    int32_t  skip0;
+    int32_t  skip1;
+    int32_t  skip2;
     float    wake_eps;
-    float    pad0;
-    float    pad1;
 } CpdeMetaScanUni;
 
 static const char* k_cpde_meta_scan_wgsl =
@@ -1008,10 +1021,10 @@ CBLAS_WGSL_FOLD_CONSTS
 "    act_off:  u32,\n"
 "    n_ch:     u32,\n"
 "    flags:    u32,\n"
-"    ch_mask:  u32,\n"
+"    skip0:    i32,\n"
+"    skip1:    i32,\n"
+"    skip2:    i32,\n"
 "    wake_eps: f32,\n"
-"    pad0:     f32,\n"
-"    pad1:     f32,\n"
 "};\n"
 "@group(0) @binding(0) var<uniform> mcfg: MetaScanCfg;\n"
 "@group(0) @binding(1) var<storage, read> cpde_nav: array<u32>;\n"
@@ -1019,6 +1032,10 @@ CBLAS_WGSL_FOLD_CONSTS
 "@group(0) @binding(3) var<storage, read_write> cpde_meta: array<f32>;\n"
 "var<workgroup> sm_dil:  array<u32, 64>;\n"
 "var<workgroup> sm_peak: array<f32, 64>;\n"
+"fn cpde_mscan_keep(c: u32) -> bool {\n"
+"    let ic = i32(c);\n"
+"    return ic != mcfg.skip0 && ic != mcfg.skip1 && ic != mcfg.skip2;\n"
+"}\n"
 "@compute @workgroup_size(4, 4, 4)\n"
 "fn cs_cpde_meta_scan(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
 "    let tid = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
@@ -1035,13 +1052,13 @@ CBLAS_WGSL_FOLD_CONSTS
 "                    let up = unpack2x16float(pde_words[base + pr * 64u]);\n"
 "                    let c0 = pr * 2u;\n"
 "                    let c1 = c0 + 1u;\n"
-"                    if (((mcfg.ch_mask >> c0) & 1u) != 0u) { my_peak = max(my_peak, abs(up.x)); }\n"
-"                    if (c1 < mcfg.n_ch && ((mcfg.ch_mask >> c1) & 1u) != 0u) { my_peak = max(my_peak, abs(up.y)); }\n"
+"                    if (cpde_mscan_keep(c0)) { my_peak = max(my_peak, abs(up.x)); }\n"
+"                    if (c1 < mcfg.n_ch && cpde_mscan_keep(c1)) { my_peak = max(my_peak, abs(up.y)); }\n"
 "                }\n"
 "            } else {\n"
 "                let base = pid * mcfg.n_ch * 64u + tid;\n"
 "                for (var c: u32 = 0u; c < mcfg.n_ch; c = c + 1u) {\n"
-"                    if (((mcfg.ch_mask >> c) & 1u) != 0u) {\n"
+"                    if (cpde_mscan_keep(c)) {\n"
 "                        my_peak = max(my_peak, abs(bitcast<f32>(pde_words[base + c * 64u])));\n"
 "                    }\n"
 "                }\n"
@@ -1085,6 +1102,7 @@ CBLAS_WGSL_FOLD_CONSTS
 
 typedef struct CpdeAsyncUtil {
     int                 ready;
+    uint32_t            ucfg_floats;
     WGPUBindGroupLayout bgl;
     WGPUPipelineLayout  pl;
     WGPUComputePipeline p_ellip;
@@ -1210,15 +1228,16 @@ static int cpde_async_util_init(
     }
 
     uint32_t mwords = (s->pcap * 4u > s->ndir * 12u) ? (s->pcap * 4u) : (s->ndir * 12u);
+    u->ucfg_floats  = 20u + 1112u + 65u * s->n_ch;
     u->b_mg_meta    = cpde_make_buf(dev, (uint64_t)mwords * 4ull, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
-    u->ucfg_scratch = (float*)calloc(CPDE_UTIL_CFG_FLOATS, sizeof(float));
+    u->ucfg_scratch = (float*)calloc((size_t)u->ucfg_floats, sizeof(float));
     if (!u->b_mg_meta || !u->ucfg_scratch) {
         cpde_async_util_destroy(u);
         return 0;
     }
 
     for (int k = 0; k < CPDE_MAX_UCFG; k++) {
-        u->b_ucfg[k] = cpde_make_buf(dev, (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull,
+        u->b_ucfg[k] = cpde_make_buf(dev, (uint64_t)u->ucfg_floats * 4ull,
                                      WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
         if (!u->b_ucfg[k]) { cpde_async_util_destroy(u); return 0; }
 
@@ -1302,7 +1321,7 @@ static int cpde_async_util_init(
         }
 
         for (int k = 0; k < CPDE_MAX_ACFG; k++) {
-            u->b_acfg[k] = cpde_make_buf(dev, (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull,
+            u->b_acfg[k] = cpde_make_buf(dev, (uint64_t)u->ucfg_floats * 4ull,
                                          WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
             if (!u->b_acfg[k]) { cpde_async_util_destroy(u); return 0; }
 
@@ -1350,14 +1369,16 @@ static int cpde_async_util_init(
 }
 
 static inline void cpde_pack_util_cfg_c(
-    float* cfg, int bdim, int wall_mode, double cell_h, double dt, double wake_eps,
+    float* cfg, uint32_t n_ch, int bdim, int wall_mode, double cell_h, double dt, double wake_eps,
     int na, int pcap,
     double p8, double p9, double p10, double p11, double p12, double p13, double p14, double p15,
     float rb_or_sweeps,
     const float* mat_lut, const float* fold_pal, const float* solid_amb,
+    const float* wall_kin, int n_wkin,
     double fold_eps, int solid_ch_mask
 ) {
-    memset(cfg, 0, CPDE_UTIL_CFG_FLOATS * sizeof(float));
+    uint32_t ntot = 20u + 1112u + 65u * n_ch;
+    memset(cfg, 0, (size_t)ntot * sizeof(float));
     cfg[0]  = (float)bdim;
     cfg[1]  = (float)wall_mode;
     cfg[2]  = (float)cell_h;
@@ -1375,16 +1396,22 @@ static inline void cpde_pack_util_cfg_c(
     cfg[14] = (float)p14;
     cfg[15] = (float)p15;
     cfg[16] = rb_or_sweeps;
-    if (mat_lut)   memcpy(cfg + 20u,   mat_lut,   1024u * sizeof(float));
-    if (fold_pal)  memcpy(cfg + 1044u, fold_pal,  512u  * sizeof(float));
-    if (solid_amb) memcpy(cfg + 1556u, solid_amb, 8u    * sizeof(float));
-    cfg[1564u] = (float)fold_eps;
-    cfg[1565u] = (float)solid_ch_mask;
+    if (mat_lut) memcpy(cfg + 20u, mat_lut, 1024u * sizeof(float));
+    cfg[1044u] = (float)fold_eps;
+    cfg[1045u] = (solid_ch_mask < 0) ? -1.0f : (float)(solid_ch_mask & 0xFFFF);
     if (mat_lut) {
-        cfg[1566u] = mat_lut[1024];
-        cfg[1567u] = mat_lut[1025];
-        cfg[1568u] = mat_lut[1026];
+        cfg[1046u] = mat_lut[1024];
+        cfg[1047u] = mat_lut[1025];
+        cfg[1048u] = mat_lut[1026];
     }
+    int nw = (n_wkin < 0) ? 0 : ((n_wkin > 8) ? 8 : n_wkin);
+    cfg[1049u] = (float)nw;
+    cfg[1050u] = (solid_ch_mask < 0) ? -1.0f : (float)((solid_ch_mask >> 16) & 0x7FFF);
+    if (wall_kin && nw > 0) {
+        memcpy(cfg + 1052u, wall_kin, (size_t)(nw * 10) * sizeof(float));
+    }
+    if (solid_amb && n_ch > 0u) memcpy(cfg + 1132u,        solid_amb, (size_t)n_ch * sizeof(float));
+    if (fold_pal && n_ch > 0u)  memcpy(cfg + 1132u + n_ch, fold_pal,  (size_t)(64u * n_ch) * sizeof(float));
 }
 
 static void cpde_async_encode_mg_vcycles(
@@ -1583,6 +1610,8 @@ static int cpde_carp_async_submit_burst(
     const float* mat_lut,
     const float* fold_pal,
     const float* solid_amb,
+    const float* wall_kin,
+    int n_wkin,
     int wall_mode,
     double cell_h,
     double wake_eps,
@@ -1600,7 +1629,8 @@ static int cpde_carp_async_submit_burst(
     if (!ctx || !ctx->device || !ctx->queue || !cs) return 0;
     int na = cpde_async_session_queue_substeps(
         &cs->sess, ctx->queue, dir, hdr, mat_pool, sdf_pool, cpu_words,
-        mat_lut, fold_pal, solid_amb, wall_mode, cell_h, wake_eps, fold_eps, solid_ch_mask,
+        mat_lut, fold_pal, solid_amb, wall_kin, n_wkin,
+        wall_mode, cell_h, wake_eps, fold_eps, solid_ch_mask,
         params, n_params, dt_sub, n_sub, unf_slots, n_unf, force_all, epoch);
     if (na <= 0) return 0;
 
@@ -1634,6 +1664,8 @@ static int cpde_carp_async_submit_pipeline(
     const float* mat_lut,
     const float* fold_pal,
     const float* solid_amb,
+    const float* wall_kin,
+    int n_wkin,
     int wall_mode,
     double cell_h,
     double wake_eps,
@@ -1661,12 +1693,14 @@ static int cpde_carp_async_submit_pipeline(
         return 0;
     }
 
-    int has_pde        = 0;
-    int has_adv        = 0;
-    int util_after_pde = 0;
-    uint32_t scan_mask = (s->n_ch >= 31u) ? 0x7FFFFFFFu : ((1u << s->n_ch) - 1u);
-    int ucfg_used      = 0;
-    int acfg_used      = 0;
+    int has_pde          = 0;
+    int has_adv          = 0;
+    int util_after_pde   = 0;
+    int32_t skip_chs[3]  = { -1, -1, -1 };
+    int n_skip           = 0;
+    uint64_t ucfg_bytes  = (uint64_t)u->ucfg_floats * 4ull;
+    int ucfg_used        = 0;
+    int acfg_used        = 0;
     int op_slot[CPDE_MAX_PIPE_OPS];
     int adv_slot[CPDE_MAX_PIPE_OPS];
     memset(op_slot, 0, sizeof(op_slot));
@@ -1682,29 +1716,31 @@ static int cpde_carp_async_submit_pipeline(
         } else if (op->kind == CPDE_OP_ADVECT_SL) {
             if (!u->ready || !u->p_adv || acfg_used + 1 > CPDE_MAX_ACFG) return 0;
             double merge_m = (has_pde || has_adv) ? 1.0 : 0.0;
+            double m_lo    = (op->i3 < 0) ? -1.0 : (double)(op->i3 & 0xFFFF);
+            double m_hi    = (op->i3 < 0) ? -1.0 : (double)((op->i3 >> 16) & 0x7FFF);
             has_adv        = 1;
             util_after_pde = 0;
             adv_slot[i]    = acfg_used;
-            cpde_pack_util_cfg_c(u->ucfg_scratch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na, (int)s->pcap,
+            cpde_pack_util_cfg_c(u->ucfg_scratch, s->n_ch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na, (int)s->pcap,
                                  (double)s->n_ch, (double)op->i0, (double)op->i1, (double)op->i2,
-                                 (double)op->i3, 0.0, merge_m, 0.0, -1.0f,
-                                 mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
-            wgpuQueueWriteBuffer(queue, u->b_acfg[acfg_used], 0ull, u->ucfg_scratch,
-                                 (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull);
+                                 m_lo, 0.0, merge_m, m_hi, -1.0f,
+                                 mat_lut, fold_pal, solid_amb, wall_kin, n_wkin, fold_eps, solid_ch_mask);
+            wgpuQueueWriteBuffer(queue, u->b_acfg[acfg_used], 0ull, u->ucfg_scratch, ucfg_bytes);
             acfg_used += 1;
         } else if (op->kind == CPDE_OP_ADVECT_MACCORMACK) {
             if (!u->ready || !u->p_adv || acfg_used + 3 > CPDE_MAX_ACFG) return 0;
             double merge_m = (has_pde || has_adv) ? 1.0 : 0.0;
+            double m_lo    = (op->i3 < 0) ? -1.0 : (double)(op->i3 & 0xFFFF);
+            double m_hi    = (op->i3 < 0) ? -1.0 : (double)((op->i3 >> 16) & 0x7FFF);
             has_adv        = 1;
             util_after_pde = 0;
             adv_slot[i]    = acfg_used;
             for (int pm = 1; pm <= 3; pm++) {
-                cpde_pack_util_cfg_c(u->ucfg_scratch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na, (int)s->pcap,
+                cpde_pack_util_cfg_c(u->ucfg_scratch, s->n_ch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na, (int)s->pcap,
                                      (double)s->n_ch, (double)op->i0, (double)op->i1, (double)op->i2,
-                                     (double)op->i3, (double)pm, (pm == 3) ? merge_m : 0.0, 0.0, -1.0f,
-                                     mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
-                wgpuQueueWriteBuffer(queue, u->b_acfg[acfg_used + (pm - 1)], 0ull, u->ucfg_scratch,
-                                     (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull);
+                                     m_lo, (double)pm, (pm == 3) ? merge_m : 0.0, m_hi, -1.0f,
+                                     mat_lut, fold_pal, solid_amb, wall_kin, n_wkin, fold_eps, solid_ch_mask);
+                wgpuQueueWriteBuffer(queue, u->b_acfg[acfg_used + (pm - 1)], 0ull, u->ucfg_scratch, ucfg_bytes);
             }
             acfg_used += 3;
         } else if (op->kind == CPDE_OP_HELMHOLTZ_MG) {
@@ -1713,49 +1749,45 @@ static int cpde_carp_async_submit_pipeline(
             op_slot[i] = ucfg_used;
             const float rbs[3] = { 0.0f, 1.0f, 160.0f };
             for (int m = 0; m < 3; m++) {
-                cpde_pack_util_cfg_c(u->ucfg_scratch, (int)s->bdim, wall_mode, cell_h, 0.0, wake_eps, na, (int)s->pcap,
+                cpde_pack_util_cfg_c(u->ucfg_scratch, s->n_ch, (int)s->bdim, wall_mode, cell_h, 0.0, wake_eps, na, (int)s->pcap,
                                      (double)s->n_ch, (double)op->i0, (double)op->i1, (double)op->i2,
                                      (double)op->i3, op->d0, op->d1, op->d2, rbs[m],
-                                     mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
-                wgpuQueueWriteBuffer(queue, u->b_ucfg[ucfg_used + m], 0ull, u->ucfg_scratch,
-                                     (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull);
+                                     mat_lut, fold_pal, solid_amb, wall_kin, n_wkin, fold_eps, solid_ch_mask);
+                wgpuQueueWriteBuffer(queue, u->b_ucfg[ucfg_used + m], 0ull, u->ucfg_scratch, ucfg_bytes);
             }
             ucfg_used += 3;
         } else if (op->kind == CPDE_OP_DIFFUSE_IMEX_MG) {
             if (!u->ready || ucfg_used + 4 > CPDE_MAX_UCFG) return 0;
             util_after_pde = 1;
-            if (op->i1 >= 0 && op->i1 < 31) scan_mask &= ~(1u << (uint32_t)op->i1);
+            if (op->i1 >= 0 && n_skip < 3) skip_chs[n_skip++] = (int32_t)op->i1;
             op_slot[i] = ucfg_used;
             double cscale_dt = op->d0 * (dt > 0.0 ? dt : 0.0);
             const float rbs[4] = { 2.0f, 0.0f, 1.0f, 160.0f };
             for (int m = 0; m < 4; m++) {
-                cpde_pack_util_cfg_c(u->ucfg_scratch, (int)s->bdim, wall_mode, cell_h, 0.0, wake_eps, na, (int)s->pcap,
+                cpde_pack_util_cfg_c(u->ucfg_scratch, s->n_ch, (int)s->bdim, wall_mode, cell_h, 0.0, wake_eps, na, (int)s->pcap,
                                      (double)s->n_ch, (double)op->i0, (double)op->i1, -1.0,
                                      (double)op->i2, 1.0, cscale_dt, op->d1, rbs[m],
-                                     mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
-                wgpuQueueWriteBuffer(queue, u->b_ucfg[ucfg_used + m], 0ull, u->ucfg_scratch,
-                                     (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull);
+                                     mat_lut, fold_pal, solid_amb, wall_kin, n_wkin, fold_eps, solid_ch_mask);
+                wgpuQueueWriteBuffer(queue, u->b_ucfg[ucfg_used + m], 0ull, u->ucfg_scratch, ucfg_bytes);
             }
             ucfg_used += 4;
         } else if (op->kind == CPDE_OP_CHORIN_MG) {
             if (!u->ready || ucfg_used + 4 > CPDE_MAX_UCFG) return 0;
             util_after_pde = 1;
-            if (op->i4 >= 0 && op->i4 < 31) scan_mask &= ~(1u << (uint32_t)op->i4);
+            if (op->i4 >= 0 && n_skip < 3) skip_chs[n_skip++] = (int32_t)op->i4;
             op_slot[i] = ucfg_used;
-            cpde_pack_util_cfg_c(u->ucfg_scratch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na, (int)s->pcap,
+            cpde_pack_util_cfg_c(u->ucfg_scratch, s->n_ch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na, (int)s->pcap,
                                  (double)s->n_ch, (double)op->i0, (double)op->i1, (double)op->i2,
                                  (double)op->i3, (double)op->i4, 0.0, 0.0, -1.0f,
-                                 mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
-            wgpuQueueWriteBuffer(queue, u->b_ucfg[ucfg_used], 0ull, u->ucfg_scratch,
-                                 (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull);
+                                 mat_lut, fold_pal, solid_amb, wall_kin, n_wkin, fold_eps, solid_ch_mask);
+            wgpuQueueWriteBuffer(queue, u->b_ucfg[ucfg_used], 0ull, u->ucfg_scratch, ucfg_bytes);
             const float rbs[3] = { 0.0f, 1.0f, 160.0f };
             for (int m = 0; m < 3; m++) {
-                cpde_pack_util_cfg_c(u->ucfg_scratch, (int)s->bdim, wall_mode, cell_h, 0.0, wake_eps, na, (int)s->pcap,
+                cpde_pack_util_cfg_c(u->ucfg_scratch, s->n_ch, (int)s->bdim, wall_mode, cell_h, 0.0, wake_eps, na, (int)s->pcap,
                                      (double)s->n_ch, (double)op->i3, (double)op->i4, -1.0,
                                      0.0, 0.0, 1.0, 1.48, rbs[m],
-                                     mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
-                wgpuQueueWriteBuffer(queue, u->b_ucfg[ucfg_used + 1 + m], 0ull, u->ucfg_scratch,
-                                     (uint64_t)CPDE_UTIL_CFG_FLOATS * 4ull);
+                                     mat_lut, fold_pal, solid_amb, wall_kin, n_wkin, fold_eps, solid_ch_mask);
+                wgpuQueueWriteBuffer(queue, u->b_ucfg[ucfg_used + 1 + m], 0ull, u->ucfg_scratch, ucfg_bytes);
             }
             ucfg_used += 4;
         }
@@ -1763,8 +1795,9 @@ static int cpde_carp_async_submit_pipeline(
 
     if (has_pde) {
         int np_clamp = (n_params < 0) ? 0 : ((n_params > (int)s->max_params) ? (int)s->max_params : n_params);
-        uint32_t n_cfg = cpde_pack_cfg(s->cfg_scratch[0], (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na,
-                                       (int)s->pcap, 0.0f, params, np_clamp, mat_lut, fold_pal, solid_amb, fold_eps, solid_ch_mask);
+        uint32_t n_cfg = cpde_pack_cfg(s->cfg_scratch[0], s->n_ch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na,
+                                       (int)s->pcap, 0.0f, params, np_clamp, mat_lut, fold_pal, solid_amb,
+                                       wall_kin, n_wkin, fold_eps, solid_ch_mask);
         wgpuQueueWriteBuffer(queue, s->b_cfg[0], 0ull, s->cfg_scratch[0], (uint64_t)n_cfg * 4ull);
         if (s->rk_stages == 2u) {
             memcpy(s->cfg_scratch[1], s->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
@@ -1787,10 +1820,10 @@ static int cpde_carp_async_submit_pipeline(
             .act_off  = s->ndir + s->pcap * CPDE_NAV_SLOT_WORDS,
             .n_ch     = s->n_ch,
             .flags    = (s->is_f16 ? 1u : 0u) | 2u,
-            .ch_mask  = scan_mask ? scan_mask : 0x7FFFFFFFu,
+            .skip0    = skip_chs[0],
+            .skip1    = skip_chs[1],
+            .skip2    = skip_chs[2],
             .wake_eps = (float)wake_eps,
-            .pad0     = 0.0f,
-            .pad1     = 0.0f,
         };
         wgpuQueueWriteBuffer(queue, u->b_mscan_uni, 0ull, &ms, sizeof(ms));
     }
