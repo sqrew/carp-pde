@@ -69,6 +69,17 @@
   "double $NAME(uint32_t* dir, uint32_t* hdr, uint8_t* sp, int bd, int wm, int ax, int ay, int az, int bx, int by, int bz)"
   "$DECL { uint8_t sa = 0u, sb = 0u; float da = 1.0f, db = 1.0f; cpde_voxel_sol_sdf_global(dir, hdr, sp, bd, wm, ax, ay, az, &sa, &da); cpde_voxel_sol_sdf_global(dir, hdr, sp, bd, wm, bx, by, bz, &sb, &db); return (double)cpde_cut_aperture(sa, da, sb, db); }")
 
+(deftemplate cpde-voxel-cut-area-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Byte) Int Int Double Int Int Int] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, uint8_t* sp, int bd, int wm, double h, int vx, int vy, int vz)"
+  "$DECL { return cpde_voxel_cut_area_global(dir, hdr, sp, bd, wm, h, vx, vy, vz); }")
+
+(deftemplate cpde-reduce-channel-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Float) (Ptr Float)
+       Int Int Int Int (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, uint8_t* sp, float* fpal, float* samb, int smask, int nb, int nch, int ch, double* out5)"
+  "$DECL { cpde_reduce_channel_c(dir, hdr, sf, sp, fpal, samb, smask, nb, nch, ch, out5); }")
+
 (deftemplate cpde-helmholtz-sweep-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Byte) (Ptr Float)
        (Ptr Float) (Ptr Float) Int
@@ -436,6 +447,18 @@
   (defn- u32-z [] (Uint32.from-long 0l))
   (defn- u32-f [] (Uint32.from-long 4294967295l))
   (defn- byte-z [] (Byte.from-int 0))
+
+  (defn slice-params [params-arr param-off req-np]
+    (let [cnt (if (> req-np 0) req-np 0)
+          out (Array.replicate cnt &0.0)
+          n   (Array.length params-arr)
+          off (if (> param-off 0) param-off 0)]
+      (do
+        (for [k 0 cnt]
+          (let [si (+ off k)]
+            (when (and (>= si 0) (< si n))
+              (Array.aset! &out k @(Array.unsafe-nth params-arr si)))))
+        out)))
 
   (defn- solid-ch? [g ch]
     (let [m @(PdeGrid.solid-ch-mask g)]
@@ -1475,6 +1498,18 @@
         @(PdeGrid.wall-mode g)
         ax ay az bx by bz)))
 
+  ;; Query sub-voxel embedded wall surface-area-to-open-volume density `|Delta alpha| / (beta * h)` (`1/m`) at `(vx, vy, vz)`.
+  (defn cut-area [g vx vy vz]
+    (let [blas (PdeGrid.blas g)]
+      (cpde-voxel-cut-area-c
+        (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+        (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+        @(PyramidBlas64.bdim blas)
+        @(PdeGrid.wall-mode g)
+        @(PdeGrid.cell-h g)
+        vx vy vz)))
+
   ;; Stamp a smooth sub-voxel half-space obstacle `{(x - plane-pt) . unit(normal) <= 0}` (CSG union with existing obstacles!).
   ;; `normal` points from the solid obstacle INTO the open PDE fluid domain.
   ;; Deep interior `4x4x4` bricks (`d/h <= -1.55`) fold inline into `CPDE_SOLID_FOLD_TAG` (`0` `RingPool` slots!).
@@ -1790,6 +1825,28 @@
                               beta (if sch? 1.0 (cpde-cut-vol-c is-sol (cpde-decode-sdf-vox-c sqb is-sol)))]
                           (set! tot (+ tot (* beta (cinterop-f2d @(Array.unsafe-nth sbuf (+ base bit)))))))))))))))
         tot)))
+
+  ;; Reduce domain-agnostic observables `[vol_sum, l1_vol, l2_vol, min_val, max_val]` (in voxel units;
+  ;; multiply `[0..2]` by `cell_h^3` for physical volume integrals!) across empty, active, sleeping,
+  ;; AND `CPDE_STATE_FOLD_TAG` / conjugate `:solid-channels` bricks!
+  (defn reduce-channel [g ch]
+    (let [blas (PdeGrid.blas g)
+          dir  (PyramidBlas64.dir blas)
+          out  [0.0 0.0 0.0 0.0 0.0]]
+      (do
+        (cpde-reduce-channel-c
+          (cinterop-u32-arr-ptr dir)
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-f32-arr-ptr (src-buf g))
+          (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+          (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+          @(PdeGrid.solid-ch-mask g)
+          (Array.length dir)
+          @(PdeGrid.n-ch g)
+          ch
+          (cinterop-f64-arr-ptr &out))
+        out)))
 
   ;; Maximum value (or maximum `|val|` if `abs? == true`) of channel `ch` inside voxel box `[x0..x1) x [y0..y1) x [z0..z1)`
   (defn max-in-box [g ch x0 x1 y0 y1 z0 z1 abs?]
@@ -3224,7 +3281,7 @@
   (defn seed-nested-from-coarse! [g-coarse g-fine]
     (prolongate-nested-halo-ex! g-coarse g-fine 0 0 false))
 
-  (defn- wake-coarse-for-nested! [g-coarse g-fine collar-vox include-ring?]
+  (defn wake-coarse-for-nested! [g-coarse g-fine collar-vox include-ring?]
     (let [blas-c (PdeGrid.blas g-coarse)
           blas-f (PdeGrid.blas g-fine)
           bdc    @(PyramidBlas64.bdim blas-c)
@@ -3351,7 +3408,7 @@
   (defn restrict-nested-to-coarse! [g-fine g-coarse collar-vox conserve-mask]
     (restrict-nested-to-coarse-ex! g-fine g-coarse collar-vox 0 conserve-mask false))
 
-  (defn- ensure-seam-ring-cap! [seam g-coarse g-fine]
+  (defn ensure-seam-ring-cap! [seam g-coarse g-fine]
     (let [nch  (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
           bdc  (bdim g-coarse)
           bdf  (bdim g-fine)

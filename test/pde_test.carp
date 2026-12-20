@@ -492,6 +492,80 @@
   (dt! s16 (+ (* kappa (laplacian s16)) (* 0.1 s11)))
   (dt! s19 (+ (* kappa (laplacian s19)) (* 0.1 s16))))
 
+;; -----------------------------------------------------------------------------
+;; PDE #24: Composable Arbitrarily-Nested Differential Operators, `div-var`,
+;;          `strain-rate` & `viscous-x/y/z`, `cut-area` & `cell-x/y/z`, and
+;;          Multi-Solver Operator-Splitting `defpipeline` (`:solvers [...]`)!
+;; -----------------------------------------------------------------------------
+(defpde NestedMixed1HopPde
+  [:channels [u mix sr vx vy vz fx fy fz]
+   :params   [mu0]]
+  (let [mu (* mu0 (+ 1.0 (* 0.2 u)))]
+    (next! mix (grad-x (grad-y u)))
+    (next! sr  (strain-rate vx vy vz))
+    (next! fx  (viscous-x mu vx vy vz))
+    (next! fy  (viscous-y mu vx vy vz))
+    (next! fz  (viscous-z mu vx vy vz))))
+
+(defpde NavierCauchy2HopPde
+  [:channels [vx vy vz gxdiv bih smag]
+   :params   [cs]]
+  (let [dv (div-cut vx vy vz)]
+    (next! gxdiv (grad-x dv))
+    (next! bih   (laplacian (laplacian vx)))
+    (next! smag  (viscous-x (* cs (strain-rate vx vy vz)) vx vy vz))))
+
+(defpde VarDiffusivityPde
+  [:channels   [u kap]
+   :params     []
+   :integrator :rk2]
+  (dt! u (div-var kap u)))
+
+(defpde WorldSurfaceRobinPde
+  [:channels [temp wx gxx divr carea]
+   :params   [h-wall t-wall]]
+  (next! wx    cell-x)
+  (next! gxx   (grad-x cell-x))
+  (next! divr  (div-cut cell-x cell-y cell-z))
+  (next! carea cut-area)
+  (dt!   temp  (* (* h-wall cut-area) (- t-wall temp))))
+
+(defpde SplitDiffPde
+  [:channels   [u v]
+   :params     [du dv]
+   :integrator :rk2]
+  (dt! u (* du (laplacian u)))
+  (dt! v (* dv (laplacian v))))
+
+(defpde SplitReactPde
+  [:channels   [u v]
+   :params     [k-rate u-amb s-src]
+   :integrator :euler]
+  (let [rx (* k-rate (* u v))]
+    (dt! u (- s-src rx))
+    (dt! v (+ rx (* -0.5 (- v u-amb))))))
+
+(defpipeline StrangSplitMultiPipe
+  [:solvers [SplitDiffPde SplitReactPde]]
+  (step-solver! SplitDiffPde  1 0.5 0)
+  (step-solver! SplitReactPde 2 0.5 2)
+  (step-solver! SplitDiffPde  1 0.5 0))
+
+(defpde SeamReflux2ChPde
+  [:channels   [u v]
+   :params     [ku kv]
+   :integrator :rk2]
+  (dt! u (* ku (laplacian u)))
+  (dt! v (* kv (laplacian v))))
+
+(defpde SeamReflux2ChF16Pde
+  [:channels   [u v]
+   :params     [ku kv]
+   :storage    :f16
+   :integrator :rk2]
+  (dt! u (* ku (laplacian u)))
+  (dt! v (* kv (laplacian v))))
+
 (defn assert-wgsl-compiles [ctx state wgsl label]
   (match (WGPU.create-pipeline ctx wgsl "cs_main")
     (Result.Error e)
@@ -3960,6 +4034,487 @@
                                         (set! state (Test.assert-true &state
                                                       (and (> pk19c 0.2) (< md20 0.0002))
                                                       "20-channel Spectrum20Pde + advect-sl (:all) matches CPU <-> RX 580 (< 2e-4) across all 20 channels!"))))))))))
+
+                      ;; =======================================================================
+                      ;; SECTION 24: Composable Nested Differential Operators, `div-var`,
+                      ;;             `strain-rate` & `viscous-x/y/z`, `cut-area` & `cell-x/y/z`,
+                      ;;             Multi-Solver `defpipeline`, `reduce-resident!`, & VRAM
+                      ;;             2-Way Berger-Colella Nested Seam Reflux!
+                      ;; =======================================================================
+                      (let [w-nm1  (NestedMixed1HopPde.wgsl)
+                            w-nc2  (NavierCauchy2HopPde.wgsl)
+                            w-vdf  (VarDiffusivityPde.wgsl)
+                            w-wsr  (WorldSurfaceRobinPde.wgsl)
+                            w-sdf  (SplitDiffPde.wgsl)
+                            w-src  (SplitReactPde.wgsl)
+                            w-sr32 (SeamReflux2ChPde.wgsl)
+                            w-sr16 (SeamReflux2ChF16Pde.wgsl)
+                            w-rbrk (PdeWGPU.reduce-brick-wgsl-ex false)
+                            w-rb16 (PdeWGPU.reduce-brick-wgsl-ex true)
+                            w-rfin (PdeWGPU.reduce-final-wgsl)
+                            w-nprb (PdeWGPU.nested-ring-probe-wgsl-ex false)
+                            w-np16 (PdeWGPU.nested-ring-probe-wgsl-ex true)
+                            w-nref (PdeWGPU.nested-reflux-wgsl-ex false)
+                            w-nr16 (PdeWGPU.nested-reflux-wgsl-ex true)]
+                        (do
+                          (set! state (Test.assert-equal &state 6 (NestedMixed1HopPde.apron-dim)
+                                        "3-axis extent analyzer keeps (grad-x (grad-y u)) & (viscous-x/y/z mu ...) in 6x6x6 (halo=1) apron!"))
+                          (set! state (Test.assert-equal &state 8 (NavierCauchy2HopPde.apron-dim)
+                                        "3-axis extent analyzer auto-promotes (grad-x (div-cut ...)) & Smagorinsky viscous-x to 8x8x8 (halo=2) apron!"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-nm1  "Dawn/Tint compiles NestedMixed1HopPde (grad-x(grad-y), strain-rate, viscous-x/y/z) WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-nc2  "Dawn/Tint compiles NavierCauchy2HopPde (halo=2 nested div-cut & Smagorinsky) WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-vdf  "Dawn/Tint compiles VarDiffusivityPde (div-var) WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-wsr  "Dawn/Tint compiles WorldSurfaceRobinPde (cell-x/y/z & cut-area) WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-rbrk "Dawn/Tint compiles :f32 reduce-brick WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-rb16 "Dawn/Tint compiles :f16 reduce-brick WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-rfin "Dawn/Tint compiles reduce-final WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-nprb "Dawn/Tint compiles :f32 nested-ring-probe WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-np16 "Dawn/Tint compiles :f16 nested-ring-probe WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-nref "Dawn/Tint compiles :f32 nested-reflux WGSL"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &w-nr16 "Dawn/Tint compiles :f16 nested-reflux WGSL"))
+
+                          ;; 24-1: Nested Mixed Partials, Rigid-Rotation Stress Invariance, Shear Stress, 2-Hop Navier-Cauchy & `div-var` (CPU <-> RX 580)
+                          (let [nm-c (PdeGrid.new 9 16 128 0.5 1 0.00001 0.0)
+                                nm-g (PdeGrid.new 9 16 128 0.5 1 0.00001 0.0)
+                                p-mu [1.5]]
+                            (do
+                              (PdeGrid.wake-box! &nm-c 0 15 0 15 0 15)
+                              (PdeGrid.wake-box! &nm-g 0 15 0 15 0 15)
+                              ;; Pass A: Rigid-body rotation `v = (-y + z, x - 0.5*z, -x + 0.5*y)` + `u = x * y`
+                              (for [vz 0 16]
+                                (for [vy 0 16]
+                                  (for [vx 0 16]
+                                    (let [x  (* (+ (Double.from-int vx) 0.5) 0.5)
+                                          y  (* (+ (Double.from-int vy) 0.5) 0.5)
+                                          z  (* (+ (Double.from-int vz) 0.5) 0.5)
+                                          u0 (* x y)
+                                          ux (+ (neg y) z)
+                                          uy (- x (* 0.5 z))
+                                          uz (+ (neg x) (* 0.5 y))]
+                                      (do
+                                        (PdeGrid.set-val! &nm-c 0 vx vy vz u0) (PdeGrid.set-val! &nm-g 0 vx vy vz u0)
+                                        (PdeGrid.set-val! &nm-c 3 vx vy vz ux) (PdeGrid.set-val! &nm-g 3 vx vy vz ux)
+                                        (PdeGrid.set-val! &nm-c 4 vx vy vz uy) (PdeGrid.set-val! &nm-g 4 vx vy vz uy)
+                                        (PdeGrid.set-val! &nm-c 5 vx vy vz uz) (PdeGrid.set-val! &nm-g 5 vx vy vz uz))))))
+                              (NestedMixed1HopPde.step-cpu! &nm-c &p-mu 0.01 1)
+                              (let [ok-r  (PdeWGPU.step-gpu! ctx3 &w-nm1 &nm-g &p-mu 0.01 1)
+                                    mix-c (PdeGrid.get-val &nm-c 1 8 8 8)
+                                    mix-g (PdeGrid.get-val &nm-g 1 8 8 8)
+                                    sr-c  (PdeGrid.get-val &nm-c 2 8 8 8)
+                                    sr-g  (PdeGrid.get-val &nm-g 2 8 8 8)
+                                    fx-c  (PdeGrid.get-val &nm-c 6 8 8 8)
+                                    fy-c  (PdeGrid.get-val &nm-c 7 8 8 8)
+                                    fz-c  (PdeGrid.get-val &nm-c 8 8 8 8)
+                                    fx-g  (PdeGrid.get-val &nm-g 6 8 8 8)
+                                    fy-g  (PdeGrid.get-val &nm-g 7 8 8 8)
+                                    fz-g  (PdeGrid.get-val &nm-g 8 8 8 8)]
+                                (set! state (Test.assert-true &state
+                                              (and ok-r
+                                                   (and (< (Double.abs (- mix-c 1.0)) 0.0001)
+                                                   (and (< (Double.abs (- mix-g 1.0)) 0.0001)
+                                                   (and (< (Double.abs sr-c) 0.0001)
+                                                   (and (< (Double.abs sr-g) 0.0001)
+                                                   (and (< (Double.abs fx-c) 0.0001)
+                                                   (and (< (Double.abs fy-c) 0.0001)
+                                                   (and (< (Double.abs fz-c) 0.0001)
+                                                   (and (< (Double.abs fx-g) 0.0001)
+                                                   (and (< (Double.abs fy-g) 0.0001)
+                                                        (< (Double.abs fz-g) 0.0001)))))))))))
+                                              "(grad-x (grad-y (x*y))) == 1.0 and 3D rigid rotation gives exact 0.0 strain-rate & 0.0 variable-mu viscous stress on CPU & RX 580!")))
+
+                              ;; Pass B: Quadratic shear `vx = y^2, u = 0` (`mu = 1.5`) => `strain-rate = 2*y`, `viscous-x = 2*mu = 3.0`!
+                              (for [vz 0 16]
+                                (for [vy 0 16]
+                                  (for [vx 0 16]
+                                    (let [y (* (+ (Double.from-int vy) 0.5) 0.5)
+                                          s (* y y)]
+                                      (do
+                                        (PdeGrid.set-val! &nm-c 0 vx vy vz 0.0) (PdeGrid.set-val! &nm-g 0 vx vy vz 0.0)
+                                        (PdeGrid.set-val! &nm-c 3 vx vy vz s)   (PdeGrid.set-val! &nm-g 3 vx vy vz s)
+                                        (PdeGrid.set-val! &nm-c 4 vx vy vz 0.0) (PdeGrid.set-val! &nm-g 4 vx vy vz 0.0)
+                                        (PdeGrid.set-val! &nm-c 5 vx vy vz 0.0) (PdeGrid.set-val! &nm-g 5 vx vy vz 0.0))))))
+                              (NestedMixed1HopPde.step-cpu! &nm-c &p-mu 0.01 1)
+                              (let [ok-s (PdeWGPU.step-gpu! ctx3 &w-nm1 &nm-g &p-mu 0.01 1)
+                                    y8   (* 8.5 0.5)
+                                    sr-c (PdeGrid.get-val &nm-c 2 8 8 8)
+                                    sr-g (PdeGrid.get-val &nm-g 2 8 8 8)
+                                    fx-c (PdeGrid.get-val &nm-c 6 8 8 8)
+                                    fx-g (PdeGrid.get-val &nm-g 6 8 8 8)]
+                                (set! state (Test.assert-true &state
+                                              (and ok-s
+                                                   (and (< (Double.abs (- sr-c (* 2.0 y8))) 0.001)
+                                                   (and (< (Double.abs (- sr-g (* 2.0 y8))) 0.001)
+                                                   (and (< (Double.abs (- fx-c 3.0)) 0.001)
+                                                        (< (Double.abs (- fx-g 3.0)) 0.001)))))
+                                              "Quadratic shear vx=y^2 recovers exact strain-rate |S|=2y & viscous-x = 2*mu = 3.0 on CPU & RX 580!")))))
+
+                          ;; 2-Hop `NavierCauchy2HopPde` (`(grad-x (div-cut vx vy vz))`, `(laplacian (laplacian vx))`, Smagorinsky `viscous-x`)
+                          (let [nc-c (PdeGrid.new 6 16 128 0.5 1 0.00001 0.0)
+                                nc-g (PdeGrid.new 6 16 128 0.5 1 0.00001 0.0)
+                                p-cs [0.25]]
+                            (do
+                              (PdeGrid.wake-box! &nc-c 0 15 0 15 0 15)
+                              (PdeGrid.wake-box! &nc-g 0 15 0 15 0 15)
+                              (for [vz 0 16]
+                                (for [vy 0 16]
+                                  (for [vx 0 16]
+                                    (let [x  (* (+ (Double.from-int vx) 0.5) 0.5)
+                                          y  (* (+ (Double.from-int vy) 0.5) 0.5)
+                                          ux (+ (* x x) (* 0.5 (* y y)))]
+                                      (do
+                                        (PdeGrid.set-val! &nc-c 0 vx vy vz ux)
+                                        (PdeGrid.set-val! &nc-g 0 vx vy vz ux))))))
+                              (NavierCauchy2HopPde.step-cpu! &nc-c &p-cs 0.01 1)
+                              (let [ok-nc (PdeWGPU.step-gpu! ctx3 &w-nc2 &nc-g &p-cs 0.01 1)
+                                    gxd-c (PdeGrid.get-val &nc-c 3 8 8 8)
+                                    gxd-g (PdeGrid.get-val &nc-g 3 8 8 8)
+                                    bih-c (PdeGrid.get-val &nc-c 4 8 8 8)
+                                    bih-g (PdeGrid.get-val &nc-g 4 8 8 8)
+                                    sm-c  (PdeGrid.get-val &nc-c 5 8 8 8)
+                                    sm-g  (PdeGrid.get-val &nc-g 5 8 8 8)]
+                                (set! state (Test.assert-true &state
+                                              (and ok-nc
+                                                   (and (< (Double.abs (- gxd-c 2.0)) 0.0002)
+                                                   (and (< (Double.abs (- gxd-g 2.0)) 0.0002)
+                                                   (and (< (Double.abs bih-c) 0.0005)
+                                                   (and (< (Double.abs bih-g) 0.0005)
+                                                   (and (> sm-c 2.0)
+                                                        (< (Double.abs (- sm-c sm-g)) 0.0005)))))))
+                                              "2-hop halo=2 NavierCauchy2HopPde (grad-x(div-cut), laplacian^2, Smagorinsky viscous-x) matches analytic & RX 580!")))))
+
+                          ;; Conservative variable-diffusivity `(div-var kap u)` with `kap = 0` insulator barrier
+                          (let [vd-c (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                                vd-g (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                                epar (the (Array Double) [])]
+                            (do
+                              (PdeGrid.wake-box! &vd-c 0 15 0 15 0 15)
+                              (PdeGrid.wake-box! &vd-g 0 15 0 15 0 15)
+                              (for [vz 0 16]
+                                (for [vy 0 16]
+                                  (for [vx 0 16]
+                                    (let [kv (if (< vx 8) (+ 0.4 (* 0.15 (Double.from-int vx))) 0.0)
+                                          uv (if (and (>= vx 5) (and (<= vx 7) (and (>= vy 6) (and (<= vy 9) (and (>= vz 6) (<= vz 9)))))) 10.0 0.0)]
+                                      (do
+                                        (PdeGrid.set-val! &vd-c 0 vx vy vz uv) (PdeGrid.set-val! &vd-g 0 vx vy vz uv)
+                                        (PdeGrid.set-val! &vd-c 1 vx vy vz kv) (PdeGrid.set-val! &vd-g 1 vx vy vz kv))))))
+                              (let [m0 (PdeGrid.sum-volume-weighted &vd-c 0)]
+                                (do
+                                  (VarDiffusivityPde.step-cpu! &vd-c &epar 0.04 10)
+                                  (let [ok-vd  (PdeWGPU.step-gpu-rk! ctx3 &w-vdf false 2 &vd-g &epar 0.04 10)
+                                        m1-c   (PdeGrid.sum-volume-weighted &vd-c 0)
+                                        m1-g   (PdeGrid.sum-volume-weighted &vd-g 0)
+                                        leak-c (PdeGrid.max-in-box &vd-c 0 8 15 0 15 0 15 true)
+                                        leak-g (PdeGrid.max-in-box &vd-g 0 8 15 0 15 0 15 true)
+                                        md-vd  (max-grid-diff &vd-c &vd-g 0)]
+                                    (set! state (Test.assert-true &state
+                                                  (and ok-vd
+                                                       (and (= 0.0 leak-c)
+                                                       (and (= 0.0 leak-g)
+                                                       (and (< (/ (Double.abs (- m1-c m0)) m0) 0.00001)
+                                                       (and (< (/ (Double.abs (- m1-g m0)) m0) 0.00001)
+                                                            (< md-vd 0.0002))))))
+                                                  "(div-var kap u) enforces exact 0.0 flux across kap=0 insulator, conserves mass (< 1e-5) & matches RX 580!")))))))
+
+                          ;; 24-2: World Spatial Coordinates (`cell-x/y/z`) & Embedded Surface Density (`cut-area`) on Curved SDF Sphere (CPU <-> RX 580)
+                          (let [ws-c  (PdeGrid.new 5 32 512 0.5 1 0.00001 0.0)
+                                ws-g  (PdeGrid.new 5 32 512 0.5 1 0.00001 0.0)
+                                origw (Vector3.init 10.0 -4.0 2.5)
+                                c-sph (Vector3.init 18.0 4.0 10.5)
+                                rpar  [0.25 600.0]]
+                            (do
+                              (PdeGrid.set-origin-pos! &ws-c &origw)
+                              (PdeGrid.set-origin-pos! &ws-g &origw)
+                              (PdeGrid.fill-sdf-sphere! &ws-c &c-sph 5.0 true 1)
+                              (PdeGrid.fill-sdf-sphere! &ws-g &c-sph 5.0 true 1)
+                              (PdeGrid.wake-box! &ws-c 3 28 3 28 3 28)
+                              (PdeGrid.wake-box! &ws-g 3 28 3 28 3 28)
+                              (for [vz 3 29]
+                                (for [vy 3 29]
+                                  (for [vx 3 29]
+                                    (when (not (PdeCoupling.voxel-solid? &ws-c vx vy vz))
+                                      (do
+                                        (PdeGrid.set-val! &ws-c 0 vx vy vz 300.0)
+                                        (PdeGrid.set-val! &ws-g 0 vx vy vz 300.0))))))
+                              (WorldSurfaceRobinPde.step-cpu! &ws-c &rpar 0.05 1)
+                              (let [ok-ws   (PdeWGPU.step-gpu! ctx3 &w-wsr &ws-g &rpar 0.05 1)
+                                    wx-exp  (+ 10.0 (* 16.5 0.5))
+                                    wx-c    (PdeGrid.get-val &ws-c 1 16 16 16)
+                                    wx-g    (PdeGrid.get-val &ws-g 1 16 16 16)
+                                    gxx-c   (PdeGrid.get-val &ws-c 2 16 16 16)
+                                    gxx-g   (PdeGrid.get-val &ws-g 2 16 16 16)
+                                    dvr-c   (PdeGrid.get-val &ws-c 3 16 16 16)
+                                    dvr-g   (PdeGrid.get-val &ws-g 3 16 16 16)
+                                    t-ctr-c (PdeGrid.get-val &ws-c 0 16 16 16)
+                                    t-ctr-g (PdeGrid.get-val &ws-g 0 16 16 16)
+                                    ca-host (PdeGrid.cut-area &ws-c 25 16 16)
+                                    ca-ker  (PdeGrid.get-val &ws-c 4 25 16 16)
+                                    t-wal-c (PdeGrid.get-val &ws-c 0 25 16 16)
+                                    t-wal-g (PdeGrid.get-val &ws-g 0 25 16 16)
+                                    area-c  (* 0.125 (PdeGrid.sum-volume-weighted &ws-c 4))
+                                    area-g  (* 0.125 (PdeGrid.sum-volume-weighted &ws-g 4))
+                                    area-ex (* 4.0 (* 3.141592653589793 25.0))]
+                                (set! state (Test.assert-true &state
+                                              (and ok-ws
+                                                   (and (< (Double.abs (- wx-c wx-exp)) 0.0001)
+                                                   (and (< (Double.abs (- wx-g wx-exp)) 0.0001)
+                                                   (and (< (Double.abs (- gxx-c 1.0)) 0.0001)
+                                                   (and (< (Double.abs (- gxx-g 1.0)) 0.0001)
+                                                   (and (< (Double.abs (- dvr-c 3.0)) 0.0001)
+                                                   (and (< (Double.abs (- dvr-g 3.0)) 0.0001)
+                                                   (and (< (Double.abs (- t-ctr-c 300.0)) 0.0001)
+                                                   (and (< (Double.abs (- t-ctr-g 300.0)) 0.0001)
+                                                   (and (> ca-host 0.5)
+                                                   (and (< (Double.abs (- ca-host ca-ker)) 0.0001)
+                                                   (and (> t-wal-c 302.0)
+                                                   (and (< (Double.abs (- t-wal-c t-wal-g)) 0.001)
+                                                   (and (< (/ (Double.abs (- area-c area-ex)) area-ex) 0.06)
+                                                        (< (Double.abs (- area-c area-g)) 0.01)))))))))))))))
+                                              "cell-x/y/z (non-zero origin, grad-x=1, div=3) & cut-area (int beta*cut_area dV ~ 4*pi*R^2 + Robin wall heat) match CPU & RX 580!")))))
+
+                          ;; 24-3: Multi-Solver Operator-Splitting `defpipeline` (`:solvers [SplitDiffPde SplitReactPde]`)
+                          ;;       across `step-cpu!`, `PdeGpuSession` (`step-resident!`), & Single-Encoder `PdeAsyncSession`!
+                          (let [ms-c   (PdeGrid.new 2 16 128 1.0 0 0.00001 0.0)
+                                ms-res (PdeGrid.new 2 16 128 1.0 0 0.00001 0.0)
+                                ms-asy (PdeGrid.new 2 16 128 1.0 0 0.00001 0.0)
+                                mspar  [0.45 0.25 0.60 0.20 0.08]
+                                ctr8   (Vector3.init 8.0 8.0 8.0)]
+                            (do
+                              (PdeGrid.wake-box! &ms-c   0 15 0 15 0 15)
+                              (PdeGrid.wake-box! &ms-res 0 15 0 15 0 15)
+                              (PdeGrid.wake-box! &ms-asy 0 15 0 15 0 15)
+                              (PdeGrid.add-radial! &ms-c   0 &ctr8 3.2 2.4 true)
+                              (PdeGrid.add-radial! &ms-res 0 &ctr8 3.2 2.4 true)
+                              (PdeGrid.add-radial! &ms-asy 0 &ctr8 3.2 2.4 true)
+                              (PdeGrid.add-radial! &ms-c   1 &ctr8 2.8 1.5 true)
+                              (PdeGrid.add-radial! &ms-res 1 &ctr8 2.8 1.5 true)
+                              (PdeGrid.add-radial! &ms-asy 1 &ctr8 2.8 1.5 true)
+                              (for [st 0 4]
+                                (StrangSplitMultiPipe.step-cpu! &ms-c &mspar 0.06))
+                              (match (StrangSplitMultiPipe.create-session ctx3 &ms-res 5)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create StrangSplitMultiPipe resident PdeGpuSession on RX 580"))
+                                (Result.Success s-ms)
+                                  (do
+                                    (PdeGpuSession.upload-fields! ctx3 &s-ms &ms-res)
+                                    (for [st 0 4]
+                                      (StrangSplitMultiPipe.step-resident! ctx3 &s-ms &ms-res &mspar 0.06))
+                                    (PdeGpuSession.download-fields! ctx3 &s-ms &ms-res)
+                                    (PdeGpuSession.destroy! &s-ms)))
+                              (match (StrangSplitMultiPipe.create-async-session ctx3 &ms-asy 5 true)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create StrangSplitMultiPipe single-encoder PdeAsyncSession on RX 580"))
+                                (Result.Success as-ms)
+                                  (do
+                                    (for [ep 1 5]
+                                      (let [na-s (StrangSplitMultiPipe.submit-async! ctx3 as-ms &ms-asy &mspar 0.06 (= ep 1) ep)
+                                            sp   0]
+                                        (when (> na-s 0)
+                                          (do
+                                            (while (and (not (StrangSplitMultiPipe.async-ready? as-ms)) (< sp 100000))
+                                              (do
+                                                (PdeAsyncSession.poll! ctx3)
+                                                (set! sp (+ sp 1))))
+                                            (ignore (StrangSplitMultiPipe.harvest-async! as-ms &ms-asy ep))))))
+                                    (StrangSplitMultiPipe.destroy-async! ctx3 as-ms)))
+                              (let [du-cr (max-grid-diff &ms-c   &ms-res 0)
+                                    dv-cr (max-grid-diff &ms-c   &ms-res 1)
+                                    du-ra (max-grid-diff &ms-res &ms-asy 0)
+                                    dv-ra (max-grid-diff &ms-res &ms-asy 1)]
+                                (set! state (Test.assert-true &state
+                                              (and (< du-cr 0.0003)
+                                                   (and (< dv-cr 0.0003)
+                                                   (and (< du-ra 0.0002)
+                                                        (< dv-ra 0.0002))))
+                                              "Multi-solver StrangSplitMultiPipe (:solvers [SplitDiffPde SplitReactPde], distinct param counts & offsets) matches CPU, PdeGpuSession & single-encoder PdeAsyncSession (< 3e-4)!")))))
+
+                          ;; 24-4A: VRAM-Resident Parallel Observables (`PdeGpuSession.reduce-resident!` vs `PdeGrid.reduce-channel`)
+                          ;;        across cut-cells, sleeping bricks, `CPDE_STATE_FOLD_TAG` folded bricks, `:f32` & `:storage :f16`!
+                          (let [rg32  (PdeGrid.new 2 16 128 0.5 1 0.0005 0.0001)
+                                rg16  (PdeGrid.new 2 16 128 0.5 1 0.0005 0.0001)
+                                c-sph (Vector3.init 4.0 4.0 4.0)]
+                            (do
+                              (PdeGrid.enable-equilibrium-folding! &rg32 0.001)
+                              (PdeGrid.enable-equilibrium-folding! &rg16 0.001)
+                              (PdeGrid.fill-sdf-sphere! &rg32 &c-sph 3.1 true 1)
+                              (PdeGrid.fill-sdf-sphere! &rg16 &c-sph 3.1 true 1)
+                              (PdeGrid.wake-box! &rg32 1 14 1 14 1 14)
+                              (PdeGrid.wake-box! &rg16 1 14 1 14 1 14)
+                              (for [vz 1 15]
+                                (for [vy 1 15]
+                                  (for [vx 1 15]
+                                    (when (not (PdeCoupling.voxel-solid? &rg32 vx vy vz))
+                                      (let [in-f (and (>= vx 4) (and (< vx 8) (and (>= vy 4) (and (< vy 8) (and (>= vz 4) (< vz 8))))))
+                                            uv   (if in-f 2.5 (- (* 0.25 (Double.from-int vx)) 1.75))]
+                                        (do
+                                          (PdeGrid.set-val! &rg32 0 vx vy vz uv)
+                                          (PdeGrid.set-val! &rg16 0 vx vy vz uv)))))))
+                              ;; Fold brick `(1, 1, 1)` (`vx,vy,vz in 4..7`, uniform `u = 2.5`) into `CPDE_STATE_FOLD_TAG` and sleep brick `(2, 2, 2)`!
+                              (PdeGrid.sleep-or-free-brick! &rg32 (+ (* (+ (* 1 4) 1) 4) 1))
+                              (PdeGrid.sleep-or-free-brick! &rg16 (+ (* (+ (* 1 4) 1) 4) 1))
+                              (PdeGrid.sleep-or-free-brick! &rg32 (+ (* (+ (* 2 4) 2) 4) 2))
+                              (PdeGrid.sleep-or-free-brick! &rg16 (+ (* (+ (* 2 4) 2) 4) 2))
+                              (let [cpu-r (PdeGrid.reduce-channel &rg32 0)]
+                                (do
+                                  (match (PdeGpuSession.create-rk ctx3 &w-sr32 &rg32 2 false 2)
+                                    (Result.Error _)
+                                      (set! state (Test.assert-true &state false "Create :f32 session for reduce-resident!"))
+                                    (Result.Success sr32)
+                                      (do
+                                        (PdeGpuSession.upload-fields! ctx3 &sr32 &rg32)
+                                        (let [gpu-r (PdeGpuSession.reduce-resident! ctx3 &sr32 &rg32 0)]
+                                          (do
+                                            (PdeGpuSession.destroy! &sr32)
+                                            (set! state (Test.assert-true &state
+                                                          (and (> (PdeGrid.folded-brick-count &rg32) 0)
+                                                               (and (< (Double.abs (- @(Array.unsafe-nth &cpu-r 0) @(Array.unsafe-nth &gpu-r 0))) 0.002)
+                                                               (and (< (Double.abs (- @(Array.unsafe-nth &cpu-r 1) @(Array.unsafe-nth &gpu-r 1))) 0.002)
+                                                               (and (< (Double.abs (- @(Array.unsafe-nth &cpu-r 2) @(Array.unsafe-nth &gpu-r 2))) 0.005)
+                                                               (and (< (Double.abs (- @(Array.unsafe-nth &cpu-r 3) @(Array.unsafe-nth &gpu-r 3))) 0.0001)
+                                                                    (< (Double.abs (- @(Array.unsafe-nth &cpu-r 4) @(Array.unsafe-nth &gpu-r 4))) 0.0001))))))
+                                                          "PdeGpuSession.reduce-resident! (:f32, 24-byte readback) matches PdeGrid.reduce-channel across cut-cells, sleeping & CPDE_STATE_FOLD_TAG bricks!"))))))
+                                  (match (PdeGpuSession.create-rk ctx3 &w-sr16 &rg16 2 true 2)
+                                    (Result.Error _)
+                                      (set! state (Test.assert-true &state false "Create :f16 session for reduce-resident!"))
+                                    (Result.Success sr16)
+                                      (do
+                                        (PdeGpuSession.upload-fields! ctx3 &sr16 &rg16)
+                                        (let [gpu-h (PdeGpuSession.reduce-resident! ctx3 &sr16 &rg16 0)]
+                                          (do
+                                            (PdeGpuSession.destroy! &sr16)
+                                            (set! state (Test.assert-true &state
+                                                          (and (< (Double.abs (- @(Array.unsafe-nth &cpu-r 0) @(Array.unsafe-nth &gpu-h 0))) 0.25)
+                                                               (and (< (Double.abs (- @(Array.unsafe-nth &cpu-r 1) @(Array.unsafe-nth &gpu-h 1))) 0.25)
+                                                               (and (< (Double.abs (- @(Array.unsafe-nth &cpu-r 3) @(Array.unsafe-nth &gpu-h 3))) 0.01)
+                                                                    (< (Double.abs (- @(Array.unsafe-nth &cpu-r 4) @(Array.unsafe-nth &gpu-h 4))) 0.01))))
+                                                          "PdeGpuSession.reduce-resident! (:storage :f16, 24-byte readback) matches PdeGrid.reduce-channel within f16 precision!"))))))))))
+
+                          ;; 24-4B: VRAM-Resident 2-Way Berger-Colella Nested Seam Reflux (`PdeGpuNestedCoupler.begin-step-resident!`,
+                          ;;        `refresh-halo-resident!`, `end-step-resident!`, & `composite-mass-resident!`, `:f32` & `:f16`)!
+                          (let [gc-cpu (PdeGrid.new 2 16 128 1.0 1 0.000001 0.0)
+                                gf-cpu (PdeGrid.new 2 16 128 0.5 1 0.000001 0.0)
+                                gc-gpu (PdeGrid.new 2 16 128 1.0 1 0.000001 0.0)
+                                gf-gpu (PdeGrid.new 2 16 128 0.5 1 0.000001 0.0)
+                                seam-c (PdeNestedSeam.new 2 -1 -1)
+                                seam-g (PdeNestedSeam.new 2 -1 -1)
+                                of4    (Vector3.init 4.0 4.0 4.0)
+                                p-seam (Vector3.init 4.7 8.0 8.0)
+                                rpar2  [0.80 0.55]]
+                            (do
+                              (PdeGrid.set-origin-pos! &gf-cpu &of4)
+                              (PdeGrid.set-origin-pos! &gf-gpu &of4)
+                              (PdeGrid.add-radial! &gc-cpu 0 &p-seam 1.7 14.0 false)
+                              (PdeGrid.add-radial! &gc-cpu 1 &p-seam 1.9 9.0  false)
+                              (PdeGrid.add-radial! &gc-gpu 0 &p-seam 1.7 14.0 false)
+                              (PdeGrid.add-radial! &gc-gpu 1 &p-seam 1.9 9.0  false)
+                              (ignore (PdeGrid.seed-nested-from-coarse! &gc-cpu &gf-cpu))
+                              (for [st 0 8]
+                                (do
+                                  (PdeGrid.begin-nested-step! &seam-c &gc-cpu &gf-cpu)
+                                  (SeamReflux2ChPde.step-cpu! &gc-cpu &rpar2 0.05 1)
+                                  (SeamReflux2ChPde.step-cpu! &gf-cpu &rpar2 0.0125 2)
+                                  (PdeGrid.refresh-nested-halo! &seam-c &gc-cpu &gf-cpu)
+                                  (SeamReflux2ChPde.step-cpu! &gf-cpu &rpar2 0.0125 2)
+                                  (PdeGrid.end-nested-step! &seam-c &gc-cpu &gf-cpu)))
+                              (match (PdeGpuSession.create-rk ctx3 &w-sr32 &gc-gpu 2 false 2)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create coarse :f32 session for VRAM seam reflux"))
+                                (Result.Success sc-g)
+                                  (match (PdeGpuSession.create-rk ctx3 &w-sr32 &gf-gpu 2 false 2)
+                                    (Result.Error _)
+                                      (do (PdeGpuSession.destroy! &sc-g)
+                                          (set! state (Test.assert-true &state false "Create fine :f32 session for VRAM seam reflux")))
+                                    (Result.Success sf-g)
+                                      (match (PdeGpuNestedCoupler.create ctx3 &sc-g &sf-g)
+                                        (Result.Error _)
+                                          (do (PdeGpuSession.destroy! &sf-g) (PdeGpuSession.destroy! &sc-g)
+                                              (set! state (Test.assert-true &state false "Create :f32 PdeGpuNestedCoupler for VRAM seam reflux")))
+                                        (Result.Success cpl-g)
+                                          (do
+                                            (PdeGpuSession.upload-fields! ctx3 &sc-g &gc-gpu)
+                                            (PdeGpuSession.upload-fields! ctx3 &sf-g &gf-gpu)
+                                            (ignore (PdeGpuNestedCoupler.seed-from-coarse-resident! ctx3 &cpl-g &sc-g &gc-gpu &sf-g &gf-gpu))
+                                            (let [m0-u (PdeGpuNestedCoupler.composite-mass-resident! ctx3 &cpl-g &sc-g &gc-gpu &sf-g &gf-gpu 2 0)
+                                                  m0-v (PdeGpuNestedCoupler.composite-mass-resident! ctx3 &cpl-g &sc-g &gc-gpu &sf-g &gf-gpu 2 1)]
+                                              (do
+                                                (for [st 0 8]
+                                                  (do
+                                                    (PdeGpuNestedCoupler.begin-step-resident! ctx3 &cpl-g &seam-g &sc-g &gc-gpu &sf-g &gf-gpu)
+                                                    (PdeGpuSession.step-resident-noblock! ctx3 &sc-g &gc-gpu &rpar2 0.05 1)
+                                                    (PdeGpuSession.step-resident-noblock! ctx3 &sf-g &gf-gpu &rpar2 0.0125 2)
+                                                    (PdeGpuNestedCoupler.refresh-halo-resident! ctx3 &cpl-g &seam-g &sc-g &gc-gpu &sf-g &gf-gpu)
+                                                    (PdeGpuSession.step-resident-noblock! ctx3 &sf-g &gf-gpu &rpar2 0.0125 2)
+                                                    (PdeGpuNestedCoupler.end-step-resident! ctx3 &cpl-g &seam-g &sc-g &gc-gpu &sf-g &gf-gpu)))
+                                                (let [m1-u (PdeGpuNestedCoupler.composite-mass-resident! ctx3 &cpl-g &sc-g &gc-gpu &sf-g &gf-gpu 2 0)
+                                                      m1-v (PdeGpuNestedCoupler.composite-mass-resident! ctx3 &cpl-g &sc-g &gc-gpu &sf-g &gf-gpu 2 1)]
+                                                  (do
+                                                    (PdeGpuSession.download-fields! ctx3 &sc-g &gc-gpu)
+                                                    (PdeGpuSession.download-fields! ctx3 &sf-g &gf-gpu)
+                                                    (PdeGpuNestedCoupler.destroy! &cpl-g)
+                                                    (PdeGpuSession.destroy! &sf-g)
+                                                    (PdeGpuSession.destroy! &sc-g)
+                                                    (let [eu   (/ (Double.abs (- m1-u m0-u)) (max 0.000001 m0-u))
+                                                          ev   (/ (Double.abs (- m1-v m0-v)) (max 0.000001 m0-v))
+                                                          dc-u (max-grid-diff &gc-cpu &gc-gpu 0)
+                                                          df-u (max-grid-diff &gf-cpu &gf-gpu 0)
+                                                          dc-v (max-grid-diff &gc-cpu &gc-gpu 1)
+                                                          df-v (max-grid-diff &gf-cpu &gf-gpu 1)]
+                                                      (set! state (Test.assert-true &state
+                                                                    (and (< eu 0.00003)
+                                                                         (and (< ev 0.00003)
+                                                                         (and (< dc-u 0.0003)
+                                                                         (and (< df-u 0.0003)
+                                                                         (and (< dc-v 0.0003)
+                                                                              (< df-v 0.0003))))))
+                                                                    "PdeGpuNestedCoupler VRAM 2-way seam reflux (begin/refresh/end-step-resident!) conserves composite mass (< 3e-5) & matches CPU (< 3e-4) with 0 field downloads!")))))))))))))
+
+                          ;; Also verify `:storage :f16` VRAM 2-way seam reflux (`begin-step-resident! / end-step-resident! / composite-mass-resident!`)!
+                          (let [hc-gpu (PdeGrid.new 2 16 128 1.0 1 0.000001 0.0)
+                                hf-gpu (PdeGrid.new 2 16 128 0.5 1 0.000001 0.0)
+                                seam-h (PdeNestedSeam.new 2 -1 -1)
+                                of4    (Vector3.init 4.0 4.0 4.0)
+                                p-seam (Vector3.init 4.7 8.0 8.0)
+                                rpar2  [0.70 0.50]]
+                            (do
+                              (PdeGrid.set-origin-pos! &hf-gpu &of4)
+                              (PdeGrid.wake-box! &hc-gpu 0 15 0 15 0 15)
+                              (PdeGrid.wake-box! &hf-gpu 0 15 0 15 0 15)
+                              (PdeGrid.add-radial! &hc-gpu 0 &p-seam 1.7 12.0 false)
+                              (PdeGrid.add-radial! &hc-gpu 1 &p-seam 1.8 8.0  false)
+                              (match (PdeGpuSession.create-rk ctx3 &w-sr16 &hc-gpu 2 true 2)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create coarse :f16 session for VRAM seam reflux"))
+                                (Result.Success sc-h)
+                                  (match (PdeGpuSession.create-rk ctx3 &w-sr16 &hf-gpu 2 true 2)
+                                    (Result.Error _)
+                                      (do (PdeGpuSession.destroy! &sc-h)
+                                          (set! state (Test.assert-true &state false "Create fine :f16 session for VRAM seam reflux")))
+                                    (Result.Success sf-h)
+                                      (match (PdeGpuNestedCoupler.create ctx3 &sc-h &sf-h)
+                                        (Result.Error _)
+                                          (do (PdeGpuSession.destroy! &sf-h) (PdeGpuSession.destroy! &sc-h)
+                                              (set! state (Test.assert-true &state false "Create :f16 PdeGpuNestedCoupler for VRAM seam reflux")))
+                                        (Result.Success cpl-h)
+                                          (do
+                                            (PdeGpuSession.upload-fields! ctx3 &sc-h &hc-gpu)
+                                            (PdeGpuSession.upload-fields! ctx3 &sf-h &hf-gpu)
+                                            (ignore (PdeGpuNestedCoupler.seed-from-coarse-resident! ctx3 &cpl-h &sc-h &hc-gpu &sf-h &hf-gpu))
+                                            (let [m0-h (PdeGpuNestedCoupler.composite-mass-resident! ctx3 &cpl-h &sc-h &hc-gpu &sf-h &hf-gpu 2 0)]
+                                              (do
+                                                (for [st 0 4]
+                                                  (do
+                                                    (PdeGpuNestedCoupler.begin-step-resident! ctx3 &cpl-h &seam-h &sc-h &hc-gpu &sf-h &hf-gpu)
+                                                    (PdeGpuSession.step-resident-noblock! ctx3 &sc-h &hc-gpu &rpar2 0.05 1)
+                                                    (PdeGpuSession.step-resident-noblock! ctx3 &sf-h &hf-gpu &rpar2 0.025 2)
+                                                    (PdeGpuNestedCoupler.end-step-resident! ctx3 &cpl-h &seam-h &sc-h &hc-gpu &sf-h &hf-gpu)))
+                                                (let [m1-h (PdeGpuNestedCoupler.composite-mass-resident! ctx3 &cpl-h &sc-h &hc-gpu &sf-h &hf-gpu 2 0)
+                                                      eh   (/ (Double.abs (- m1-h m0-h)) (max 0.000001 m0-h))]
+                                                  (do
+                                                    (PdeGpuNestedCoupler.destroy! &cpl-h)
+                                                    (PdeGpuSession.destroy! &sf-h)
+                                                    (PdeGpuSession.destroy! &sc-h)
+                                                    (set! state (Test.assert-true &state
+                                                                  (< eh 0.008)
+                                                                  "PdeGpuNestedCoupler :storage :f16 VRAM 2-way seam reflux conserves composite mass (< 8e-3 f16 precision) on RX 580!"))))))))))))))
 
                       (WGPU.free-context ctx3))))))))
 

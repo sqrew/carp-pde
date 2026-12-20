@@ -129,21 +129,252 @@
         -1
         bits))))
 
-;; Automatically detect whether any statement/expression uses `±2`-halo operators
-;; (`div-muscl`, `div-vof`, `advect2`, or 4th-order `biharmonic`), promoting `6x6x6` -> `8x8x8`!
+(hidden cpde-assoc-lookup)
+(defndynamic cpde-assoc-lookup [sym alist]
+  (if (empty? alist)
+    '()
+    (let [pair (car alist)]
+      (if (= sym (car pair))
+        pair
+        (cpde-assoc-lookup sym (cdr alist))))))
+
+(hidden cpde-int-abs)
+(defndynamic cpde-int-abs [x]
+  (if (< x 0) (- 0 x) x))
+
+(hidden cpde-int-max)
+(defndynamic cpde-int-max [a b]
+  (if (> a b) a b))
+
+(hidden cpde-const-int)
+(defndynamic cpde-const-int [x op-name]
+  (if (number? x)
+    x
+    (if (and (list? x) (and (= (length x) 2) (and (= (car x) '-) (number? (cadr x)))))
+      (- 0 (cadr x))
+      (macro-error (Dynamic.String.concat ["defpde " op-name " expects integer offset literal, got: " (str x)])))))
+
+;; 6-tuple `(sx sy sz ax ay az)` stencil extent algebra:
+;;   - `(sx, sy, sz)` = shiftable apron radius (channels & composable differential operators; shifts with `(ox, oy, oz)`)
+;;   - `(ax, ay, az)` = cell-anchored apron radius (`(nbr ch dx dy dz)` & cell-centered stencils; invariant under outer `off`)
+(hidden cpde-ext-zero)
+(defndynamic cpde-ext-zero [] '(-100 -100 -100 0 0 0))
+
+(hidden cpde-ext-chan)
+(defndynamic cpde-ext-chan [] '(0 0 0 0 0 0))
+
+(hidden cpde-ext-shift1)
+(defndynamic cpde-ext-shift1 [] '(1 1 1 0 0 0))
+
+(hidden cpde-ext-anch)
+(defndynamic cpde-ext-anch [ax ay az] (list -100 -100 -100 ax ay az))
+
+(hidden cpde-ext-max)
+(defndynamic cpde-ext-max [e1 e2]
+  (let [t1 (cdr (cdddr e1))
+        t2 (cdr (cdddr e2))]
+    (list (cpde-int-max (car e1)    (car e2))
+          (cpde-int-max (cadr e1)   (cadr e2))
+          (cpde-int-max (caddr e1)  (caddr e2))
+          (cpde-int-max (cadddr e1) (cadddr e2))
+          (cpde-int-max (car t1)    (car t2))
+          (cpde-int-max (cadr t1)   (cadr t2)))))
+
+(hidden cpde-ext-add)
+(defndynamic cpde-ext-add [e dx dy dz]
+  (let [tl (cdr (cdddr e))]
+    (list (+ (car e) dx) (+ (cadr e) dy) (+ (caddr e) dz)
+          (cadddr e) (car tl) (cadr tl))))
+
+(hidden cpde-ext-max-list)
+(defndynamic cpde-ext-max-list [xs locals]
+  (if (empty? xs)
+    (cpde-ext-zero)
+    (cpde-ext-max (cpde-expr-extents (car xs) locals)
+                  (cpde-ext-max-list (cdr xs) locals))))
+
+;; Compute exact 3-axis `(sx sy sz ax ay az)` stencil halo extent of `expr` (resolving `let`-bound locals!),
+;; automatically promoting `6x6x6` (`halo = 1`) -> `8x8x8` (`halo = 2`) whenever 2-hop nested
+;; differential operators align along any axis (`max(rx, ry, rz) == 2`).
+(hidden cpde-expr-extents)
+(defndynamic cpde-expr-extents [expr locals]
+  (cond
+    (number? expr) (cpde-ext-zero)
+    (symbol? expr)
+      (if (or (= expr 'dt) (or (= expr 'cell-h) (= expr 'inv-h)))
+        (cpde-ext-zero)
+        (if (or (= expr 'cut-nx) (or (= expr 'cut-ny) (or (= expr 'cut-nz)
+            (or (= expr 'cut-area)
+            (or (= expr 'wall-vx) (or (= expr 'wall-vy) (or (= expr 'wall-vz) (= expr 'wall-vn))))))))
+          (cpde-ext-shift1)
+          (let [lpair (cpde-assoc-lookup expr locals)]
+            (if (not (empty? lpair))
+              (cpde-expr-extents (cadr lpair) locals)
+              (cpde-ext-chan)))))
+    (list? expr)
+      (if (empty? expr)
+        (cpde-ext-zero)
+        (let [hd   (car expr)
+              args (cdr expr)]
+          (cond
+            (or (= hd 'cut-nx) (or (= hd 'cut-ny) (or (= hd 'cut-nz)
+                (or (= hd 'cut-area)
+                (or (= hd 'wall-vx) (or (= hd 'wall-vy) (or (= hd 'wall-vz) (= hd 'wall-vn))))))))
+              (cpde-ext-shift1)
+
+            (or (= hd 'cut-vol) (or (= hd 'cut-sdf)
+                (or (= hd 'cell-x) (or (= hd 'cell-y) (or (= hd 'cell-z)
+                (or (= hd 'mat-prop) (or (= hd 'mat-kappa) (= hd 'mat-tensile))))))))
+              (cpde-ext-chan)
+
+            (= hd 'grad-x) (cpde-ext-add (cpde-expr-extents (car args) locals) 1 0 0)
+            (= hd 'grad-y) (cpde-ext-add (cpde-expr-extents (car args) locals) 0 1 0)
+            (= hd 'grad-z) (cpde-ext-add (cpde-expr-extents (car args) locals) 0 0 1)
+
+            (= hd 'curl-x)
+              (cpde-ext-max (cpde-ext-add (cpde-expr-extents (caddr args) locals) 0 1 0)
+                            (cpde-ext-add (cpde-expr-extents (cadr args)  locals) 0 0 1))
+            (= hd 'curl-y)
+              (cpde-ext-max (cpde-ext-add (cpde-expr-extents (car args)   locals) 0 0 1)
+                            (cpde-ext-add (cpde-expr-extents (caddr args) locals) 1 0 0))
+            (= hd 'curl-z)
+              (cpde-ext-max (cpde-ext-add (cpde-expr-extents (cadr args) locals) 1 0 0)
+                            (cpde-ext-add (cpde-expr-extents (car args)  locals) 0 1 0))
+
+            (or (= hd 'div-cut) (= hd 'div-moving))
+              (cpde-ext-max
+                (cpde-ext-add (cpde-expr-extents (car args)   locals) 1 0 0)
+                (cpde-ext-max
+                  (cpde-ext-add (cpde-expr-extents (cadr args)  locals) 0 1 0)
+                  (cpde-ext-add (cpde-expr-extents (caddr args) locals) 0 0 1)))
+
+            (= hd 'div-upwind)
+              (let [ce (cpde-expr-extents (car (cdddr (cdr args))) locals)]
+                (cpde-ext-max
+                  (cpde-ext-add (cpde-ext-max ce (cpde-expr-extents (car args)   locals)) 1 0 0)
+                  (cpde-ext-max
+                    (cpde-ext-add (cpde-ext-max ce (cpde-expr-extents (cadr args)  locals)) 0 1 0)
+                    (cpde-ext-add (cpde-ext-max ce (cpde-expr-extents (caddr args) locals)) 0 0 1))))
+
+            (or (= hd 'div-muscl) (= hd 'div-vof))
+              (let [ce (cpde-expr-extents (car (cdddr (cdr args))) locals)
+                    fe (cpde-ext-max
+                         (cpde-ext-add (cpde-ext-max ce (cpde-expr-extents (car args)   locals)) 1 0 0)
+                         (cpde-ext-max
+                           (cpde-ext-add (cpde-ext-max ce (cpde-expr-extents (cadr args)  locals)) 0 1 0)
+                           (cpde-ext-add (cpde-ext-max ce (cpde-expr-extents (caddr args) locals)) 0 0 1)))]
+                (cpde-ext-max (cpde-ext-anch 2 2 2) fe))
+
+            (= hd 'div-var)
+              (cpde-ext-add (cpde-ext-max (cpde-expr-extents (car args)  locals)
+                                          (cpde-expr-extents (cadr args) locals)) 1 1 1)
+
+            (= hd 'laplacian)
+              (cpde-ext-add (cpde-expr-extents (car args) locals) 1 1 1)
+
+            (= hd 'strain-rate)
+              (cpde-ext-add (cpde-ext-max-list args locals) 1 1 1)
+
+            (= hd 'viscous-x)
+              (let [em (cpde-ext-add (cpde-expr-extents (car args)    locals) 1 1 1)
+                    ex (cpde-ext-add (cpde-expr-extents (cadr args)   locals) 1 1 1)
+                    ey (cpde-ext-add (cpde-expr-extents (caddr args)  locals) 1 1 0)
+                    ez (cpde-ext-add (cpde-expr-extents (cadddr args) locals) 1 0 1)]
+                (cpde-ext-max (cpde-ext-max em ex) (cpde-ext-max ey ez)))
+
+            (= hd 'viscous-y)
+              (let [em (cpde-ext-add (cpde-expr-extents (car args)    locals) 1 1 1)
+                    ex (cpde-ext-add (cpde-expr-extents (cadr args)   locals) 1 1 0)
+                    ey (cpde-ext-add (cpde-expr-extents (caddr args)  locals) 1 1 1)
+                    ez (cpde-ext-add (cpde-expr-extents (cadddr args) locals) 0 1 1)]
+                (cpde-ext-max (cpde-ext-max em ey) (cpde-ext-max ex ez)))
+
+            (= hd 'viscous-z)
+              (let [em (cpde-ext-add (cpde-expr-extents (car args)    locals) 1 1 1)
+                    ex (cpde-ext-add (cpde-expr-extents (cadr args)   locals) 1 0 1)
+                    ey (cpde-ext-add (cpde-expr-extents (caddr args)  locals) 0 1 1)
+                    ez (cpde-ext-add (cpde-expr-extents (cadddr args) locals) 1 1 1)]
+                (cpde-ext-max (cpde-ext-max em ez) (cpde-ext-max ex ey)))
+
+            (= hd 'nbr)
+              (cpde-ext-anch (cpde-int-abs (cpde-const-int (cadr args)   "nbr"))
+                             (cpde-int-abs (cpde-const-int (caddr args)  "nbr"))
+                             (cpde-int-abs (cpde-const-int (cadddr args) "nbr")))
+
+            (= hd 'biharmonic) (cpde-ext-anch 2 2 2)
+
+            (= hd 'advect2)
+              (cpde-ext-max (cpde-ext-anch 2 2 2) (cpde-ext-max-list (cdr args) locals))
+
+            (or (= hd 'advect) (= hd 'eikonal-solve))
+              (cpde-ext-max (cpde-ext-anch 1 1 1) (cpde-ext-max-list (cdr args) locals))
+
+            (or (= hd 'laplacian19)
+                (or (= hd 'div-cond) (or (= hd 'div-thermal) (or (= hd 'joule-heat)
+                (or (= hd 'eikonal-pos) (or (= hd 'eikonal-neg) (= hd 'redist-sdf)))))))
+              (cpde-ext-anch 1 1 1)
+
+            (or (= hd 'backtrace) (= hd 'advect-sl))
+              (cpde-ext-max-list (cdr args) locals)
+
+            (cpde-ext-max-list args locals))))
+    (cpde-ext-zero)))
+
+(hidden cpde-let-extents)
+(defndynamic cpde-let-extents [pairs locals]
+  (if (empty? pairs)
+    (list (cpde-ext-zero) locals)
+    (if (empty? (cdr pairs))
+      (macro-error "defpde let binding vector must have an even number of forms")
+      (let [v-sym  (car pairs)
+            v-expr (cadr pairs)
+            e0     (cpde-expr-extents v-expr locals)
+            nlocs  (cons (list v-sym v-expr) locals)
+            rest-r (cpde-let-extents (cddr pairs) nlocs)]
+        (list (cpde-ext-max e0 (car rest-r)) (cadr rest-r))))))
+
+(hidden cpde-stmt-extents)
+(defndynamic cpde-stmt-extents [stmt locals]
+  (if (not (list? stmt))
+    (cpde-ext-zero)
+    (let [hd   (car stmt)
+          args (cdr stmt)]
+      (cond
+        (or (= hd 'dt!) (or (= hd 'next!) (= hd 'decay!)))
+          (cpde-expr-extents (cadr args) locals)
+        (or (= hd 'relax!) (= hd 'clamp-range!))
+          (cpde-ext-max (cpde-expr-extents (cadr args) locals)
+                        (cpde-expr-extents (caddr args) locals))
+        (= hd 'etd1!)
+          (cpde-ext-max-list (cdr args) locals)
+        (= hd 'clamp-nonneg!) (cpde-ext-zero)
+        (= hd 'cfl-speed!)    (cpde-expr-extents (car args) locals)
+        (= hd 'let)
+          (let [bres (cpde-let-extents (cpde-to-list (car args)) locals)]
+            (cpde-ext-max (car bres) (cpde-stmts-extents (cdr args) (cadr bres))))
+        (= hd 'do)
+          (cpde-stmts-extents args locals)
+        (cpde-ext-zero)))))
+
+(hidden cpde-stmts-extents)
+(defndynamic cpde-stmts-extents [stmts locals]
+  (if (empty? stmts)
+    (cpde-ext-zero)
+    (cpde-ext-max (cpde-stmt-extents (car stmts) locals)
+                  (cpde-stmts-extents (cdr stmts) locals))))
+
+;; Automatically infer required halo radius (`1` => `6x6x6`, `2` => `8x8x8`), erroring if `> 2`.
 (hidden cpde-tree-needs-halo2?)
-(defndynamic cpde-tree-needs-halo2? [form]
-  (if (list? form)
-    (if (empty? form)
-      false
-      (let [hd (car form)]
-        (if (or (= hd 'div-muscl) (or (= hd 'div-vof) (or (= hd 'advect2) (= hd 'biharmonic))))
-          true
-          (or (cpde-tree-needs-halo2? hd)
-              (cpde-tree-needs-halo2? (cdr form))))))
-    (if (array? form)
-      (cpde-tree-needs-halo2? (collect-into form list))
-      false)))
+(defndynamic cpde-tree-needs-halo2? [stmts-list]
+  (let [ext (cpde-stmts-extents stmts-list '())
+        tl  (cdr (cdddr ext))
+        rx  (cpde-int-max (car ext)   (cadddr ext))
+        ry  (cpde-int-max (cadr ext)  (car tl))
+        rz  (cpde-int-max (caddr ext) (cadr tl))
+        rm  (cpde-int-max rx (cpde-int-max ry rz))]
+    (if (> rm 2)
+      (macro-error (Dynamic.String.concat ["defpde nested differential stencil radius " (str rm) " exceeds 8x8x8 (±2) brick apron; store intermediate field in a channel stage"]))
+      (= rm 2))))
 
 ;; Automatically detect whether any statement/expression uses `(backtrace ...)` / `(advect-sl ...)`,
 ;; emitting global `dir[]` wall-clipped RK2 Semi-Lagrangian helpers ONLY when needed (`0` SPIR-V bloat otherwise!).
@@ -184,9 +415,81 @@
         (cpde-tree-uses-wall-kin? (collect-into form list))
         false))))
 
+;; Automatically detect whether any statement/expression uses world cell-center coordinates (`cell-x`, `cell-y`, `cell-z`).
+(hidden cpde-tree-uses-cell-coord?)
+(defndynamic cpde-tree-uses-cell-coord? [form]
+  (if (symbol? form)
+    (or (= form 'cell-x) (or (= form 'cell-y) (= form 'cell-z)))
+    (if (list? form)
+      (if (empty? form)
+        false
+        (let [hd (car form)]
+          (if (or (= hd 'cell-x) (or (= hd 'cell-y) (= hd 'cell-z)))
+            true
+            (or (cpde-tree-uses-cell-coord? hd)
+                (cpde-tree-uses-cell-coord? (cdr form))))))
+      (if (array? form)
+        (cpde-tree-uses-cell-coord? (collect-into form list))
+        false))))
+
 ;; -----------------------------------------------------------------------------
-;; 2. Dual-Target (`'c` and `'wgsl`) Expression & Cut-Cell Stencil Codegen
+;; 2. Dual-Target (`'c` and `'wgsl`) Composable Offset Stencil & Expression Codegen
 ;; -----------------------------------------------------------------------------
+
+(hidden cpde-off-zero?)
+(defndynamic cpde-off-zero? [off]
+  (and (= (car off) 0) (and (= (cadr off) 0) (= (caddr off) 0))))
+
+(hidden cpde-off-shift)
+(defndynamic cpde-off-shift [off dx dy dz]
+  (list (+ (car off) dx) (+ (cadr off) dy) (+ (caddr off) dz)))
+
+(hidden cpde-sx-off)
+(defndynamic cpde-sx-off [base-c base-w d target]
+  (if (= d 0)
+    (if (= target 'c) base-c base-w)
+    (if (> d 0)
+      (if (= target 'c)
+        (Dynamic.String.concat ["(" base-c " + " (str d) ")"])
+        (Dynamic.String.concat ["(" base-w " + " (str d) "u)"]))
+      (let [nd (- 0 d)]
+        (if (= target 'c)
+          (Dynamic.String.concat ["(" base-c " - " (str nd) ")"])
+          (Dynamic.String.concat ["(" base-w " - " (str nd) "u)"]))))))
+
+(hidden cpde-apron-at)
+(defndynamic cpde-apron-at [off target]
+  (let [ox (car off) oy (cadr off) oz (caddr off)]
+    (cond
+      (and (= ox 0)  (and (= oy 0)  (= oz 0)))  "_ic"
+      (and (= ox 1)  (and (= oy 0)  (= oz 0)))  "_ixp"
+      (and (= ox -1) (and (= oy 0)  (= oz 0)))  "_ixm"
+      (and (= ox 0)  (and (= oy 1)  (= oz 0)))  "_iyp"
+      (and (= ox 0)  (and (= oy -1) (= oz 0)))  "_iym"
+      (and (= ox 0)  (and (= oy 0)  (= oz 1)))  "_izp"
+      (and (= ox 0)  (and (= oy 0)  (= oz -1))) "_izm"
+      (if (= target 'c)
+        (Dynamic.String.concat [
+          "cpde_apron_idx_d(_adim, "
+          (cpde-sx-off "_sx" "_sx" ox 'c) ", "
+          (cpde-sx-off "_sy" "_sy" oy 'c) ", "
+          (cpde-sx-off "_sz" "_sz" oz 'c) ")"
+        ])
+        (Dynamic.String.concat [
+          "cpde_apron_idx("
+          (cpde-sx-off "_sx" "_sx" ox 'wgsl) ", "
+          (cpde-sx-off "_sy" "_sy" oy 'wgsl) ", "
+          (cpde-sx-off "_sz" "_sz" oz 'wgsl) ")"
+        ])))))
+
+(hidden cpde-cap-inv-at)
+(defndynamic cpde-cap-inv-at [off target]
+  (if (cpde-off-zero? off)
+    "_cap_inv"
+    (let [ai (cpde-apron-at off target)]
+      (if (= target 'c)
+        (Dynamic.String.concat ["(_ap_sol[" ai "] ? 1.0f : cpde_cut_cap_inv(0u, _ap_sdf[" ai "]))"])
+        (Dynamic.String.concat ["select(cpde_wgsl_cap_inv(" ai "), 1.0, smem_sol[" ai "] != 0u)"])))))
 
 (hidden cpde-ch-read)
 (defndynamic cpde-ch-read [ch-idx ai target]
@@ -213,51 +516,80 @@
     (Dynamic.String.concat ["cpde_wgsl_aperture(" ia ", " ib ")"])))
 
 (hidden cpde-emit-cut-norm)
-(defndynamic cpde-emit-cut-norm [ai comp target]
+(defndynamic cpde-emit-cut-norm [off comp target]
   (if (= target 'c)
-    (if (= ai "_ic")
-      (Dynamic.String.concat ["cpde_cut_normal_comp(_ap_sdf, _adim, _sx, _sy, _sz, " (str comp) ")"])
-      (Dynamic.String.concat ["cpde_cut_normal_comp(_ap_sdf, _adim, ((" ai ") % _adim), (((" ai ") / _adim) % _adim), ((" ai ") / (_adim * _adim)), " (str comp) ")"]))
-    (Dynamic.String.concat ["cpde_wgsl_cut_norm_ai(" ai ", " (str comp) "u)"])))
+    (Dynamic.String.concat [
+      "cpde_cut_normal_comp(_ap_sdf, _adim, "
+      (cpde-sx-off "_sx" "_sx" (car off) 'c) ", "
+      (cpde-sx-off "_sy" "_sy" (cadr off) 'c) ", "
+      (cpde-sx-off "_sz" "_sz" (caddr off) 'c) ", "
+      (str comp) ")"
+    ])
+    (Dynamic.String.concat ["cpde_wgsl_cut_norm_ai(" (cpde-apron-at off 'wgsl) ", " (str comp) "u)"])))
+
+(hidden cpde-emit-cut-area)
+(defndynamic cpde-emit-cut-area [off target]
+  (if (= target 'c)
+    (Dynamic.String.concat [
+      "cpde_cut_area_density(_ap_sol, _ap_sdf, _adim, "
+      (cpde-sx-off "_sx" "_sx" (car off) 'c) ", "
+      (cpde-sx-off "_sy" "_sy" (cadr off) 'c) ", "
+      (cpde-sx-off "_sz" "_sz" (caddr off) 'c) ", _inv_h)"
+    ])
+    (Dynamic.String.concat ["cpde_wgsl_cut_area_ai(" (cpde-apron-at off 'wgsl) ", _inv_h)"])))
+
+(hidden cpde-emit-cell-coord)
+(defndynamic cpde-emit-cell-coord [off axis target]
+  (let [d      (if (= axis 0) (car off) (if (= axis 1) (cadr off) (caddr off)))
+        orig-v (if (= axis 0) "_orig_x" (if (= axis 1) "_orig_y" "_orig_z"))
+        b-c    (if (= axis 0) "_bx * 4 + _lx" (if (= axis 1) "_by * 4 + _ly" "_bz * 4 + _lz"))
+        b-w    (if (= axis 0) "bx * 4u + lid.x" (if (= axis 1) "by * 4u + lid.y" "bz * 4u + lid.z"))]
+    (if (= target 'c)
+      (if (= d 0)
+        (Dynamic.String.concat ["(" orig-v " + ((float)(" b-c ") + 0.5f) * _cell_h)"])
+        (Dynamic.String.concat ["(" orig-v " + ((float)(" b-c " + (" (str d) ")) + 0.5f) * _cell_h)"]))
+      (if (= d 0)
+        (Dynamic.String.concat ["(" orig-v " + (f32(" b-w ") + 0.5) * _cell_h)"])
+        (Dynamic.String.concat ["(" orig-v " + (f32(i32(" b-w ") + (" (str d) ")) + 0.5) * _cell_h)"])))))
 
 (hidden cpde-fold-binop)
-(defndynamic cpde-fold-binop [op-str args chans params locals ai target]
+(defndynamic cpde-fold-binop [op-str args chans params locals off target]
   (if (empty? args)
     (macro-error (Dynamic.String.concat ["defpde operator '" op-str "' requires arguments"]))
     (if (= (length args) 1)
-      (cpde-emit-expr (car args) chans params locals ai target)
+      (cpde-emit-expr (car args) chans params locals off target)
       (Dynamic.String.concat [
         "("
-        (cpde-emit-expr (car args) chans params locals ai target)
+        (cpde-emit-expr (car args) chans params locals off target)
         " " op-str " "
-        (cpde-fold-binop op-str (cdr args) chans params locals ai target)
+        (cpde-fold-binop op-str (cdr args) chans params locals off target)
         ")"
       ]))))
 
 (hidden cpde-fn-call1)
-(defndynamic cpde-fn-call1 [c-fn wgsl-fn arg chans params locals ai target]
+(defndynamic cpde-fn-call1 [c-fn wgsl-fn arg chans params locals off target]
   (let [fn-name (if (= target 'c) c-fn wgsl-fn)]
     (Dynamic.String.concat [
-      fn-name "(" (cpde-emit-expr arg chans params locals ai target) ")"
+      fn-name "(" (cpde-emit-expr arg chans params locals off target) ")"
     ])))
 
 (hidden cpde-call2)
-(defndynamic cpde-call2 [c-fn wgsl-fn arg0 arg1 chans params locals ai target]
+(defndynamic cpde-call2 [c-fn wgsl-fn arg0 arg1 chans params locals off target]
   (let [fn-name (if (= target 'c) c-fn wgsl-fn)]
     (Dynamic.String.concat [
       fn-name "("
-      (cpde-emit-expr arg0 chans params locals ai target) ", "
-      (cpde-emit-expr arg1 chans params locals ai target) ")"
+      (cpde-emit-expr arg0 chans params locals off target) ", "
+      (cpde-emit-expr arg1 chans params locals off target) ")"
     ])))
 
 (hidden cpde-call3)
-(defndynamic cpde-call3 [c-fn wgsl-fn arg0 arg1 arg2 chans params locals ai target]
+(defndynamic cpde-call3 [c-fn wgsl-fn arg0 arg1 arg2 chans params locals off target]
   (let [fn-name (if (= target 'c) c-fn wgsl-fn)]
     (Dynamic.String.concat [
       fn-name "("
-      (cpde-emit-expr arg0 chans params locals ai target) ", "
-      (cpde-emit-expr arg1 chans params locals ai target) ", "
-      (cpde-emit-expr arg2 chans params locals ai target) ")"
+      (cpde-emit-expr arg0 chans params locals off target) ", "
+      (cpde-emit-expr arg1 chans params locals off target) ", "
+      (cpde-emit-expr arg2 chans params locals off target) ")"
     ])))
 
 (hidden cpde-require-chan)
@@ -269,33 +601,41 @@
 
 ;; 1st-Order Conservative Rusanov / Local Lax-Friedrichs 1-axis face flux pair `(alpha_+ F_+ - alpha_- F_-)`
 (hidden cpde-emit-rusanov-axis)
-(defndynamic cpde-emit-rusanov-axis [f-expr q-ci c-exp ip-var im-var chans params locals target]
-  (let [fc   (cpde-emit-expr f-expr chans params locals "_ic" target)
-        fp   (cpde-emit-expr f-expr chans params locals ip-var target)
-        fm   (cpde-emit-expr f-expr chans params locals im-var target)
-        cc   (cpde-emit-expr c-exp  chans params locals "_ic" target)
-        cp   (cpde-emit-expr c-exp  chans params locals ip-var target)
-        cm   (cpde-emit-expr c-exp  chans params locals im-var target)
-        qc   (cpde-ch-read q-ci "_ic" target)
-        qp   (cpde-ch-read q-ci ip-var target)
-        qm   (cpde-ch-read q-ci im-var target)
-        app  (cpde-ap-expr "_ic" ip-var target)
-        apm  (cpde-ap-expr "_ic" im-var target)
-        half (if (= target 'c) "0.5f" "0.5")
-        qtr  (if (= target 'c) "0.25f" "0.25")
+(defndynamic cpde-emit-rusanov-axis [f-expr q-ci c-exp dx dy dz off chans params locals target]
+  (let [off-p (cpde-off-shift off dx dy dz)
+        off-m (cpde-off-shift off (- 0 dx) (- 0 dy) (- 0 dz))
+        ic-v  (cpde-apron-at off   target)
+        ip-v  (cpde-apron-at off-p target)
+        im-v  (cpde-apron-at off-m target)
+        fc    (cpde-emit-expr f-expr chans params locals off   target)
+        fp    (cpde-emit-expr f-expr chans params locals off-p target)
+        fm    (cpde-emit-expr f-expr chans params locals off-m target)
+        cc    (cpde-emit-expr c-exp  chans params locals off   target)
+        cp    (cpde-emit-expr c-exp  chans params locals off-p target)
+        cm    (cpde-emit-expr c-exp  chans params locals off-m target)
+        qc    (cpde-ch-read q-ci ic-v target)
+        qp    (cpde-ch-read q-ci ip-v target)
+        qm    (cpde-ch-read q-ci im-v target)
+        app   (cpde-ap-expr ic-v ip-v target)
+        apm   (cpde-ap-expr ic-v im-v target)
+        half  (if (= target 'c) "0.5f" "0.5")
+        qtr   (if (= target 'c) "0.25f" "0.25")
         flux-p-val (Dynamic.String.concat ["(" half " * ((" fc ") + (" fp ")) - " qtr " * ((" cc ") + (" cp ")) * ((" qp ") - (" qc ")))"])
         flux-m-val (Dynamic.String.concat ["(" half " * ((" fm ") + (" fc ")) - " qtr " * ((" cm ") + (" cc ")) * ((" qc ") - (" qm ")))"])]
     (Dynamic.String.concat ["((" app " * " flux-p-val ") - (" apm " * " flux-m-val "))"])))
 
 ;; 2nd-Order TVD Monotonized-Central (MC) MUSCL Conservative 1-axis face flux pair `(F_{i+1/2} - F_{i-1/2})`!
 (hidden cpde-emit-muscl-axis)
-(defndynamic cpde-emit-muscl-axis [v-expr q-ci c-expr imm-v im-v ip-v ipp-v chans params locals target]
-  (let [vm (cpde-emit-expr v-expr chans params locals im-v  target)
-        vc (cpde-emit-expr v-expr chans params locals "_ic" target)
-        vp (cpde-emit-expr v-expr chans params locals ip-v  target)
-        cm (cpde-emit-expr c-expr chans params locals im-v  target)
-        cc (cpde-emit-expr c-expr chans params locals "_ic" target)
-        cp (cpde-emit-expr c-expr chans params locals ip-v  target)]
+(defndynamic cpde-emit-muscl-axis [v-expr q-ci c-expr dx dy dz imm-v im-v ip-v ipp-v chans params locals target]
+  (let [off-c '(0 0 0)
+        off-p (list dx dy dz)
+        off-m (list (- 0 dx) (- 0 dy) (- 0 dz))
+        vm    (cpde-emit-expr v-expr chans params locals off-m target)
+        vc    (cpde-emit-expr v-expr chans params locals off-c target)
+        vp    (cpde-emit-expr v-expr chans params locals off-p target)
+        cm    (cpde-emit-expr c-expr chans params locals off-m target)
+        cc    (cpde-emit-expr c-expr chans params locals off-c target)
+        cp    (cpde-emit-expr c-expr chans params locals off-p target)]
     (if (= target 'c)
       (Dynamic.String.concat [
         "(cpde_muscl_face_flux(_ap_u[" (str q-ci) "], _ap_sol, _ap_sdf, " im-v ", _ic, " ip-v ", " ipp-v ", " vc ", " vp ", " cc ", " cp ")"
@@ -308,13 +648,16 @@
 
 ;; 3D Conservative Olsson-Kreiss / OpenFOAM Interface-Compressing VOF 1-axis face flux pair `(F_{i+1/2} - F_{i-1/2})`!
 (hidden cpde-emit-vof-axis)
-(defndynamic cpde-emit-vof-axis [v-expr q-ci c-expr axis-idx sxm-s sym-s szm-s im-v ip-v chans params locals target]
-  (let [vm (cpde-emit-expr v-expr chans params locals im-v  target)
-        vc (cpde-emit-expr v-expr chans params locals "_ic" target)
-        vp (cpde-emit-expr v-expr chans params locals ip-v  target)
-        cm (cpde-emit-expr c-expr chans params locals im-v  target)
-        cc (cpde-emit-expr c-expr chans params locals "_ic" target)
-        cp (cpde-emit-expr c-expr chans params locals ip-v  target)]
+(defndynamic cpde-emit-vof-axis [v-expr q-ci c-expr axis-idx dx dy dz sxm-s sym-s szm-s chans params locals target]
+  (let [off-c '(0 0 0)
+        off-p (list dx dy dz)
+        off-m (list (- 0 dx) (- 0 dy) (- 0 dz))
+        vm    (cpde-emit-expr v-expr chans params locals off-m target)
+        vc    (cpde-emit-expr v-expr chans params locals off-c target)
+        vp    (cpde-emit-expr v-expr chans params locals off-p target)
+        cm    (cpde-emit-expr c-expr chans params locals off-m target)
+        cc    (cpde-emit-expr c-expr chans params locals off-c target)
+        cp    (cpde-emit-expr c-expr chans params locals off-p target)]
     (if (= target 'c)
       (Dynamic.String.concat [
         "(cpde_vof_face_flux(_ap_u[" (str q-ci) "], _ap_sol, _ap_sdf, _adim, _sx, _sy, _sz, " (str axis-idx) ", " vc ", " vp ", " cc ", " cp ")"
@@ -325,475 +668,621 @@
         " - cpde_wgsl_vof_face(" (str q-ci) "u, " sxm-s ", " sym-s ", " szm-s ", " (str axis-idx) "u, " vm ", " vc ", " cm ", " cc "))"
       ]))))
 
-;; Conservative central cut-cell 1-axis face flux pair `(alpha_+ F_+ - alpha_- F_-)`
+;; Conservative central cut-cell 1-axis face flux pair `(alpha_+ F_+ - alpha_- F_-)` (composable at any `off`!)
 (hidden cpde-emit-central-div-axis)
-(defndynamic cpde-emit-central-div-axis [f-expr ip-var im-var chans params locals target]
-  (let [fc   (cpde-emit-expr f-expr chans params locals "_ic" target)
-        fp   (cpde-emit-expr f-expr chans params locals ip-var target)
-        fm   (cpde-emit-expr f-expr chans params locals im-var target)
-        app  (cpde-ap-expr "_ic" ip-var target)
-        apm  (cpde-ap-expr "_ic" im-var target)
-        half (if (= target 'c) "0.5f" "0.5")]
+(defndynamic cpde-emit-central-div-axis [f-expr dx dy dz off chans params locals target]
+  (let [off-p (cpde-off-shift off dx dy dz)
+        off-m (cpde-off-shift off (- 0 dx) (- 0 dy) (- 0 dz))
+        ic-v  (cpde-apron-at off   target)
+        ip-v  (cpde-apron-at off-p target)
+        im-v  (cpde-apron-at off-m target)
+        fc    (cpde-emit-expr f-expr chans params locals off   target)
+        fp    (cpde-emit-expr f-expr chans params locals off-p target)
+        fm    (cpde-emit-expr f-expr chans params locals off-m target)
+        app   (cpde-ap-expr ic-v ip-v target)
+        apm   (cpde-ap-expr ic-v im-v target)
+        half  (if (= target 'c) "0.5f" "0.5")]
     (Dynamic.String.concat [
       "((" app " * (" half " * ((" fc ") + (" fp ")))) - (" apm " * (" half " * ((" fm ") + (" fc ")))))"
     ])))
 
 ;; Moving cut-cell wall velocity 1-axis face flux pair `[alpha_+ u_+ + (1 - alpha_+) v_{w,+}] - [alpha_- u_- + (1 - alpha_-) v_{w,-}]`!
 (hidden cpde-emit-moving-div-axis)
-(defndynamic cpde-emit-moving-div-axis [v-expr ip-var im-var axis-idx chans params locals target]
-  (let [vc (cpde-emit-expr v-expr chans params locals "_ic"  target)
-        vp (cpde-emit-expr v-expr chans params locals ip-var target)
-        vm (cpde-emit-expr v-expr chans params locals im-var target)]
+(defndynamic cpde-emit-moving-div-axis [v-expr dx dy dz axis-idx off chans params locals target]
+  (let [off-p (cpde-off-shift off dx dy dz)
+        off-m (cpde-off-shift off (- 0 dx) (- 0 dy) (- 0 dz))
+        ic-v  (cpde-apron-at off   target)
+        ip-v  (cpde-apron-at off-p target)
+        im-v  (cpde-apron-at off-m target)
+        ox    (car off) oy (cadr off) oz (caddr off)
+        vc    (cpde-emit-expr v-expr chans params locals off   target)
+        vp    (cpde-emit-expr v-expr chans params locals off-p target)
+        vm    (cpde-emit-expr v-expr chans params locals off-m target)]
     (if (= target 'c)
       (Dynamic.String.concat [
-        "cpde_op_div_moving_axis_d((" vc "), (" vp "), (" vm "), _ap_sol, _ap_mat, _ap_sdf, wall_kin, n_wkin, _adim, _sx, _sy, _sz, _ic, " ip-var ", " im-var ", " (str axis-idx) ", _bx * 4 + _lx, _by * 4 + _ly, _bz * 4 + _lz, _cell_h)"
+        "cpde_op_div_moving_axis_d((" vc "), (" vp "), (" vm "), _ap_sol, _ap_mat, _ap_sdf, wall_kin, n_wkin, _adim, "
+        (cpde-sx-off "_sx" "_sx" ox 'c) ", " (cpde-sx-off "_sy" "_sy" oy 'c) ", " (cpde-sx-off "_sz" "_sz" oz 'c)
+        ", " ic-v ", " ip-v ", " im-v ", " (str axis-idx)
+        ", _bx * 4 + _lx + (" (str ox) "), _by * 4 + _ly + (" (str oy) "), _bz * 4 + _lz + (" (str oz) "), _cell_h)"
       ])
       (Dynamic.String.concat [
-        "cpde_wgsl_div_mov_ax((" vc "), (" vp "), (" vm "), _sx, _sy, _sz, _ic, " ip-var ", " im-var ", " (str axis-idx) "u, i32(bx * 4u + lid.x), i32(by * 4u + lid.y), i32(bz * 4u + lid.z), _cell_h)"
+        "cpde_wgsl_div_mov_ax((" vc "), (" vp "), (" vm "), "
+        (cpde-sx-off "_sx" "_sx" ox 'wgsl) ", " (cpde-sx-off "_sy" "_sy" oy 'wgsl) ", " (cpde-sx-off "_sz" "_sz" oz 'wgsl)
+        ", " ic-v ", " ip-v ", " im-v ", " (str axis-idx)
+        "u, i32(bx * 4u + lid.x) + (" (str ox) "), i32(by * 4u + lid.y) + (" (str oy) "), i32(bz * 4u + lid.z) + (" (str oz) "), _cell_h)"
       ]))))
 
 (hidden cpde-emit-wall-vel-comp)
-(defndynamic cpde-emit-wall-vel-comp [ai comp target]
-  (if (= target 'c)
-    (Dynamic.String.concat ["cpde_wall_vel_cell_comp_apron(wall_kin, n_wkin, _ap_sol, _ap_mat, _ap_sdf, _adim, _halo, _bx, _by, _bz, " ai ", _cell_h, " (str comp) ")"])
-    (Dynamic.String.concat ["cpde_wgsl_wall_cell(bx, by, bz, " ai ", _cell_h, " (str comp) "u)"])))
+(defndynamic cpde-emit-wall-vel-comp [off comp target]
+  (let [ai (cpde-apron-at off target)]
+    (if (= target 'c)
+      (Dynamic.String.concat ["cpde_wall_vel_cell_comp_apron(wall_kin, n_wkin, _ap_sol, _ap_mat, _ap_sdf, _adim, _halo, _bx, _by, _bz, " ai ", _cell_h, " (str comp) ")"])
+      (Dynamic.String.concat ["cpde_wgsl_wall_cell(bx, by, bz, " ai ", _cell_h, " (str comp) "u)"]))))
 
-(hidden cpde-assoc-lookup)
-(defndynamic cpde-assoc-lookup [sym alist]
-  (if (empty? alist)
-    '()
-    (let [pair (car alist)]
-      (if (= sym (car pair))
-        pair
-        (cpde-assoc-lookup sym (cdr alist))))))
-
-;; Skew-adjoint smooth SDF cut-cell central gradient `(grad-x / grad-y / grad-z <any-expr>)`!
+;; Skew-adjoint smooth SDF cut-cell central gradient `(grad-x / grad-y / grad-z <any-expr>)` (composable at any `off`!)
 ;; `<u, grad p>_beta + <p, div-cut u>_beta == 0` on arbitrary tilted/curved SDF boundaries
 ;; and reduces bit-for-bit to `0.5 * (u_+ - u_-) / h` on binary `{0, 1}` grids!
 (hidden cpde-emit-grad-axis)
-(defndynamic cpde-emit-grad-axis [e ip-var im-var chans params locals target]
-  (let [ec   (cpde-emit-expr e chans params locals "_ic"  target)
-        ep   (cpde-emit-expr e chans params locals ip-var target)
-        em   (cpde-emit-expr e chans params locals im-var target)
-        app  (cpde-ap-expr "_ic" ip-var target)
-        apm  (cpde-ap-expr "_ic" im-var target)
-        half (if (= target 'c) "0.5f" "0.5")]
+(defndynamic cpde-emit-grad-axis [e dx dy dz off chans params locals target]
+  (let [off-p (cpde-off-shift off dx dy dz)
+        off-m (cpde-off-shift off (- 0 dx) (- 0 dy) (- 0 dz))
+        ic-v  (cpde-apron-at off   target)
+        ip-v  (cpde-apron-at off-p target)
+        im-v  (cpde-apron-at off-m target)
+        cinv  (cpde-cap-inv-at off target)
+        ec    (cpde-emit-expr e chans params locals off   target)
+        ep    (cpde-emit-expr e chans params locals off-p target)
+        em    (cpde-emit-expr e chans params locals off-m target)
+        app   (cpde-ap-expr ic-v ip-v target)
+        apm   (cpde-ap-expr ic-v im-v target)
+        half  (if (= target 'c) "0.5f" "0.5")]
     (Dynamic.String.concat [
-      "(((" app " * ((" ep ") - (" ec "))) + (" apm " * ((" ec ") - (" em ")))) * (" half " * _cap_inv * _inv_h))"
+      "(((" app " * ((" ep ") - (" ec "))) + (" apm " * ((" ec ") - (" em ")))) * (" half " * " cinv " * _inv_h))"
     ])))
 
 (hidden cpde-emit-lap-face)
-(defndynamic cpde-emit-lap-face [e ec nb-var chans params locals target]
-  (let [en (cpde-emit-expr e chans params locals nb-var target)
-        ap (cpde-ap-expr "_ic" nb-var target)]
+(defndynamic cpde-emit-lap-face [e ec ic-v nb-off chans params locals target]
+  (let [nb-v (cpde-apron-at nb-off target)
+        en   (cpde-emit-expr e chans params locals nb-off target)
+        ap   (cpde-ap-expr ic-v nb-v target)]
     (Dynamic.String.concat ["(" ap " * ((" en ") - (" ec ")))"])))
 
-;; General cut-cell conservative 6-face Laplacian `(laplacian <chan-or-any-expr>)`!
+;; General cut-cell conservative 6-face Laplacian `(laplacian <chan-or-any-expr>)` (composable at any `off`!)
 (hidden cpde-emit-expr-laplacian)
-(defndynamic cpde-emit-expr-laplacian [e chans params locals target]
-  (let [ec  (cpde-emit-expr e chans params locals "_ic" target)
-        fxp (cpde-emit-lap-face e ec "_ixp" chans params locals target)
-        fxm (cpde-emit-lap-face e ec "_ixm" chans params locals target)
-        fyp (cpde-emit-lap-face e ec "_iyp" chans params locals target)
-        fym (cpde-emit-lap-face e ec "_iym" chans params locals target)
-        fzp (cpde-emit-lap-face e ec "_izp" chans params locals target)
-        fzm (cpde-emit-lap-face e ec "_izm" chans params locals target)]
+(defndynamic cpde-emit-expr-laplacian [e off chans params locals target]
+  (let [ic-v (cpde-apron-at off target)
+        cinv (cpde-cap-inv-at off target)
+        ec   (cpde-emit-expr e chans params locals off target)
+        fxp  (cpde-emit-lap-face e ec ic-v (cpde-off-shift off  1  0  0) chans params locals target)
+        fxm  (cpde-emit-lap-face e ec ic-v (cpde-off-shift off -1  0  0) chans params locals target)
+        fyp  (cpde-emit-lap-face e ec ic-v (cpde-off-shift off  0  1  0) chans params locals target)
+        fym  (cpde-emit-lap-face e ec ic-v (cpde-off-shift off  0 -1  0) chans params locals target)
+        fzp  (cpde-emit-lap-face e ec ic-v (cpde-off-shift off  0  0  1) chans params locals target)
+        fzm  (cpde-emit-lap-face e ec ic-v (cpde-off-shift off  0  0 -1) chans params locals target)]
     (Dynamic.String.concat [
-      "((" fxp " + " fxm " + " fyp " + " fym " + " fzp " + " fzm ") * (_cap_inv * _inv_h2))"
+      "((" fxp " + " fxm " + " fyp " + " fym " + " fzp " + " fzm ") * (" cinv " * _inv_h2))"
     ])))
 
-;; Main recursive expression compiler (`target` = `'c` or `'wgsl`, `ai` = apron index variable)
+;; Conservative face-harmonic variable-coefficient flux divergence `(div-var kappa-expr u-expr)`!
+(hidden cpde-emit-div-var)
+(defndynamic cpde-emit-div-var [k-expr u-expr off chans params locals target]
+  (let [oxp  (cpde-off-shift off  1  0  0) oxm (cpde-off-shift off -1  0  0)
+        oyp  (cpde-off-shift off  0  1  0) oym (cpde-off-shift off  0 -1  0)
+        ozp  (cpde-off-shift off  0  0  1) ozm (cpde-off-shift off  0  0 -1)
+        ic-v (cpde-apron-at off target)
+        cinv (cpde-cap-inv-at off target)
+        kc   (cpde-emit-expr k-expr chans params locals off target)
+        uc   (cpde-emit-expr u-expr chans params locals off target)
+        kxp  (cpde-emit-expr k-expr chans params locals oxp target)
+        uxp  (cpde-emit-expr u-expr chans params locals oxp target)
+        kxm  (cpde-emit-expr k-expr chans params locals oxm target)
+        uxm  (cpde-emit-expr u-expr chans params locals oxm target)
+        kyp  (cpde-emit-expr k-expr chans params locals oyp target)
+        uyp  (cpde-emit-expr u-expr chans params locals oyp target)
+        kym  (cpde-emit-expr k-expr chans params locals oym target)
+        uym  (cpde-emit-expr u-expr chans params locals oym target)
+        kzp  (cpde-emit-expr k-expr chans params locals ozp target)
+        uzp  (cpde-emit-expr u-expr chans params locals ozp target)
+        kzm  (cpde-emit-expr k-expr chans params locals ozm target)
+        uzm  (cpde-emit-expr u-expr chans params locals ozm target)]
+    (Dynamic.String.concat [
+      "cpde_op_div_var6(" kc ", " uc ", "
+      (cpde-ap-expr ic-v (cpde-apron-at oxp target) target) ", " kxp ", " uxp ", "
+      (cpde-ap-expr ic-v (cpde-apron-at oxm target) target) ", " kxm ", " uxm ", "
+      (cpde-ap-expr ic-v (cpde-apron-at oyp target) target) ", " kyp ", " uyp ", "
+      (cpde-ap-expr ic-v (cpde-apron-at oym target) target) ", " kym ", " uym ", "
+      (cpde-ap-expr ic-v (cpde-apron-at ozp target) target) ", " kzp ", " uzp ", "
+      (cpde-ap-expr ic-v (cpde-apron-at ozm target) target) ", " kzm ", " uzm ", "
+      cinv ", _inv_h2)"
+    ])))
+
+;; 3D Frobenius symmetric strain-rate magnitude `(strain-rate vx vy vz)` (`|S| = sqrt(2 S_ij S_ij)`)!
+(hidden cpde-emit-strain-rate)
+(defndynamic cpde-emit-strain-rate [vx-e vy-e vz-e off chans params locals target]
+  (Dynamic.String.concat [
+    "cpde_strain_mag("
+    (cpde-emit-grad-axis vx-e 1 0 0 off chans params locals target) ", "
+    (cpde-emit-grad-axis vx-e 0 1 0 off chans params locals target) ", "
+    (cpde-emit-grad-axis vx-e 0 0 1 off chans params locals target) ", "
+    (cpde-emit-grad-axis vy-e 1 0 0 off chans params locals target) ", "
+    (cpde-emit-grad-axis vy-e 0 1 0 off chans params locals target) ", "
+    (cpde-emit-grad-axis vy-e 0 0 1 off chans params locals target) ", "
+    (cpde-emit-grad-axis vz-e 1 0 0 off chans params locals target) ", "
+    (cpde-emit-grad-axis vz-e 0 1 0 off chans params locals target) ", "
+    (cpde-emit-grad-axis vz-e 0 0 1 off chans params locals target) ")"
+  ]))
+
+;; Conservative 3D variable-viscosity symmetric stress tensor divergence `div(mu * (grad u + grad u^T))_i`!
+(hidden cpde-emit-viscous-comp)
+(defndynamic cpde-emit-viscous-comp [mu-e un-e ut1-e ut2-e nx ny nz t1x t1y t1z t2x t2y t2z off chans params locals target]
+  (let [onp  (cpde-off-shift off nx ny nz)
+        onm  (cpde-off-shift off (- 0 nx) (- 0 ny) (- 0 nz))
+        ot1p (cpde-off-shift off t1x t1y t1z)
+        ot1m (cpde-off-shift off (- 0 t1x) (- 0 t1y) (- 0 t1z))
+        ot2p (cpde-off-shift off t2x t2y t2z)
+        ot2m (cpde-off-shift off (- 0 t2x) (- 0 t2y) (- 0 t2z))
+        ic-v (cpde-apron-at off target)
+        cinv (cpde-cap-inv-at off target)
+        muc   (cpde-emit-expr mu-e chans params locals off  target)
+        uc    (cpde-emit-expr un-e chans params locals off  target)
+        munp  (cpde-emit-expr mu-e chans params locals onp  target)
+        unp   (cpde-emit-expr un-e chans params locals onp  target)
+        munm  (cpde-emit-expr mu-e chans params locals onm  target)
+        unm   (cpde-emit-expr un-e chans params locals onm  target)
+        mut1p (cpde-emit-expr mu-e chans params locals ot1p target)
+        ut1p  (cpde-emit-expr un-e chans params locals ot1p target)
+        gt1c  (cpde-emit-grad-axis ut1-e nx ny nz off  chans params locals target)
+        gt1p  (cpde-emit-grad-axis ut1-e nx ny nz ot1p chans params locals target)
+        mut1m (cpde-emit-expr mu-e chans params locals ot1m target)
+        ut1m  (cpde-emit-expr un-e chans params locals ot1m target)
+        gt1m  (cpde-emit-grad-axis ut1-e nx ny nz ot1m chans params locals target)
+        mut2p (cpde-emit-expr mu-e chans params locals ot2p target)
+        ut2p  (cpde-emit-expr un-e chans params locals ot2p target)
+        gt2c  (cpde-emit-grad-axis ut2-e nx ny nz off  chans params locals target)
+        gt2p  (cpde-emit-grad-axis ut2-e nx ny nz ot2p chans params locals target)
+        mut2m (cpde-emit-expr mu-e chans params locals ot2m target)
+        ut2m  (cpde-emit-expr un-e chans params locals ot2m target)
+        gt2m  (cpde-emit-grad-axis ut2-e nx ny nz ot2m chans params locals target)]
+    (Dynamic.String.concat [
+      "cpde_viscous_comp(" muc ", " uc ", "
+      (cpde-ap-expr ic-v (cpde-apron-at onp  target) target) ", " munp  ", " unp  ", "
+      (cpde-ap-expr ic-v (cpde-apron-at onm  target) target) ", " munm  ", " unm  ", "
+      (cpde-ap-expr ic-v (cpde-apron-at ot1p target) target) ", " mut1p ", " ut1p ", " gt1c ", " gt1p ", "
+      (cpde-ap-expr ic-v (cpde-apron-at ot1m target) target) ", " mut1m ", " ut1m ", " gt1m ", "
+      (cpde-ap-expr ic-v (cpde-apron-at ot2p target) target) ", " mut2p ", " ut2p ", " gt2c ", " gt2p ", "
+      (cpde-ap-expr ic-v (cpde-apron-at ot2m target) target) ", " mut2m ", " ut2m ", " gt2m ", "
+      cinv ", _inv_h, _inv_h2)"
+    ])))
+
+;; Main recursive expression compiler (`target` = `'c` or `'wgsl`, `off` = `(ox oy oz)` apron offset triple)
 (hidden cpde-emit-expr)
-(defndynamic cpde-emit-expr [expr chans params locals ai target]
-  (cond
-    (number? expr)
-      (cpde-num-lit expr target)
+(defndynamic cpde-emit-expr [expr chans params locals off target]
+  (let [ai (cpde-apron-at off target)]
+    (cond
+      (number? expr)
+        (cpde-num-lit expr target)
 
-    (symbol? expr)
-      (cond
-        (= expr 'dt)     "_dt"
-        (= expr 'cell-h) "_cell_h"
-        (= expr 'inv-h)  "_inv_h"
-        (= expr 'mat-id)
-          (if (= target 'c)
-            (Dynamic.String.concat ["((float)_ap_mat[" ai "])"])
-            (Dynamic.String.concat ["f32(smem_mat[" ai "] & 255u)"]))
-        (= expr 'cut-vol)
-          (if (= target 'c)
-            (Dynamic.String.concat ["cpde_cut_vol(_ap_sol[" ai "], _ap_sdf[" ai "])"])
-            (Dynamic.String.concat ["cpde_wgsl_vol(" ai ")"]))
-        (= expr 'cut-sdf)
-          (if (= target 'c)
-            (Dynamic.String.concat ["(_ap_sdf[" ai "] * _cell_h)"])
-            (Dynamic.String.concat ["(cpde_wgsl_sdf(" ai ") * _cell_h)"]))
-        (= expr 'cut-nx) (cpde-emit-cut-norm ai 0 target)
-        (= expr 'cut-ny) (cpde-emit-cut-norm ai 1 target)
-        (= expr 'cut-nz) (cpde-emit-cut-norm ai 2 target)
-        (= expr 'wall-vx) (cpde-emit-wall-vel-comp ai 0 target)
-        (= expr 'wall-vy) (cpde-emit-wall-vel-comp ai 1 target)
-        (= expr 'wall-vz) (cpde-emit-wall-vel-comp ai 2 target)
-        (= expr 'wall-vn)
-          (let [wx (cpde-emit-wall-vel-comp ai 0 target)
-                wy (cpde-emit-wall-vel-comp ai 1 target)
-                wz (cpde-emit-wall-vel-comp ai 2 target)
-                nx (cpde-emit-cut-norm ai 0 target)
-                ny (cpde-emit-cut-norm ai 1 target)
-                nz (cpde-emit-cut-norm ai 2 target)]
-            (Dynamic.String.concat ["(((" wx ") * (" nx ")) + ((" wy ") * (" ny ")) + ((" wz ") * (" nz ")))"]))
-        (let [lpair (cpde-assoc-lookup expr locals)
-              ci    (cpde-index-of expr chans)
-              pi    (cpde-index-of expr params)]
-          (cond
-            (not (empty? lpair))
-              (if (= ai "_ic")
-                (Dynamic.String.concat ["_l_" (cpde-sym-c expr)])
-                (cpde-emit-expr (cadr lpair) chans params locals ai target))
-            (> ci -1) (cpde-ch-read ci ai target)
-            (> pi -1) (Dynamic.String.concat ["_p_" (cpde-sym-c expr)])
-            (macro-error (Dynamic.String.concat ["defpde unknown symbol in expression: " (str expr)])))))
+      (symbol? expr)
+        (cond
+          (= expr 'dt)     "_dt"
+          (= expr 'cell-h) "_cell_h"
+          (= expr 'inv-h)  "_inv_h"
+          (= expr 'cell-x) (cpde-emit-cell-coord off 0 target)
+          (= expr 'cell-y) (cpde-emit-cell-coord off 1 target)
+          (= expr 'cell-z) (cpde-emit-cell-coord off 2 target)
+          (= expr 'mat-id)
+            (if (= target 'c)
+              (Dynamic.String.concat ["((float)_ap_mat[" ai "])"])
+              (Dynamic.String.concat ["f32(smem_mat[" ai "] & 255u)"]))
+          (= expr 'cut-vol)
+            (if (= target 'c)
+              (Dynamic.String.concat ["cpde_cut_vol(_ap_sol[" ai "], _ap_sdf[" ai "])"])
+              (Dynamic.String.concat ["cpde_wgsl_vol(" ai ")"]))
+          (= expr 'cut-sdf)
+            (if (= target 'c)
+              (Dynamic.String.concat ["(_ap_sdf[" ai "] * _cell_h)"])
+              (Dynamic.String.concat ["(cpde_wgsl_sdf(" ai ") * _cell_h)"]))
+          (= expr 'cut-area) (cpde-emit-cut-area off target)
+          (= expr 'cut-nx)   (cpde-emit-cut-norm off 0 target)
+          (= expr 'cut-ny)   (cpde-emit-cut-norm off 1 target)
+          (= expr 'cut-nz)   (cpde-emit-cut-norm off 2 target)
+          (= expr 'wall-vx)  (cpde-emit-wall-vel-comp off 0 target)
+          (= expr 'wall-vy)  (cpde-emit-wall-vel-comp off 1 target)
+          (= expr 'wall-vz)  (cpde-emit-wall-vel-comp off 2 target)
+          (= expr 'wall-vn)
+            (let [wx (cpde-emit-wall-vel-comp off 0 target)
+                  wy (cpde-emit-wall-vel-comp off 1 target)
+                  wz (cpde-emit-wall-vel-comp off 2 target)
+                  nx (cpde-emit-cut-norm off 0 target)
+                  ny (cpde-emit-cut-norm off 1 target)
+                  nz (cpde-emit-cut-norm off 2 target)]
+              (Dynamic.String.concat ["(((" wx ") * (" nx ")) + ((" wy ") * (" ny ")) + ((" wz ") * (" nz ")))"]))
+          (let [lpair (cpde-assoc-lookup expr locals)
+                ci    (cpde-index-of expr chans)
+                pi    (cpde-index-of expr params)]
+            (cond
+              (not (empty? lpair))
+                (if (cpde-off-zero? off)
+                  (Dynamic.String.concat ["_l_" (cpde-sym-c expr)])
+                  (cpde-emit-expr (cadr lpair) chans params locals off target))
+              (> ci -1) (cpde-ch-read ci ai target)
+              (> pi -1) (Dynamic.String.concat ["_p_" (cpde-sym-c expr)])
+              (macro-error (Dynamic.String.concat ["defpde unknown symbol in expression: " (str expr)])))))
 
-    (list? expr)
-      (if (empty? expr)
-        (macro-error "defpde empty () expression")
-        (let [hd   (car expr)
-              args (cdr expr)]
-          (cond
-            (= hd '+) (cpde-fold-binop "+" args chans params locals ai target)
-            (= hd '*) (cpde-fold-binop "*" args chans params locals ai target)
-            (= hd '/) (cpde-fold-binop "/" args chans params locals ai target)
-            (= hd '-)
-              (if (= (length args) 1)
-                (Dynamic.String.concat ["(-(" (cpde-emit-expr (car args) chans params locals ai target) "))"])
-                (cpde-fold-binop "-" args chans params locals ai target))
-            (= hd 'neg) (Dynamic.String.concat ["(-(" (cpde-emit-expr (car args) chans params locals ai target) "))"])
-            (= hd '<)   (cpde-fold-binop "<"  args chans params locals ai target)
-            (= hd '>)   (cpde-fold-binop ">"  args chans params locals ai target)
-            (= hd '<=)  (cpde-fold-binop "<=" args chans params locals ai target)
-            (= hd '>=)  (cpde-fold-binop ">=" args chans params locals ai target)
-            (= hd '=)   (cpde-fold-binop "==" args chans params locals ai target)
-            (= hd 'and) (cpde-fold-binop "&&" args chans params locals ai target)
-            (= hd 'or)  (cpde-fold-binop "||" args chans params locals ai target)
-            (= hd 'not) (Dynamic.String.concat ["(!(" (cpde-emit-expr (car args) chans params locals ai target) "))"])
+      (list? expr)
+        (if (empty? expr)
+          (macro-error "defpde empty () expression")
+          (let [hd   (car expr)
+                args (cdr expr)
+                ox   (car off) oy (cadr off) oz (caddr off)
+                sx-s (cpde-sx-off "_sx" "_sx" ox target)
+                sy-s (cpde-sx-off "_sy" "_sy" oy target)
+                sz-s (cpde-sx-off "_sz" "_sz" oz target)]
+            (cond
+              (= hd '+) (cpde-fold-binop "+" args chans params locals off target)
+              (= hd '*) (cpde-fold-binop "*" args chans params locals off target)
+              (= hd '/) (cpde-fold-binop "/" args chans params locals off target)
+              (= hd '-)
+                (if (= (length args) 1)
+                  (Dynamic.String.concat ["(-(" (cpde-emit-expr (car args) chans params locals off target) "))"])
+                  (cpde-fold-binop "-" args chans params locals off target))
+              (= hd 'neg) (Dynamic.String.concat ["(-(" (cpde-emit-expr (car args) chans params locals off target) "))"])
+              (= hd '<)   (cpde-fold-binop "<"  args chans params locals off target)
+              (= hd '>)   (cpde-fold-binop ">"  args chans params locals off target)
+              (= hd '<=)  (cpde-fold-binop "<=" args chans params locals off target)
+              (= hd '>=)  (cpde-fold-binop ">=" args chans params locals off target)
+              (= hd '=)   (cpde-fold-binop "==" args chans params locals off target)
+              (= hd 'and) (cpde-fold-binop "&&" args chans params locals off target)
+              (= hd 'or)  (cpde-fold-binop "||" args chans params locals off target)
+              (= hd 'not) (Dynamic.String.concat ["(!(" (cpde-emit-expr (car args) chans params locals off target) "))"])
 
-            (= hd 'if)
-              (let [c-s (cpde-emit-expr (car args)   chans params locals ai target)
-                    t-s (cpde-emit-expr (cadr args)  chans params locals ai target)
-                    f-s (cpde-emit-expr (caddr args) chans params locals ai target)]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["((" c-s ") ? (" t-s ") : (" f-s "))"])
-                  (Dynamic.String.concat ["select((" f-s "), (" t-s "), (" c-s "))"])))
-
-            (= hd 'abs)   (cpde-fn-call1 "fabsf" "abs"  (car args) chans params locals ai target)
-            (= hd 'sqrt)  (cpde-fn-call1 "sqrtf" "sqrt" (car args) chans params locals ai target)
-            (= hd 'exp)   (cpde-fn-call1 "expf"  "exp"  (car args) chans params locals ai target)
-            (= hd 'sin)   (cpde-fn-call1 "sinf"  "sin"  (car args) chans params locals ai target)
-            (= hd 'cos)   (cpde-fn-call1 "cosf"  "cos"  (car args) chans params locals ai target)
-            (= hd 'tanh)  (cpde-fn-call1 "tanhf" "tanh" (car args) chans params locals ai target)
-            (= hd 'min)   (cpde-call2 "fminf" "min" (car args) (cadr args) chans params locals ai target)
-            (= hd 'max)   (cpde-call2 "fmaxf" "max" (car args) (cadr args) chans params locals ai target)
-            (= hd 'pow)   (cpde-call2 "powf"  "pow" (car args) (cadr args) chans params locals ai target)
-            (= hd 'clamp) (cpde-call3 "cpde_clamp" "clamp" (car args) (cadr args) (caddr args) chans params locals ai target)
-            (= hd 'arrhenius)
-              (cpde-call2 "cpde_arrhenius" "cpde_arrhenius" (car args) (cadr args) chans params locals ai target)
-
-            ;; Programmable 256-Material LUT Lookups (`(mat-prop 0..2)`, `mat-sigma`, `mat-kappa`, `mat-tensile`)!
-            (= hd 'mat-prop)
-              (let [pidx (car args)
-                    m-s  (cpde-mat-read-int ai target)]
-                (if (not (or (= pidx 0) (or (= pidx 1) (= pidx 2))))
-                  (macro-error "defpde (mat-prop idx) requires integer property index 0, 1, or 2")
+              (= hd 'if)
+                (let [c-s (cpde-emit-expr (car args)   chans params locals off target)
+                      t-s (cpde-emit-expr (cadr args)  chans params locals off target)
+                      f-s (cpde-emit-expr (caddr args) chans params locals off target)]
                   (if (= target 'c)
-                    (Dynamic.String.concat ["cpde_lut_prop(mat_lut, " m-s ", " (str pidx) ")"])
-                    (Dynamic.String.concat ["cpde_lut_prop(" m-s ", " (str pidx) "u)"]))))
+                    (Dynamic.String.concat ["((" c-s ") ? (" t-s ") : (" f-s "))"])
+                    (Dynamic.String.concat ["select((" f-s "), (" t-s "), (" c-s "))"])))
 
-            (= hd 'mat-sigma)
-              (let [t-s (cpde-emit-expr (car args) chans params locals ai target)
-                    m-s (cpde-mat-read-int ai target)]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_lut_sigma(mat_lut, " m-s ", " t-s ")"])
-                  (Dynamic.String.concat ["cpde_lut_sigma(" m-s ", " t-s ")"])))
+              (= hd 'abs)   (cpde-fn-call1 "fabsf" "abs"  (car args) chans params locals off target)
+              (= hd 'sqrt)  (cpde-fn-call1 "sqrtf" "sqrt" (car args) chans params locals off target)
+              (= hd 'exp)   (cpde-fn-call1 "expf"  "exp"  (car args) chans params locals off target)
+              (= hd 'sin)   (cpde-fn-call1 "sinf"  "sin"  (car args) chans params locals off target)
+              (= hd 'cos)   (cpde-fn-call1 "cosf"  "cos"  (car args) chans params locals off target)
+              (= hd 'tanh)  (cpde-fn-call1 "tanhf" "tanh" (car args) chans params locals off target)
+              (= hd 'min)   (cpde-call2 "fminf" "min" (car args) (cadr args) chans params locals off target)
+              (= hd 'max)   (cpde-call2 "fmaxf" "max" (car args) (cadr args) chans params locals off target)
+              (= hd 'pow)   (cpde-call2 "powf"  "pow" (car args) (cadr args) chans params locals off target)
+              (= hd 'clamp) (cpde-call3 "cpde_clamp" "clamp" (car args) (cadr args) (caddr args) chans params locals off target)
+              (= hd 'arrhenius)
+                (cpde-call2 "cpde_arrhenius" "cpde_arrhenius" (car args) (cadr args) chans params locals off target)
 
-            (= hd 'mat-kappa)
-              (let [m-s (cpde-mat-read-int ai target)]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_lut_kappa(mat_lut, " m-s ")"])
-                  (Dynamic.String.concat ["cpde_lut_kappa(" m-s ")"])))
+              ;; Physical World Cell-Center Coordinates (`cell-x`, `cell-y`, `cell-z`)!
+              (= hd 'cell-x) (cpde-emit-cell-coord off 0 target)
+              (= hd 'cell-y) (cpde-emit-cell-coord off 1 target)
+              (= hd 'cell-z) (cpde-emit-cell-coord off 2 target)
 
-            (= hd 'mat-tensile)
-              (let [m-s (cpde-mat-read-int ai target)]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_lut_tensile(mat_lut, " m-s ")"])
-                  (Dynamic.String.concat ["cpde_lut_tensile(" m-s ")"])))
+              ;; Programmable 256-Material LUT Lookups (`(mat-prop 0..2)`, `mat-sigma`, `mat-kappa`, `mat-tensile`)!
+              (= hd 'mat-prop)
+                (let [pidx (car args)
+                      m-s  (cpde-mat-read-int ai target)]
+                  (if (not (or (= pidx 0) (or (= pidx 1) (= pidx 2))))
+                    (macro-error "defpde (mat-prop idx) requires integer property index 0, 1, or 2")
+                    (if (= target 'c)
+                      (Dynamic.String.concat ["cpde_lut_prop(mat_lut, " m-s ", " (str pidx) ")"])
+                      (Dynamic.String.concat ["cpde_lut_prop(" m-s ", " (str pidx) "u)"]))))
 
-            ;; Domain-Blind Smooth SDF Cut-Cell Embedded-Boundary Intrinsics (`cut-vol`, `cut-sdf`, `cut-nx/ny/nz`)!
-            (= hd 'cut-vol)
-              (if (= target 'c)
-                (Dynamic.String.concat ["cpde_cut_vol(_ap_sol[" ai "], _ap_sdf[" ai "])"])
-                (Dynamic.String.concat ["cpde_wgsl_vol(" ai ")"]))
-
-            (= hd 'cut-sdf)
-              (if (= target 'c)
-                (Dynamic.String.concat ["(_ap_sdf[" ai "] * _cell_h)"])
-                (Dynamic.String.concat ["(cpde_wgsl_sdf(" ai ") * _cell_h)"]))
-
-            (= hd 'cut-nx) (cpde-emit-cut-norm ai 0 target)
-            (= hd 'cut-ny) (cpde-emit-cut-norm ai 1 target)
-            (= hd 'cut-nz) (cpde-emit-cut-norm ai 2 target)
-
-            ;; 6-DOF Moving Cut-Cell Wall Velocity Intrinsics (`wall-vx`, `wall-vy`, `wall-vz`, `wall-vn`)!
-            (= hd 'wall-vx) (cpde-emit-wall-vel-comp ai 0 target)
-            (= hd 'wall-vy) (cpde-emit-wall-vel-comp ai 1 target)
-            (= hd 'wall-vz) (cpde-emit-wall-vel-comp ai 2 target)
-            (= hd 'wall-vn)
-              (let [wx (cpde-emit-wall-vel-comp ai 0 target)
-                    wy (cpde-emit-wall-vel-comp ai 1 target)
-                    wz (cpde-emit-wall-vel-comp ai 2 target)
-                    nx (cpde-emit-cut-norm ai 0 target)
-                    ny (cpde-emit-cut-norm ai 1 target)
-                    nz (cpde-emit-cut-norm ai 2 target)]
-                (Dynamic.String.concat ["(((" wx ") * (" nx ")) + ((" wy ") * (" ny ")) + ((" wz ") * (" nz ")))"]))
-
-            (= hd 'laplacian)
-              (let [arg0 (car args)
-                    ci   (if (symbol? arg0) (cpde-index-of arg0 chans) -1)]
-                (if (> ci -1)
+              (= hd 'mat-sigma)
+                (let [t-s (cpde-emit-expr (car args) chans params locals off target)
+                      m-s (cpde-mat-read-int ai target)]
                   (if (= target 'c)
-                    (Dynamic.String.concat ["cpde_op_laplacian6_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, _sx, _sy, _sz, _inv_h2)"])
-                    (Dynamic.String.concat ["cpde_wgsl_lap6(" (str ci) "u, _sx, _sy, _sz, _inv_h2)"]))
-                  (cpde-emit-expr-laplacian arg0 chans params locals target)))
+                    (Dynamic.String.concat ["cpde_lut_sigma(mat_lut, " m-s ", " t-s ")"])
+                    (Dynamic.String.concat ["cpde_lut_sigma(" m-s ", " t-s ")"])))
 
-            (= hd 'laplacian19)
-              (let [ci (cpde-require-chan (car args) chans "laplacian19")]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_op_laplacian19_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, _sx, _sy, _sz, _inv_h2)"])
-                  (Dynamic.String.concat ["cpde_wgsl_lap19(" (str ci) "u, _sx, _sy, _sz, _inv_h2)"])))
-
-            (= hd 'biharmonic)
-              (let [ci (cpde-require-chan (car args) chans "biharmonic")]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_op_biharmonic_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, _sx, _sy, _sz, _inv_h2)"])
-                  (Dynamic.String.concat ["cpde_wgsl_biharmonic(" (str ci) "u, _sx, _sy, _sz, _inv_h2)"])))
-
-            (= hd 'grad-x) (cpde-emit-grad-axis (car args) "_ixp" "_ixm" chans params locals target)
-            (= hd 'grad-y) (cpde-emit-grad-axis (car args) "_iyp" "_iym" chans params locals target)
-            (= hd 'grad-z) (cpde-emit-grad-axis (car args) "_izp" "_izm" chans params locals target)
-
-            ;; 3D Cut-Cell Curl `(curl-x / curl-y / curl-z ax ay az)` -> Maxwell FDTD, MHD & Vorticity!
-            (= hd 'curl-x)
-              (let [ay (cadr args) az (caddr args)
-                    dazy (cpde-emit-grad-axis az "_iyp" "_iym" chans params locals target)
-                    dayz (cpde-emit-grad-axis ay "_izp" "_izm" chans params locals target)]
-                (Dynamic.String.concat ["(" dazy " - " dayz ")"]))
-
-            (= hd 'curl-y)
-              (let [ax (car args) az (caddr args)
-                    daxz (cpde-emit-grad-axis ax "_izp" "_izm" chans params locals target)
-                    dazx (cpde-emit-grad-axis az "_ixp" "_ixm" chans params locals target)]
-                (Dynamic.String.concat ["(" daxz " - " dazx ")"]))
-
-            (= hd 'curl-z)
-              (let [ax (car args) ay (cadr args)
-                    dayx (cpde-emit-grad-axis ay "_ixp" "_ixm" chans params locals target)
-                    daxy (cpde-emit-grad-axis ax "_iyp" "_iym" chans params locals target)]
-                (Dynamic.String.concat ["(" dayx " - " daxy ")"]))
-
-            ;; 3D Vector Algebra (`cross-x/y/z`, `dot3`, `len3`, `smoothstep`) -> Lorentz `J x B`, Faraday `-v x B`!
-            (= hd 'cross-x)
-              (let [ay (cpde-emit-expr (cadr args)  chans params locals ai target)
-                    az (cpde-emit-expr (caddr args) chans params locals ai target)
-                    by (cpde-emit-expr (car (cdddr (cdr args)))  chans params locals ai target)
-                    bz (cpde-emit-expr (cadr (cdddr (cdr args))) chans params locals ai target)]
-                (Dynamic.String.concat ["(((" ay ") * (" bz ")) - ((" az ") * (" by ")))"]))
-
-            (= hd 'cross-y)
-              (let [ax (cpde-emit-expr (car args)   chans params locals ai target)
-                    az (cpde-emit-expr (caddr args) chans params locals ai target)
-                    bx (cpde-emit-expr (cadddr args) chans params locals ai target)
-                    bz (cpde-emit-expr (cadr (cdddr (cdr args))) chans params locals ai target)]
-                (Dynamic.String.concat ["(((" az ") * (" bx ")) - ((" ax ") * (" bz ")))"]))
-
-            (= hd 'cross-z)
-              (let [ax (cpde-emit-expr (car args)  chans params locals ai target)
-                    ay (cpde-emit-expr (cadr args) chans params locals ai target)
-                    bx (cpde-emit-expr (cadddr args) chans params locals ai target)
-                    by (cpde-emit-expr (car (cdddr (cdr args))) chans params locals ai target)]
-                (Dynamic.String.concat ["(((" ax ") * (" by ")) - ((" ay ") * (" bx ")))"]))
-
-            (= hd 'dot3)
-              (let [ax (cpde-emit-expr (car args)   chans params locals ai target)
-                    ay (cpde-emit-expr (cadr args)  chans params locals ai target)
-                    az (cpde-emit-expr (caddr args) chans params locals ai target)
-                    bx (cpde-emit-expr (cadddr args) chans params locals ai target)
-                    by (cpde-emit-expr (car (cdddr (cdr args)))  chans params locals ai target)
-                    bz (cpde-emit-expr (cadr (cdddr (cdr args))) chans params locals ai target)]
-                (Dynamic.String.concat ["(((" ax ") * (" bx ")) + ((" ay ") * (" by ")) + ((" az ") * (" bz ")))"]))
-
-            (= hd 'len3)
-              (let [ax  (cpde-emit-expr (car args)   chans params locals ai target)
-                    ay  (cpde-emit-expr (cadr args)  chans params locals ai target)
-                    az  (cpde-emit-expr (caddr args) chans params locals ai target)
-                    sfn (if (= target 'c) "sqrtf" "sqrt")]
-                (Dynamic.String.concat [sfn "(((" ax ") * (" ax ")) + ((" ay ") * (" ay ")) + ((" az ") * (" az ")))"]))
-
-            (= hd 'smoothstep)
-              (cpde-call3 "cpde_smoothstep" "smoothstep" (car args) (cadr args) (caddr args) chans params locals ai target)
-
-            (= hd 'advect)
-              (let [ci  (cpde-require-chan (car args) chans "advect")
-                    vxs (cpde-emit-expr (cadr args)   chans params locals ai target)
-                    vys (cpde-emit-expr (caddr args)  chans params locals ai target)
-                    vzs (cpde-emit-expr (cadddr args) chans params locals ai target)]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_op_advect_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, _sx, _sy, _sz, " vxs ", " vys ", " vzs ", _inv_h)"])
-                  (Dynamic.String.concat ["cpde_wgsl_advect(" (str ci) "u, _sx, _sy, _sz, " vxs ", " vys ", " vzs ", _inv_h)"])))
-
-            (= hd 'advect2)
-              (let [ci  (cpde-require-chan (car args) chans "advect2")
-                    vxs (cpde-emit-expr (cadr args)   chans params locals ai target)
-                    vys (cpde-emit-expr (caddr args)  chans params locals ai target)
-                    vzs (cpde-emit-expr (cadddr args) chans params locals ai target)]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_op_advect2_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, _sx, _sy, _sz, " vxs ", " vys ", " vzs ", _inv_h)"])
-                  (Dynamic.String.concat ["cpde_wgsl_advect2(" (str ci) "u, _sx, _sy, _sz, " vxs ", " vys ", " vzs ", _inv_h)"])))
-
-            ;; Unconditional Wall-Safe Semi-Lagrangian Characteristic Backtrace `(backtrace q vx vy vz)` (alias `advect-sl`):
-            ;;   - When `(vx, vy, vz)` are channel names, automatically upgrades to 2-stage RK2 midpoint streamline backtrace!
-            ;;   - When `(vx, vy, vz)` are general expressions, performs wall-clipped streamline backtrace along `-(vx, vy, vz) * dt / h`!
-            (or (= hd 'backtrace) (= hd 'advect-sl))
-              (let [ci   (cpde-require-chan (car args) chans "backtrace")
-                    vx-e (cadr args)
-                    vy-e (caddr args)
-                    vz-e (cadddr args)
-                    vxi  (if (symbol? vx-e) (cpde-index-of vx-e chans) -1)
-                    vyi  (if (symbol? vy-e) (cpde-index-of vy-e chans) -1)
-                    vzi  (if (symbol? vz-e) (cpde-index-of vz-e chans) -1)
-                    vxs  (cpde-emit-expr vx-e chans params locals ai target)
-                    vys  (cpde-emit-expr vy-e chans params locals ai target)
-                    vzs  (cpde-emit-expr vz-e chans params locals ai target)
-                    rk2? (and (> vxi -1) (and (> vyi -1) (> vzi -1)))]
-                (if rk2?
+              (= hd 'mat-kappa)
+                (let [m-s (cpde-mat-read-int ai target)]
                   (if (= target 'c)
-                    (Dynamic.String.concat ["CPDE_BT_RK2(" ai ", " (str ci) ", " (str vxi) ", " (str vyi) ", " (str vzi) ", " vxs ", " vys ", " vzs ")"])
-                    (Dynamic.String.concat ["cpde_wgsl_bt_rk2(bdim, hdr_off, wall_mode, bx, by, bz, " ai ", " (str ci) "u, " (str vxi) "u, " (str vyi) "u, " (str vzi) "u, " vxs ", " vys ", " vzs ", _dt * _inv_h)"]))
+                    (Dynamic.String.concat ["cpde_lut_kappa(mat_lut, " m-s ")"])
+                    (Dynamic.String.concat ["cpde_lut_kappa(" m-s ")"])))
+
+              (= hd 'mat-tensile)
+                (let [m-s (cpde-mat-read-int ai target)]
                   (if (= target 'c)
-                    (Dynamic.String.concat ["CPDE_BT_VEL(" ai ", " (str ci) ", " vxs ", " vys ", " vzs ")"])
-                    (Dynamic.String.concat ["cpde_wgsl_bt_vel(bdim, hdr_off, wall_mode, bx, by, bz, " ai ", " (str ci) "u, " vxs ", " vys ", " vzs ", _dt * _inv_h)"]))))
+                    (Dynamic.String.concat ["cpde_lut_tensile(mat_lut, " m-s ")"])
+                    (Dynamic.String.concat ["cpde_lut_tensile(" m-s ")"])))
 
-            (= hd 'nbr)
-              (let [ci  (cpde-require-chan (car args) chans "nbr")
-                    dxs (str (cadr args))
-                    dys (str (caddr args))
-                    dzs (str (cadddr args))]
+              ;; Domain-Blind Smooth SDF Cut-Cell Embedded-Boundary Intrinsics (`cut-vol`, `cut-sdf`, `cut-area`, `cut-nx/ny/nz`)!
+              (= hd 'cut-vol)
                 (if (= target 'c)
-                  (Dynamic.String.concat ["(_ap_sol[cpde_apron_idx_d(_adim, _sx + (" dxs "), _sy + (" dys "), _sz + (" dzs "))] ? _ap_u[" (str ci) "][_ic] : _ap_u[" (str ci) "][cpde_apron_idx_d(_adim, _sx + (" dxs "), _sy + (" dys "), _sz + (" dzs "))])"])
-                  (Dynamic.String.concat ["cpde_wgsl_nbr(" (str ci) "u, i32(_sx) + (" dxs "), i32(_sy) + (" dys "), i32(_sz) + (" dzs "), _ic)"])))
+                  (Dynamic.String.concat ["cpde_cut_vol(_ap_sol[" ai "], _ap_sdf[" ai "])"])
+                  (Dynamic.String.concat ["cpde_wgsl_vol(" ai ")"]))
 
-            (= hd 'div-cut)
-              (let [fx (car args) fy (cadr args) fz (caddr args)
-                    ax (cpde-emit-central-div-axis fx "_ixp" "_ixm" chans params locals target)
-                    ay (cpde-emit-central-div-axis fy "_iyp" "_iym" chans params locals target)
-                    az (cpde-emit-central-div-axis fz "_izp" "_izm" chans params locals target)]
-                (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (_cap_inv * _inv_h))"]))
-
-            (= hd 'div-moving)
-              (let [vx (car args) vy (cadr args) vz (caddr args)
-                    ax (cpde-emit-moving-div-axis vx "_ixp" "_ixm" 0 chans params locals target)
-                    ay (cpde-emit-moving-div-axis vy "_iyp" "_iym" 1 chans params locals target)
-                    az (cpde-emit-moving-div-axis vz "_izp" "_izm" 2 chans params locals target)]
-                (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (_cap_inv * _inv_h))"]))
-
-            (= hd 'div-upwind)
-              (let [fx    (car args)
-                    fy    (cadr args)
-                    fz    (caddr args)
-                    q-sym (cadddr args)
-                    c-exp (car (cdddr (cdr args)))
-                    q-ci  (cpde-require-chan q-sym chans "div-upwind")
-                    ax    (cpde-emit-rusanov-axis fx q-ci c-exp "_ixp" "_ixm" chans params locals target)
-                    ay    (cpde-emit-rusanov-axis fy q-ci c-exp "_iyp" "_iym" chans params locals target)
-                    az    (cpde-emit-rusanov-axis fz q-ci c-exp "_izp" "_izm" chans params locals target)]
-                (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (_cap_inv * _inv_h))"]))
-
-            ;; 2nd-Order TVD Monotonized-Central (MC) MUSCL Flux Divergence `(div-muscl vx vy vz q c-extra)`!
-            (= hd 'div-muscl)
-              (let [vx-e  (car args)
-                    vy-e  (cadr args)
-                    vz-e  (caddr args)
-                    q-sym (cadddr args)
-                    c-exp (car (cdddr (cdr args)))
-                    q-ci  (cpde-require-chan q-sym chans "div-muscl")
-                    ax    (cpde-emit-muscl-axis vx-e q-ci c-exp "_ixmm" "_ixm" "_ixp" "_ixpp" chans params locals target)
-                    ay    (cpde-emit-muscl-axis vy-e q-ci c-exp "_iymm" "_iym" "_iyp" "_iypp" chans params locals target)
-                    az    (cpde-emit-muscl-axis vz-e q-ci c-exp "_izmm" "_izm" "_izp" "_izpp" chans params locals target)]
-                (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (_cap_inv * _inv_h))"]))
-
-            ;; Sharp Free-Surface Volume-of-Fluid Interface-Compression Divergence `(div-vof vx vy vz alpha c-sharp)`!
-            (= hd 'div-vof)
-              (let [vx-e  (car args)
-                    vy-e  (cadr args)
-                    vz-e  (caddr args)
-                    q-sym (cadddr args)
-                    c-exp (car (cdddr (cdr args)))
-                    q-ci  (cpde-require-chan q-sym chans "div-vof")
-                    sxm   (if (= target 'c) "(_sx - 1)" "(_sx - 1u)")
-                    sym   (if (= target 'c) "(_sy - 1)" "(_sy - 1u)")
-                    szm   (if (= target 'c) "(_sz - 1)" "(_sz - 1u)")
-                    ax    (cpde-emit-vof-axis vx-e q-ci c-exp 0 sxm   "_sy" "_sz" "_ixm" "_ixp" chans params locals target)
-                    ay    (cpde-emit-vof-axis vy-e q-ci c-exp 1 "_sx" sym   "_sz" "_iym" "_iyp" chans params locals target)
-                    az    (cpde-emit-vof-axis vz-e q-ci c-exp 2 "_sx" "_sy" szm   "_izm" "_izp" chans params locals target)]
-                (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (_cap_inv * _inv_h))"]))
-
-            (= hd 'div-cond)
-              (let [t-ci (cpde-require-chan (car args)  chans "div-cond")
-                    p-ci (cpde-require-chan (cadr args) chans "div-cond")]
+              (= hd 'cut-sdf)
                 (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_c_div_cond_lut_ex(_ap_u[" (str p-ci) "], _ap_u[" (str t-ci) "], _ap_sol, _ap_mat, _ap_sdf, mat_lut, _adim, _sx, _sy, _sz, _inv_h2, CPDE_IS_SOL_CH(" (str p-ci) "))"])
-                  (Dynamic.String.concat ["cpde_wgsl_div_cond(" (str p-ci) "u, " (str t-ci) "u, _sx, _sy, _sz, _inv_h2, cpde_is_solid_ch(" (str p-ci) "u))"])))
+                  (Dynamic.String.concat ["(_ap_sdf[" ai "] * _cell_h)"])
+                  (Dynamic.String.concat ["(cpde_wgsl_sdf(" ai ") * _cell_h)"]))
 
-            (= hd 'div-thermal)
-              (let [t-ci (cpde-require-chan (car args) chans "div-thermal")]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_c_div_thermal_lut_ex(_ap_u[" (str t-ci) "], _ap_sol, _ap_mat, _ap_sdf, mat_lut, _adim, _sx, _sy, _sz, _inv_h2, CPDE_IS_SOL_CH(" (str t-ci) "))"])
-                  (Dynamic.String.concat ["cpde_wgsl_div_thermal(" (str t-ci) "u, _sx, _sy, _sz, _inv_h2, cpde_is_solid_ch(" (str t-ci) "u))"])))
+              (= hd 'cut-area) (cpde-emit-cut-area off target)
+              (= hd 'cut-nx)   (cpde-emit-cut-norm off 0 target)
+              (= hd 'cut-ny)   (cpde-emit-cut-norm off 1 target)
+              (= hd 'cut-nz)   (cpde-emit-cut-norm off 2 target)
 
-            (= hd 'joule-heat)
-              (let [t-ci (cpde-require-chan (car args)  chans "joule-heat")
-                    p-ci (cpde-require-chan (cadr args) chans "joule-heat")]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_c_joule_heat_lut_ex(_ap_u[" (str p-ci) "], _ap_u[" (str t-ci) "], _ap_sol, _ap_mat, mat_lut, _adim, _sx, _sy, _sz, _inv_h2, (CPDE_IS_SOL_CH(" (str p-ci) ") || CPDE_IS_SOL_CH(" (str t-ci) ")))"])
-                  (Dynamic.String.concat ["cpde_wgsl_joule_heat(" (str p-ci) "u, " (str t-ci) "u, _sx, _sy, _sz, _inv_h2, (cpde_is_solid_ch(" (str p-ci) "u) || cpde_is_solid_ch(" (str t-ci) "u)))"])))
+              ;; 6-DOF Moving Cut-Cell Wall Velocity Intrinsics (`wall-vx`, `wall-vy`, `wall-vz`, `wall-vn`)!
+              (= hd 'wall-vx) (cpde-emit-wall-vel-comp off 0 target)
+              (= hd 'wall-vy) (cpde-emit-wall-vel-comp off 1 target)
+              (= hd 'wall-vz) (cpde-emit-wall-vel-comp off 2 target)
+              (= hd 'wall-vn)
+                (let [wx (cpde-emit-wall-vel-comp off 0 target)
+                      wy (cpde-emit-wall-vel-comp off 1 target)
+                      wz (cpde-emit-wall-vel-comp off 2 target)
+                      nx (cpde-emit-cut-norm off 0 target)
+                      ny (cpde-emit-cut-norm off 1 target)
+                      nz (cpde-emit-cut-norm off 2 target)]
+                  (Dynamic.String.concat ["(((" wx ") * (" nx ")) + ((" wy ") * (" ny ")) + ((" wz ") * (" nz ")))"]))
 
-            ;; Hamilton-Jacobi / Godunov Upwind Eikonal & Viscosity-Solution SDF Redistancing!
-            (= hd 'eikonal-pos)
-              (let [u-ci (cpde-require-chan (car args) chans "eikonal-pos")]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_op_eikonal_d(_ap_u[" (str u-ci) "], _ap_sol, _adim, _sx, _sy, _sz, _inv_h, 1, CPDE_IS_SOL_CH(" (str u-ci) "))"])
-                  (Dynamic.String.concat ["cpde_wgsl_eikonal(" (str u-ci) "u, _sx, _sy, _sz, _inv_h, 1, cpde_is_solid_ch(" (str u-ci) "u))"])))
+              (= hd 'laplacian)
+                (let [arg0 (car args)
+                      ci   (if (symbol? arg0) (cpde-index-of arg0 chans) -1)]
+                  (if (> ci -1)
+                    (if (= target 'c)
+                      (Dynamic.String.concat ["cpde_op_laplacian6_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, " sx-s ", " sy-s ", " sz-s ", _inv_h2)"])
+                      (Dynamic.String.concat ["cpde_wgsl_lap6(" (str ci) "u, " sx-s ", " sy-s ", " sz-s ", _inv_h2)"]))
+                    (cpde-emit-expr-laplacian arg0 off chans params locals target)))
 
-            (= hd 'eikonal-neg)
-              (let [u-ci (cpde-require-chan (car args) chans "eikonal-neg")]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_op_eikonal_d(_ap_u[" (str u-ci) "], _ap_sol, _adim, _sx, _sy, _sz, _inv_h, -1, CPDE_IS_SOL_CH(" (str u-ci) "))"])
-                  (Dynamic.String.concat ["cpde_wgsl_eikonal(" (str u-ci) "u, _sx, _sy, _sz, _inv_h, -1, cpde_is_solid_ch(" (str u-ci) "u))"])))
+              (= hd 'laplacian19)
+                (let [ci (cpde-require-chan (car args) chans "laplacian19")]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_op_laplacian19_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, " sx-s ", " sy-s ", " sz-s ", _inv_h2)"])
+                    (Dynamic.String.concat ["cpde_wgsl_lap19(" (str ci) "u, " sx-s ", " sy-s ", " sz-s ", _inv_h2)"])))
 
-            (= hd 'redist-sdf)
-              (let [d-ci  (cpde-require-chan (car args)  chans "redist-sdf")
-                    d0-ci (cpde-require-chan (cadr args) chans "redist-sdf")]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_op_redist_sdf_d(_ap_u[" (str d-ci) "], _ap_u[" (str d0-ci) "], _ap_sol, _adim, _sx, _sy, _sz, _cell_h, _inv_h, CPDE_IS_SOL_CH(" (str d-ci) "))"])
-                  (Dynamic.String.concat ["cpde_wgsl_redist_sdf(" (str d-ci) "u, " (str d0-ci) "u, _sx, _sy, _sz, _cell_h, _inv_h, cpde_is_solid_ch(" (str d-ci) "u))"])))
+              (= hd 'biharmonic)
+                (let [ci (cpde-require-chan (car args) chans "biharmonic")]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_op_biharmonic_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, " sx-s ", " sy-s ", " sz-s ", _inv_h2)"])
+                    (Dynamic.String.concat ["cpde_wgsl_biharmonic(" (str ci) "u, " sx-s ", " sy-s ", " sz-s ", _inv_h2)"])))
 
-            ;; Inhomogeneous 3D Cut-Cell Godunov Quadratic Eikonal Update `(eikonal-solve phi cost-expr)`!
-            (= hd 'eikonal-solve)
-              (let [u-ci   (cpde-require-chan (car args) chans "eikonal-solve")
-                    cost-s (cpde-emit-expr (cadr args) chans params locals ai target)]
-                (if (= target 'c)
-                  (Dynamic.String.concat ["cpde_op_eikonal_solve_d(_ap_u[" (str u-ci) "], _ap_sol, _ap_mat, mat_lut, _adim, _sx, _sy, _sz, _cell_h, " cost-s ", CPDE_IS_SOL_CH(" (str u-ci) "))"])
-                  (Dynamic.String.concat ["cpde_wgsl_eikonal_solve(" (str u-ci) "u, _sx, _sy, _sz, _cell_h, " cost-s ", cpde_is_solid_ch(" (str u-ci) "u))"])))
+              (= hd 'grad-x) (cpde-emit-grad-axis (car args) 1 0 0 off chans params locals target)
+              (= hd 'grad-y) (cpde-emit-grad-axis (car args) 0 1 0 off chans params locals target)
+              (= hd 'grad-z) (cpde-emit-grad-axis (car args) 0 0 1 off chans params locals target)
 
-            (macro-error (Dynamic.String.concat ["defpde unsupported operator: " (str hd) " in expr: " (str expr)])))))
+              ;; 3D Cut-Cell Curl `(curl-x / curl-y / curl-z ax ay az)` -> Maxwell FDTD, MHD & Vorticity!
+              (= hd 'curl-x)
+                (let [ay (cadr args) az (caddr args)
+                      dazy (cpde-emit-grad-axis az 0 1 0 off chans params locals target)
+                      dayz (cpde-emit-grad-axis ay 0 0 1 off chans params locals target)]
+                  (Dynamic.String.concat ["(" dazy " - " dayz ")"]))
 
-    (macro-error (Dynamic.String.concat ["defpde invalid expression form: " (str expr)]))))
+              (= hd 'curl-y)
+                (let [ax (car args) az (caddr args)
+                      daxz (cpde-emit-grad-axis ax 0 0 1 off chans params locals target)
+                      dazx (cpde-emit-grad-axis az 1 0 0 off chans params locals target)]
+                  (Dynamic.String.concat ["(" daxz " - " dazx ")"]))
+
+              (= hd 'curl-z)
+                (let [ax (car args) ay (cadr args)
+                      dayx (cpde-emit-grad-axis ay 1 0 0 off chans params locals target)
+                      daxy (cpde-emit-grad-axis ax 0 1 0 off chans params locals target)]
+                  (Dynamic.String.concat ["(" dayx " - " daxy ")"]))
+
+              ;; Conservative Variable-Diffusivity Elliptic Divergence `(div-var kappa-expr u-expr)`!
+              (= hd 'div-var)
+                (cpde-emit-div-var (car args) (cadr args) off chans params locals target)
+
+              ;; 3D Symmetric Strain-Rate Magnitude & Variable-Viscosity Stress Tensor Divergence!
+              (= hd 'strain-rate)
+                (cpde-emit-strain-rate (car args) (cadr args) (caddr args) off chans params locals target)
+
+              (= hd 'viscous-x)
+                (cpde-emit-viscous-comp (car args) (cadr args) (caddr args) (cadddr args)
+                                        1 0 0  0 1 0  0 0 1 off chans params locals target)
+
+              (= hd 'viscous-y)
+                (cpde-emit-viscous-comp (car args) (caddr args) (cadr args) (cadddr args)
+                                        0 1 0  1 0 0  0 0 1 off chans params locals target)
+
+              (= hd 'viscous-z)
+                (cpde-emit-viscous-comp (car args) (cadddr args) (cadr args) (caddr args)
+                                        0 0 1  1 0 0  0 1 0 off chans params locals target)
+
+              ;; 3D Vector Algebra (`cross-x/y/z`, `dot3`, `len3`, `smoothstep`) -> Lorentz `J x B`, Faraday `-v x B`!
+              (= hd 'cross-x)
+                (let [ay (cpde-emit-expr (cadr args)  chans params locals off target)
+                      az (cpde-emit-expr (caddr args) chans params locals off target)
+                      by (cpde-emit-expr (car (cdddr (cdr args)))  chans params locals off target)
+                      bz (cpde-emit-expr (cadr (cdddr (cdr args))) chans params locals off target)]
+                  (Dynamic.String.concat ["(((" ay ") * (" bz ")) - ((" az ") * (" by ")))"]))
+
+              (= hd 'cross-y)
+                (let [ax (cpde-emit-expr (car args)   chans params locals off target)
+                      az (cpde-emit-expr (caddr args) chans params locals off target)
+                      bx (cpde-emit-expr (cadddr args) chans params locals off target)
+                      bz (cpde-emit-expr (cadr (cdddr (cdr args))) chans params locals off target)]
+                  (Dynamic.String.concat ["(((" az ") * (" bx ")) - ((" ax ") * (" bz ")))"]))
+
+              (= hd 'cross-z)
+                (let [ax (cpde-emit-expr (car args)  chans params locals off target)
+                      ay (cpde-emit-expr (cadr args) chans params locals off target)
+                      bx (cpde-emit-expr (cadddr args) chans params locals off target)
+                      by (cpde-emit-expr (car (cdddr (cdr args))) chans params locals off target)]
+                  (Dynamic.String.concat ["(((" ax ") * (" by ")) - ((" ay ") * (" bx ")))"]))
+
+              (= hd 'dot3)
+                (let [ax (cpde-emit-expr (car args)   chans params locals off target)
+                      ay (cpde-emit-expr (cadr args)  chans params locals off target)
+                      az (cpde-emit-expr (caddr args) chans params locals off target)
+                      bx (cpde-emit-expr (cadddr args) chans params locals off target)
+                      by (cpde-emit-expr (car (cdddr (cdr args)))  chans params locals off target)
+                      bz (cpde-emit-expr (cadr (cdddr (cdr args))) chans params locals off target)]
+                  (Dynamic.String.concat ["(((" ax ") * (" bx ")) + ((" ay ") * (" by ")) + ((" az ") * (" bz ")))"]))
+
+              (= hd 'len3)
+                (let [ax  (cpde-emit-expr (car args)   chans params locals off target)
+                      ay  (cpde-emit-expr (cadr args)  chans params locals off target)
+                      az  (cpde-emit-expr (caddr args) chans params locals off target)
+                      sfn (if (= target 'c) "sqrtf" "sqrt")]
+                  (Dynamic.String.concat [sfn "(((" ax ") * (" ax ")) + ((" ay ") * (" ay ")) + ((" az ") * (" az ")))"]))
+
+              (= hd 'smoothstep)
+                (cpde-call3 "cpde_smoothstep" "smoothstep" (car args) (cadr args) (caddr args) chans params locals off target)
+
+              (= hd 'advect)
+                (let [ci  (cpde-require-chan (car args) chans "advect")
+                      vxs (cpde-emit-expr (cadr args)   chans params locals off target)
+                      vys (cpde-emit-expr (caddr args)  chans params locals off target)
+                      vzs (cpde-emit-expr (cadddr args) chans params locals off target)]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_op_advect_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, " sx-s ", " sy-s ", " sz-s ", " vxs ", " vys ", " vzs ", _inv_h)"])
+                    (Dynamic.String.concat ["cpde_wgsl_advect(" (str ci) "u, " sx-s ", " sy-s ", " sz-s ", " vxs ", " vys ", " vzs ", _inv_h)"])))
+
+              (= hd 'advect2)
+                (let [ci  (cpde-require-chan (car args) chans "advect2")
+                      vxs (cpde-emit-expr (cadr args)   chans params locals off target)
+                      vys (cpde-emit-expr (caddr args)  chans params locals off target)
+                      vzs (cpde-emit-expr (cadddr args) chans params locals off target)]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_op_advect2_d(_ap_u[" (str ci) "], _ap_sol, _ap_sdf, _adim, " sx-s ", " sy-s ", " sz-s ", " vxs ", " vys ", " vzs ", _inv_h)"])
+                    (Dynamic.String.concat ["cpde_wgsl_advect2(" (str ci) "u, " sx-s ", " sy-s ", " sz-s ", " vxs ", " vys ", " vzs ", _inv_h)"])))
+
+              ;; Unconditional Wall-Safe Semi-Lagrangian Characteristic Backtrace `(backtrace q vx vy vz)` (alias `advect-sl`)
+              (or (= hd 'backtrace) (= hd 'advect-sl))
+                (let [ci   (cpde-require-chan (car args) chans "backtrace")
+                      vx-e (cadr args)
+                      vy-e (caddr args)
+                      vz-e (cadddr args)
+                      vxi  (if (symbol? vx-e) (cpde-index-of vx-e chans) -1)
+                      vyi  (if (symbol? vy-e) (cpde-index-of vy-e chans) -1)
+                      vzi  (if (symbol? vz-e) (cpde-index-of vz-e chans) -1)
+                      vxs  (cpde-emit-expr vx-e chans params locals off target)
+                      vys  (cpde-emit-expr vy-e chans params locals off target)
+                      vzs  (cpde-emit-expr vz-e chans params locals off target)
+                      rk2? (and (> vxi -1) (and (> vyi -1) (> vzi -1)))]
+                  (if rk2?
+                    (if (= target 'c)
+                      (Dynamic.String.concat ["CPDE_BT_RK2(" ai ", " (str ci) ", " (str vxi) ", " (str vyi) ", " (str vzi) ", " vxs ", " vys ", " vzs ")"])
+                      (Dynamic.String.concat ["cpde_wgsl_bt_rk2(bdim, hdr_off, wall_mode, bx, by, bz, " ai ", " (str ci) "u, " (str vxi) "u, " (str vyi) "u, " (str vzi) "u, " vxs ", " vys ", " vzs ", _dt * _inv_h)"]))
+                    (if (= target 'c)
+                      (Dynamic.String.concat ["CPDE_BT_VEL(" ai ", " (str ci) ", " vxs ", " vys ", " vzs ")"])
+                      (Dynamic.String.concat ["cpde_wgsl_bt_vel(bdim, hdr_off, wall_mode, bx, by, bz, " ai ", " (str ci) "u, " vxs ", " vys ", " vzs ", _dt * _inv_h)"]))))
+
+              (= hd 'nbr)
+                (let [ci    (cpde-require-chan (car args) chans "nbr")
+                      idx   (cpde-const-int (cadr args)   "nbr")
+                      idy   (cpde-const-int (caddr args)  "nbr")
+                      idz   (cpde-const-int (cadddr args) "nbr")
+                      nb-ai (cpde-apron-at (list idx idy idz) target)]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["(_ap_sol[" nb-ai "] ? _ap_u[" (str ci) "][_ic] : _ap_u[" (str ci) "][" nb-ai "])"])
+                    (Dynamic.String.concat ["cpde_wgsl_nbr(" (str ci) "u, i32(_sx) + (" (str idx) "), i32(_sy) + (" (str idy) "), i32(_sz) + (" (str idz) "), _ic)"])))
+
+              (= hd 'div-cut)
+                (let [fx   (car args) fy (cadr args) fz (caddr args)
+                      cinv (cpde-cap-inv-at off target)
+                      ax   (cpde-emit-central-div-axis fx 1 0 0 off chans params locals target)
+                      ay   (cpde-emit-central-div-axis fy 0 1 0 off chans params locals target)
+                      az   (cpde-emit-central-div-axis fz 0 0 1 off chans params locals target)]
+                  (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (" cinv " * _inv_h))"]))
+
+              (= hd 'div-moving)
+                (let [vx   (car args) vy (cadr args) vz (caddr args)
+                      cinv (cpde-cap-inv-at off target)
+                      ax   (cpde-emit-moving-div-axis vx 1 0 0 0 off chans params locals target)
+                      ay   (cpde-emit-moving-div-axis vy 0 1 0 1 off chans params locals target)
+                      az   (cpde-emit-moving-div-axis vz 0 0 1 2 off chans params locals target)]
+                  (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (" cinv " * _inv_h))"]))
+
+              (= hd 'div-upwind)
+                (let [fx    (car args)
+                      fy    (cadr args)
+                      fz    (caddr args)
+                      q-sym (cadddr args)
+                      c-exp (car (cdddr (cdr args)))
+                      q-ci  (cpde-require-chan q-sym chans "div-upwind")
+                      cinv  (cpde-cap-inv-at off target)
+                      ax    (cpde-emit-rusanov-axis fx q-ci c-exp 1 0 0 off chans params locals target)
+                      ay    (cpde-emit-rusanov-axis fy q-ci c-exp 0 1 0 off chans params locals target)
+                      az    (cpde-emit-rusanov-axis fz q-ci c-exp 0 0 1 off chans params locals target)]
+                  (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (" cinv " * _inv_h))"]))
+
+              ;; 2nd-Order TVD Monotonized-Central (MC) MUSCL Flux Divergence `(div-muscl vx vy vz q c-extra)`!
+              (= hd 'div-muscl)
+                (let [vx-e  (car args)
+                      vy-e  (cadr args)
+                      vz-e  (caddr args)
+                      q-sym (cadddr args)
+                      c-exp (car (cdddr (cdr args)))
+                      q-ci  (cpde-require-chan q-sym chans "div-muscl")
+                      ax    (cpde-emit-muscl-axis vx-e q-ci c-exp 1 0 0 "_ixmm" "_ixm" "_ixp" "_ixpp" chans params locals target)
+                      ay    (cpde-emit-muscl-axis vy-e q-ci c-exp 0 1 0 "_iymm" "_iym" "_iyp" "_iypp" chans params locals target)
+                      az    (cpde-emit-muscl-axis vz-e q-ci c-exp 0 0 1 "_izmm" "_izm" "_izp" "_izpp" chans params locals target)]
+                  (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (_cap_inv * _inv_h))"]))
+
+              ;; Sharp Free-Surface Volume-of-Fluid Interface-Compression Divergence `(div-vof vx vy vz alpha c-sharp)`!
+              (= hd 'div-vof)
+                (let [vx-e  (car args)
+                      vy-e  (cadr args)
+                      vz-e  (caddr args)
+                      q-sym (cadddr args)
+                      c-exp (car (cdddr (cdr args)))
+                      q-ci  (cpde-require-chan q-sym chans "div-vof")
+                      sxm   (if (= target 'c) "(_sx - 1)" "(_sx - 1u)")
+                      sym   (if (= target 'c) "(_sy - 1)" "(_sy - 1u)")
+                      szm   (if (= target 'c) "(_sz - 1)" "(_sz - 1u)")
+                      ax    (cpde-emit-vof-axis vx-e q-ci c-exp 0 1 0 0 sxm   "_sy" "_sz" chans params locals target)
+                      ay    (cpde-emit-vof-axis vy-e q-ci c-exp 1 0 1 0 "_sx" sym   "_sz" chans params locals target)
+                      az    (cpde-emit-vof-axis vz-e q-ci c-exp 2 0 0 1 "_sx" "_sy" szm   chans params locals target)]
+                  (Dynamic.String.concat ["((" ax " + " ay " + " az ") * (_cap_inv * _inv_h))"]))
+
+              (= hd 'div-cond)
+                (let [t-ci (cpde-require-chan (car args)  chans "div-cond")
+                      p-ci (cpde-require-chan (cadr args) chans "div-cond")]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_c_div_cond_lut_ex(_ap_u[" (str p-ci) "], _ap_u[" (str t-ci) "], _ap_sol, _ap_mat, _ap_sdf, mat_lut, _adim, " sx-s ", " sy-s ", " sz-s ", _inv_h2, CPDE_IS_SOL_CH(" (str p-ci) "))"])
+                    (Dynamic.String.concat ["cpde_wgsl_div_cond(" (str p-ci) "u, " (str t-ci) "u, " sx-s ", " sy-s ", " sz-s ", _inv_h2, cpde_is_solid_ch(" (str p-ci) "u))"])))
+
+              (= hd 'div-thermal)
+                (let [t-ci (cpde-require-chan (car args) chans "div-thermal")]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_c_div_thermal_lut_ex(_ap_u[" (str t-ci) "], _ap_sol, _ap_mat, _ap_sdf, mat_lut, _adim, " sx-s ", " sy-s ", " sz-s ", _inv_h2, CPDE_IS_SOL_CH(" (str t-ci) "))"])
+                    (Dynamic.String.concat ["cpde_wgsl_div_thermal(" (str t-ci) "u, " sx-s ", " sy-s ", " sz-s ", _inv_h2, cpde_is_solid_ch(" (str t-ci) "u))"])))
+
+              (= hd 'joule-heat)
+                (let [t-ci (cpde-require-chan (car args)  chans "joule-heat")
+                      p-ci (cpde-require-chan (cadr args) chans "joule-heat")]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_c_joule_heat_lut_ex(_ap_u[" (str p-ci) "], _ap_u[" (str t-ci) "], _ap_sol, _ap_mat, mat_lut, _adim, " sx-s ", " sy-s ", " sz-s ", _inv_h2, (CPDE_IS_SOL_CH(" (str p-ci) ") || CPDE_IS_SOL_CH(" (str t-ci) ")))"])
+                    (Dynamic.String.concat ["cpde_wgsl_joule_heat(" (str p-ci) "u, " (str t-ci) "u, " sx-s ", " sy-s ", " sz-s ", _inv_h2, (cpde_is_solid_ch(" (str p-ci) "u) || cpde_is_solid_ch(" (str t-ci) "u)))"])))
+
+              ;; Hamilton-Jacobi / Godunov Upwind Eikonal & Viscosity-Solution SDF Redistancing!
+              (= hd 'eikonal-pos)
+                (let [u-ci (cpde-require-chan (car args) chans "eikonal-pos")]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_op_eikonal_d(_ap_u[" (str u-ci) "], _ap_sol, _adim, " sx-s ", " sy-s ", " sz-s ", _inv_h, 1, CPDE_IS_SOL_CH(" (str u-ci) "))"])
+                    (Dynamic.String.concat ["cpde_wgsl_eikonal(" (str u-ci) "u, " sx-s ", " sy-s ", " sz-s ", _inv_h, 1, cpde_is_solid_ch(" (str u-ci) "u))"])))
+
+              (= hd 'eikonal-neg)
+                (let [u-ci (cpde-require-chan (car args) chans "eikonal-neg")]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_op_eikonal_d(_ap_u[" (str u-ci) "], _ap_sol, _adim, " sx-s ", " sy-s ", " sz-s ", _inv_h, -1, CPDE_IS_SOL_CH(" (str u-ci) "))"])
+                    (Dynamic.String.concat ["cpde_wgsl_eikonal(" (str u-ci) "u, " sx-s ", " sy-s ", " sz-s ", _inv_h, -1, cpde_is_solid_ch(" (str u-ci) "u))"])))
+
+              (= hd 'redist-sdf)
+                (let [d-ci  (cpde-require-chan (car args)  chans "redist-sdf")
+                      d0-ci (cpde-require-chan (cadr args) chans "redist-sdf")]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_op_redist_sdf_d(_ap_u[" (str d-ci) "], _ap_u[" (str d0-ci) "], _ap_sol, _adim, " sx-s ", " sy-s ", " sz-s ", _cell_h, _inv_h, CPDE_IS_SOL_CH(" (str d-ci) "))"])
+                    (Dynamic.String.concat ["cpde_wgsl_redist_sdf(" (str d-ci) "u, " (str d0-ci) "u, " sx-s ", " sy-s ", " sz-s ", _cell_h, _inv_h, cpde_is_solid_ch(" (str d-ci) "u))"])))
+
+              ;; Inhomogeneous 3D Cut-Cell Godunov Quadratic Eikonal Update `(eikonal-solve phi cost-expr)`!
+              (= hd 'eikonal-solve)
+                (let [u-ci   (cpde-require-chan (car args) chans "eikonal-solve")
+                      cost-s (cpde-emit-expr (cadr args) chans params locals off target)]
+                  (if (= target 'c)
+                    (Dynamic.String.concat ["cpde_op_eikonal_solve_d(_ap_u[" (str u-ci) "], _ap_sol, _ap_mat, mat_lut, _adim, " sx-s ", " sy-s ", " sz-s ", _cell_h, " cost-s ", CPDE_IS_SOL_CH(" (str u-ci) "))"])
+                    (Dynamic.String.concat ["cpde_wgsl_eikonal_solve(" (str u-ci) "u, " sx-s ", " sy-s ", " sz-s ", _cell_h, " cost-s ", cpde_is_solid_ch(" (str u-ci) "u))"])))
+
+              (macro-error (Dynamic.String.concat ["defpde unsupported operator: " (str hd) " in expr: " (str expr)])))))
+
+      (macro-error (Dynamic.String.concat ["defpde invalid expression form: " (str expr)])))))
 
 ;; -----------------------------------------------------------------------------
 ;; 3. Statement & `let`-Binding Compiler (`dt!`, `next!`, `clamp-nonneg!`, `let`, `do`)
@@ -808,7 +1297,7 @@
       (let [v-sym  (car pairs)
             v-expr (cadr pairs)
             v-c    (cpde-sym-c v-sym)
-            rhs    (cpde-emit-expr v-expr chans params locals "_ic" target)
+            rhs    (cpde-emit-expr v-expr chans params locals '(0 0 0) target)
             line   (if (= target 'c)
                      (Dynamic.String.concat ["                    float _l_" v-c " = " rhs ";\n"])
                      (Dynamic.String.concat ["        let _l_" v-c ": f32 = " rhs ";\n"]))
@@ -822,42 +1311,43 @@
   (if (not (list? stmt))
     (macro-error (Dynamic.String.concat ["defpde statement must be a list, got: " (str stmt)]))
     (let [hd   (car stmt)
-          args (cdr stmt)]
+          args (cdr stmt)
+          zoff '(0 0 0)]
       (cond
         (= hd 'dt!)
           (let [ci  (cpde-require-chan (car args) chans "dt!")
-                rhs (cpde-emit-expr (cadr args) chans params locals "_ic" target)]
+                rhs (cpde-emit-expr (cadr args) chans params locals zoff target)]
             (if (= target 'c)
               (Dynamic.String.concat ["                    _out_" (str ci) " = _ap_u[" (str ci) "][_ic] + _dt * (" rhs ");\n"])
               (Dynamic.String.concat ["        _out_" (str ci) " = cpde_u(" (str ci) "u, _ic) + _dt * (" rhs ");\n"])))
 
         (= hd 'next!)
           (let [ci  (cpde-require-chan (car args) chans "next!")
-                rhs (cpde-emit-expr (cadr args) chans params locals "_ic" target)]
+                rhs (cpde-emit-expr (cadr args) chans params locals zoff target)]
             (if (= target 'c)
               (Dynamic.String.concat ["                    _out_" (str ci) " = (" rhs ");\n"])
               (Dynamic.String.concat ["        _out_" (str ci) " = (" rhs ");\n"])))
 
         (= hd 'relax!)
           (let [ci  (cpde-require-chan (car args) chans "relax!")
-                tgt (cpde-emit-expr (cadr args)  chans params locals "_ic" target)
-                rt  (cpde-emit-expr (caddr args) chans params locals "_ic" target)]
+                tgt (cpde-emit-expr (cadr args)  chans params locals zoff target)
+                rt  (cpde-emit-expr (caddr args) chans params locals zoff target)]
             (if (= target 'c)
               (Dynamic.String.concat ["                    { float _rt = (" tgt "); _out_" (str ci) " = _rt + (_out_" (str ci) " - _rt) * cpde_exp_decay(" rt ", _dt); }\n"])
               (Dynamic.String.concat ["        { let _rt: f32 = (" tgt "); _out_" (str ci) " = _rt + (_out_" (str ci) " - _rt) * cpde_exp_decay(" rt ", _dt); }\n"])))
 
         (= hd 'decay!)
           (let [ci (cpde-require-chan (car args) chans "decay!")
-                rt (cpde-emit-expr (cadr args) chans params locals "_ic" target)]
+                rt (cpde-emit-expr (cadr args) chans params locals zoff target)]
             (if (= target 'c)
               (Dynamic.String.concat ["                    _out_" (str ci) " = _out_" (str ci) " * cpde_exp_decay(" rt ", _dt);\n"])
               (Dynamic.String.concat ["        _out_" (str ci) " = _out_" (str ci) " * cpde_exp_decay(" rt ", _dt);\n"])))
 
         (= hd 'etd1!)
           (let [ci  (cpde-require-chan (car args) chans "etd1!")
-                frc (cpde-emit-expr (cadr args)   chans params locals "_ic" target)
-                tgt (cpde-emit-expr (caddr args)  chans params locals "_ic" target)
-                rt  (cpde-emit-expr (cadddr args) chans params locals "_ic" target)]
+                frc (cpde-emit-expr (cadr args)   chans params locals zoff target)
+                tgt (cpde-emit-expr (caddr args)  chans params locals zoff target)
+                rt  (cpde-emit-expr (cadddr args) chans params locals zoff target)]
             (if (= target 'c)
               (Dynamic.String.concat ["                    _out_" (str ci) " = cpde_etd1(_out_" (str ci) ", " frc ", " tgt ", " rt ", _dt);\n"])
               (Dynamic.String.concat ["        _out_" (str ci) " = cpde_etd1(_out_" (str ci) ", " frc ", " tgt ", " rt ", _dt);\n"])))
@@ -870,14 +1360,14 @@
 
         (= hd 'clamp-range!)
           (let [ci (cpde-require-chan (car args) chans "clamp-range!")
-                lo (cpde-emit-expr (cadr args)  chans params locals "_ic" target)
-                hi (cpde-emit-expr (caddr args) chans params locals "_ic" target)]
+                lo (cpde-emit-expr (cadr args)  chans params locals zoff target)
+                hi (cpde-emit-expr (caddr args) chans params locals zoff target)]
             (if (= target 'c)
               (Dynamic.String.concat ["                    _out_" (str ci) " = cpde_clamp(_out_" (str ci) ", " lo ", " hi ");\n"])
               (Dynamic.String.concat ["        _out_" (str ci) " = clamp(_out_" (str ci) ", " lo ", " hi ");\n"])))
 
         (= hd 'cfl-speed!)
-          (let [spd (cpde-emit-expr (car args) chans params locals "_ic" target)]
+          (let [spd (cpde-emit-expr (car args) chans params locals zoff target)]
             (if (= target 'c)
               (Dynamic.String.concat ["                    { float _cfl_v = (" spd ") * _cfl_cut; if (_cfl_v > _cell_cfl) _cell_cfl = _cfl_v; }\n"])
               (Dynamic.String.concat ["        { let _cfl_v: f32 = (" spd ") * _cfl_cut; _cell_cfl = max(_cell_cfl, _cfl_v); }\n"])))
@@ -1161,7 +1651,10 @@
       "    const float _weps       = (float)wake_eps;\n"
       "    const float _feps       = (float)fold_eps;\n"
       "    const float _rk_blend   = (float)rk_blend;\n"
-      "    (void)params; (void)mat_lut; (void)fold_pal; (void)solid_amb; (void)wall_kin; (void)n_wkin; (void)_halo; (void)_solid_mask;\n"
+      "    const float _orig_x     = (float)orig_x;\n"
+      "    const float _orig_y     = (float)orig_y;\n"
+      "    const float _orig_z     = (float)orig_z;\n"
+      "    (void)params; (void)mat_lut; (void)fold_pal; (void)solid_amb; (void)wall_kin; (void)n_wkin; (void)_halo; (void)_solid_mask; (void)_orig_x; (void)_orig_y; (void)_orig_z;\n"
       sol-def
       bt-def
       p-code
@@ -1248,6 +1741,11 @@
         wkin-off   (+ ext-off 8)
         amb-off    (+ wkin-off 80)
         pal-off    (+ amb-off n-ch)
+        orig-off   (+ pal-off (* 64 n-ch))
+        uses-coord (cpde-tree-uses-cell-coord? stmts)
+        orig-w     (if uses-coord
+                     "    let _orig_x   = cpde_cfg[CPDE_ORIG_OFF];\n    let _orig_y   = cpde_cfg[CPDE_ORIG_OFF + 1u];\n    let _orig_z   = cpde_cfg[CPDE_ORIG_OFF + 2u];\n"
+                     "")
         smem-n     (* smem-ch avox)
         p-code     (cpde-wgsl-param-unpack params 0)
         init-w     (cpde-wgsl-out-init n-ch 0)
@@ -1593,6 +2091,7 @@
       "const CPDE_WKIN_OFF: u32       = " (str wkin-off) "u;\n"
       "const CPDE_AMB_OFF: u32        = " (str amb-off) "u;\n"
       "const CPDE_PAL_OFF: u32        = " (str pal-off) "u;\n"
+      "const CPDE_ORIG_OFF: u32       = " (str orig-off) "u;\n"
       "const CPDE_SOLID_FOLD_TAG: u32 = 0x3FFF0000u;\n"
       "const CPDE_STATE_FOLD_TAG: u32 = 0x3FFE0000u;\n\n"
       "@group(0) @binding(0) var<storage, read> cpde_cfg: array<f32>;\n"
@@ -1718,6 +2217,79 @@
       "    if (gl2 <= 1.0e-8) { return 0.0; }\n"
       "    let g = select(select(gz, gy, comp == 1u), gx, comp == 0u);\n"
       "    return g / sqrt(gl2);\n"
+      "}\n\n"
+      "fn cpde_wgsl_cut_area_ai(ai: u32, inv_h: f32) -> f32 {\n"
+      "    if (smem_sol[ai] != 0u) { return 0.0; }\n"
+      "    let sx = i32(ai % CPDE_ADIM);\n"
+      "    let tp = ai / CPDE_ADIM;\n"
+      "    let sy = i32(tp % CPDE_ADIM);\n"
+      "    let sz = i32(tp / CPDE_ADIM);\n"
+      "    let ad = i32(CPDE_ADIM) - 1;\n"
+      "    let ixp = cpde_apron_idx(u32(min(sx + 1, ad)), u32(sy), u32(sz));\n"
+      "    let ixm = cpde_apron_idx(u32(max(sx - 1, 0)),  u32(sy), u32(sz));\n"
+      "    let iyp = cpde_apron_idx(u32(sx), u32(min(sy + 1, ad)), u32(sz));\n"
+      "    let iym = cpde_apron_idx(u32(sx), u32(max(sy - 1, 0)),  u32(sz));\n"
+      "    let izp = cpde_apron_idx(u32(sx), u32(sy), u32(min(sz + 1, ad)));\n"
+      "    let izm = cpde_apron_idx(u32(sx), u32(sy), u32(max(sz - 1, 0)));\n"
+      "    let dax = cpde_wgsl_aperture(ai, ixp) - cpde_wgsl_aperture(ai, ixm);\n"
+      "    let day = cpde_wgsl_aperture(ai, iyp) - cpde_wgsl_aperture(ai, iym);\n"
+      "    let daz = cpde_wgsl_aperture(ai, izp) - cpde_wgsl_aperture(ai, izm);\n"
+      "    let pinch = select(0.0, 2.0, smem_sol[ixp] != 0u && smem_sol[ixm] != 0u)\n"
+      "              + select(0.0, 2.0, smem_sol[iyp] != 0u && smem_sol[iym] != 0u)\n"
+      "              + select(0.0, 2.0, smem_sol[izp] != 0u && smem_sol[izm] != 0u);\n"
+      "    return (sqrt(dax * dax + day * day + daz * daz) + pinch) * cpde_wgsl_cap_inv(ai) * inv_h;\n"
+      "}\n\n"
+      "fn cpde_harm_pos(a: f32, b: f32) -> f32 {\n"
+      "    if (a <= 1.0e-12 || b <= 1.0e-12) { return 0.0; }\n"
+      "    return (2.0 * a * b) / (a + b);\n"
+      "}\n\n"
+      "fn cpde_op_div_var6(\n"
+      "    kc: f32, uc: f32,\n"
+      "    axp: f32, kxp: f32, uxp: f32,\n"
+      "    axm: f32, kxm: f32, uxm: f32,\n"
+      "    ayp: f32, kyp: f32, uyp: f32,\n"
+      "    aym: f32, kym: f32, uym: f32,\n"
+      "    azp: f32, kzp: f32, uzp: f32,\n"
+      "    azm: f32, kzm: f32, uzm: f32,\n"
+      "    cap_inv: f32, inv_h2: f32\n"
+      ") -> f32 {\n"
+      "    let fx = axp * cpde_harm_pos(kc, kxp) * (uxp - uc) + axm * cpde_harm_pos(kc, kxm) * (uxm - uc);\n"
+      "    let fy = ayp * cpde_harm_pos(kc, kyp) * (uyp - uc) + aym * cpde_harm_pos(kc, kym) * (uym - uc);\n"
+      "    let fz = azp * cpde_harm_pos(kc, kzp) * (uzp - uc) + azm * cpde_harm_pos(kc, kzm) * (uzm - uc);\n"
+      "    return (fx + fy + fz) * (cap_inv * inv_h2);\n"
+      "}\n\n"
+      "fn cpde_strain_mag(\n"
+      "    gxx: f32, gxy: f32, gxz: f32,\n"
+      "    gyx: f32, gyy: f32, gyz: f32,\n"
+      "    gzx: f32, gzy: f32, gzz: f32\n"
+      ") -> f32 {\n"
+      "    let sxy = gxy + gyx;\n"
+      "    let sxz = gxz + gzx;\n"
+      "    let syz = gyz + gzy;\n"
+      "    return sqrt(2.0 * (gxx * gxx + gyy * gyy + gzz * gzz) + sxy * sxy + sxz * sxz + syz * syz);\n"
+      "}\n\n"
+      "fn cpde_viscous_comp(\n"
+      "    muc: f32, uc: f32,\n"
+      "    anp: f32, munp: f32, unp: f32,\n"
+      "    anm: f32, munm: f32, unm: f32,\n"
+      "    at1p: f32, mut1p: f32, ut1p: f32, gt1c: f32, gt1p: f32,\n"
+      "    at1m: f32, mut1m: f32, ut1m: f32, gt1m: f32,\n"
+      "    at2p: f32, mut2p: f32, ut2p: f32, gt2c: f32, gt2p: f32,\n"
+      "    at2m: f32, mut2m: f32, ut2m: f32, gt2m: f32,\n"
+      "    cap_inv: f32, inv_h: f32, inv_h2: f32\n"
+      ") -> f32 {\n"
+      "    let mn_p  = anp  * cpde_harm_pos(muc, munp);\n"
+      "    let mn_m  = anm  * cpde_harm_pos(muc, munm);\n"
+      "    let mt1_p = at1p * cpde_harm_pos(muc, mut1p);\n"
+      "    let mt1_m = at1m * cpde_harm_pos(muc, mut1m);\n"
+      "    let mt2_p = at2p * cpde_harm_pos(muc, mut2p);\n"
+      "    let mt2_m = at2m * cpde_harm_pos(muc, mut2m);\n"
+      "    let fn_v = 2.0 * (mn_p * (unp - uc) + mn_m * (unm - uc)) * inv_h2;\n"
+      "    let ft1  = (mt1_p * (ut1p - uc) + mt1_m * (ut1m - uc)) * inv_h2\n"
+      "             + (mt1_p * (0.5 * (gt1c + gt1p)) - mt1_m * (0.5 * (gt1m + gt1c))) * inv_h;\n"
+      "    let ft2  = (mt2_p * (ut2p - uc) + mt2_m * (ut2m - uc)) * inv_h2\n"
+      "             + (mt2_p * (0.5 * (gt2c + gt2p)) - mt2_m * (0.5 * (gt2m + gt2c))) * inv_h;\n"
+      "    return (fn_v + ft1 + ft2) * cap_inv;\n"
       "}\n\n"
       "fn cpde_wgsl_eq_metric(fin_v: f32, ch: u32, ic: u32, ixp: u32, ixm: u32, iyp: u32, iym: u32, izp: u32, izm: u32, fold_eps: f32) -> f32 {\n"
       "    let uc = cpde_u(ch, ic);\n"
@@ -2105,6 +2677,7 @@
       "    let _feps     = cpde_cfg[CPDE_EXT_OFF];\n"
       "    let _inv_h    = 1.0 / _cell_h;\n"
       "    let _inv_h2   = _inv_h * _inv_h;\n"
+      orig-w
       p-code
       "    let bdim3   = bdim * bdim * bdim;\n"
       "    let hdr_off = bdim3;\n"
@@ -2282,6 +2855,9 @@
     '@(PdeGrid.wall-kin-count g)
     'bd 'wm '(cinterop-i32-arr-ptr &act) 'na
     'h dt-expr 'weps 'feps blend-expr
+    '@(Vector3.x (PdeGrid.origin g))
+    '@(Vector3.y (PdeGrid.origin g))
+    '@(Vector3.z (PdeGrid.origin g))
     '(cinterop-f64-arr-ptr params-arr)
     dil-expr pk-expr cfl-expr))
 
@@ -2312,15 +2888,17 @@
               c-sig      (if is-f16
                            '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
                                  (Ptr Float) (Ptr Float) (Ptr Float) Int
-                                 Int Int (Ptr Int) Int Double Double Double Double Double (Ptr Double)
+                                 Int Int (Ptr Int) Int Double Double Double Double Double
+                                 Double Double Double (Ptr Double)
                                  (Ptr Int) (Ptr Double) (Ptr Double)] ())
                            '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Byte) (Ptr Float)
                                  (Ptr Float) (Ptr Float) (Ptr Float) Int
-                                 Int Int (Ptr Int) Int Double Double Double Double Double (Ptr Double)
+                                 Int Int (Ptr Int) Int Double Double Double Double Double
+                                 Double Double Double (Ptr Double)
                                  (Ptr Int) (Ptr Double) (Ptr Double)] ()))
               c-decl     (if is-f16
-                           "void $NAME(uint32_t* dir, uint32_t* headers, uint32_t* src_h, uint32_t* dst_h, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)"
-                           "void $NAME(uint32_t* dir, uint32_t* headers, float* src_f, float* dst_f, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)")
+                           "void $NAME(uint32_t* dir, uint32_t* headers, uint32_t* src_h, uint32_t* dst_h, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double orig_x, double orig_y, double orig_z, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)"
+                           "void $NAME(uint32_t* dir, uint32_t* headers, float* src_f, float* dst_f, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double orig_x, double orig_y, double orig_z, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)")
               src-expr   (if is-f16
                            '(cinterop-u32-arr-ptr (PdeGrid.src-f16 g))
                            '(cinterop-f32-arr-ptr (PdeGrid.src-buf g)))
@@ -2532,24 +3110,71 @@
             (if (or (< ci 0) (> ci 30)) 0 (cpde-pow2 ci)))
           (macro-error (Dynamic.String.concat ["defpipeline " op-name " expected channel vector [ch0 ...], channel name, :all, or integer bitmask, got: " (str arg)])))))))
 
+(hidden cpde-pipe-solver-idx)
+(defndynamic cpde-pipe-solver-idx [sym solvers op-name]
+  (let [si (cpde-index-of sym solvers)]
+    (if (< si 0)
+      (macro-error (Dynamic.String.concat ["defpipeline " op-name " unknown solver (must be listed in :solvers [...] or :solver): " (str sym)]))
+      si)))
+
+(hidden cpde-pipe-scaled-dt)
+(defndynamic cpde-pipe-scaled-dt [dt-scale]
+  (if (= dt-scale 1.0)
+    'dt
+    (list '* dt-scale 'dt)))
+
+(hidden cpde-emit-cpu-solver-call)
+(defndynamic cpde-emit-cpu-solver-call [sol-sym fn-sym poff extra-args]
+  (if (= poff 0)
+    (cons (Symbol.prefix sol-sym fn-sym) (cons 'g (cons 'params-arr extra-args)))
+    (list 'let (array '_cpde_psl (list 'PdeGrid.slice-params 'params-arr poff (list (Symbol.prefix sol-sym 'param-count))))
+      (cons (Symbol.prefix sol-sym fn-sym) (cons 'g (cons '&_cpde_psl extra-args))))))
+
 (hidden cpde-emit-pipe-stage)
-(defndynamic cpde-emit-pipe-stage [st chans solver target]
+(defndynamic cpde-emit-pipe-stage [st chans solvers target]
   (if (not (list? st))
     (macro-error (Dynamic.String.concat ["defpipeline stage must be a list, got: " (str st)]))
-    (let [hd   (car st)
-          args (cdr st)]
+    (let [solver (car solvers)
+          hd     (car st)
+          args   (cdr st)]
       (cond
         (= hd 'step-pde!)
-          (let [sub (car args)]
+          (let [sub   (car args)
+                dt-sc (if (> (length args) 1) (cadr args) 1.0)
+                dt-e  (cpde-pipe-scaled-dt dt-sc)]
             (if (= target 'cpu)
-              (list (Symbol.prefix solver 'step-cpu!) 'g 'params-arr 'dt sub)
-              (list 'PdeGpuSession.step-resident-burst! 'ctx 'sess 'g 'params-arr 'dt sub)))
+              (list (Symbol.prefix solver 'step-cpu!) 'g 'params-arr dt-e sub)
+              (list 'PdeGpuSession.step-solver-resident-burst-ex! 'ctx 'sess 'g 0 'params-arr 0 dt-e sub)))
 
         (= hd 'step-pde-noblock!)
-          (let [sub (car args)]
+          (let [sub   (car args)
+                dt-sc (if (> (length args) 1) (cadr args) 1.0)
+                dt-e  (cpde-pipe-scaled-dt dt-sc)]
             (if (= target 'cpu)
-              (list (Symbol.prefix solver 'step-cpu!) 'g 'params-arr 'dt sub)
-              (list 'PdeGpuSession.step-resident-noblock! 'ctx 'sess 'g 'params-arr 'dt sub)))
+              (list (Symbol.prefix solver 'step-cpu!) 'g 'params-arr dt-e sub)
+              (list 'PdeGpuSession.step-solver-resident-noblock-ex! 'ctx 'sess 'g 0 'params-arr 0 dt-e sub)))
+
+        (= hd 'step-solver!)
+          (let [ssym  (car args)
+                sidx  (cpde-pipe-solver-idx ssym solvers "step-solver!")
+                sub   (cadr args)
+                dt-sc (if (> (length args) 2) (caddr args) 1.0)
+                poff  (if (> (length args) 3) (cadddr args) 0)
+                dt-e  (cpde-pipe-scaled-dt dt-sc)]
+            (if (= target 'cpu)
+              (cpde-emit-cpu-solver-call ssym 'step-cpu! poff (list dt-e sub))
+              (list 'PdeGpuSession.step-solver-resident-burst-ex! 'ctx 'sess 'g sidx 'params-arr poff dt-e sub)))
+
+        (= hd 'step-solver-noblock!)
+          (let [ssym  (car args)
+                sidx  (cpde-pipe-solver-idx ssym solvers "step-solver-noblock!")
+                sub   (cadr args)
+                dt-sc (if (> (length args) 2) (caddr args) 1.0)
+                poff  (if (> (length args) 3) (cadddr args) 0)
+                dt-e  (cpde-pipe-scaled-dt dt-sc)]
+            (if (= target 'cpu)
+              (cpde-emit-cpu-solver-call ssym 'step-cpu! poff (list dt-e sub))
+              (list 'PdeGpuSession.step-solver-resident-noblock-ex! 'ctx 'sess 'g sidx 'params-arr poff dt-e sub)))
 
         (= hd 'sync-lifecycle!)
           (if (= target 'cpu)
@@ -2561,7 +3186,17 @@
                 msub  (cadr args)]
             (if (= target 'cpu)
               (list 'ignore (list (Symbol.prefix solver 'step-cfl-cpu!) 'g 'params-arr 'dt cfl-n msub))
-              (list 'ignore (list 'PdeGpuSession.step-cfl-resident! 'ctx 'sess 'g 'params-arr 'dt cfl-n msub))))
+              (list 'ignore (list 'PdeGpuSession.step-solver-cfl-resident! 'ctx 'sess 'g 0 'params-arr 0 'dt cfl-n msub))))
+
+        (= hd 'step-solver-cfl!)
+          (let [ssym  (car args)
+                sidx  (cpde-pipe-solver-idx ssym solvers "step-solver-cfl!")
+                cfl-n (cadr args)
+                msub  (caddr args)
+                poff  (if (> (length args) 3) (cadddr args) 0)]
+            (if (= target 'cpu)
+              (list 'ignore (cpde-emit-cpu-solver-call ssym 'step-cfl-cpu! poff (list 'dt cfl-n msub)))
+              (list 'ignore (list 'PdeGpuSession.step-solver-cfl-resident! 'ctx 'sess 'g sidx 'params-arr poff 'dt cfl-n msub))))
 
         (= hd 'solve-helmholtz-mg!)
           (let [phi-i (cpde-pipe-ch (car args)   chans "solve-helmholtz-mg!")
@@ -2680,11 +3315,11 @@
         (macro-error (Dynamic.String.concat ["defpipeline unknown declarative stage: " (str hd)]))))))
 
 (hidden cpde-emit-pipe-stages)
-(defndynamic cpde-emit-pipe-stages [stages chans solver target]
+(defndynamic cpde-emit-pipe-stages [stages chans solvers target]
   (if (empty? stages)
     '()
-    (cons (cpde-emit-pipe-stage (car stages) chans solver target)
-          (cpde-emit-pipe-stages (cdr stages) chans solver target))))
+    (cons (cpde-emit-pipe-stage (car stages) chans solvers target)
+          (cpde-emit-pipe-stages (cdr stages) chans solvers target))))
 
 (hidden cpde-list-append)
 (defndynamic cpde-list-append [a b]
@@ -2728,7 +3363,9 @@
       (if (and (list? st)
                (or (= (car st) 'step-pde!)
                    (or (= (car st) 'step-pde-noblock!)
-                       (cpde-pipe-stage-is-util? st))))
+                       (or (= (car st) 'step-solver!)
+                           (or (= (car st) 'step-solver-noblock!)
+                               (cpde-pipe-stage-is-util? st))))))
         true
         (cpde-pipe-has-gpu-op? (cdr stages))))))
 
@@ -2740,22 +3377,32 @@
       false
       (let [hd (car (car stages))]
         (if (or (= hd 'step-cfl!)
-                (or (= hd 'far-field-poisson!)
-                    (= hd 'far-field-biot-savart!)))
+                (or (= hd 'step-solver-cfl!)
+                    (or (= hd 'far-field-poisson!)
+                        (= hd 'far-field-biot-savart!))))
           false
           (cpde-pipe-can-async? (cdr stages)))))))
 
 (hidden cpde-emit-async-reg-ops)
-(defndynamic cpde-emit-async-reg-ops [stages chans]
+(defndynamic cpde-emit-async-reg-ops [stages chans solvers]
   (if (empty? stages)
     '()
     (let [st   (car stages)
           hd   (car st)
           args (cdr st)
-          tail (cpde-emit-async-reg-ops (cdr stages) chans)]
+          tail (cpde-emit-async-reg-ops (cdr stages) chans solvers)]
       (cond
         (or (= hd 'step-pde!) (= hd 'step-pde-noblock!))
-          (cons (list 'PdeAsyncSession.add-op! 'asess 1 (car args) 0 0 0 0 0 0 0.0 0.0 0.0) tail)
+          (let [sub   (car args)
+                dt-sc (if (> (length args) 1) (cadr args) 1.0)]
+            (cons (list 'PdeAsyncSession.add-op! 'asess 1 sub 0 0 0 0 0 0 dt-sc 0.0 0.0) tail))
+
+        (or (= hd 'step-solver!) (= hd 'step-solver-noblock!))
+          (let [sidx  (cpde-pipe-solver-idx (car args) solvers "step-solver!")
+                sub   (cadr args)
+                dt-sc (if (> (length args) 2) (caddr args) 1.0)
+                poff  (if (> (length args) 3) (cadddr args) 0)]
+            (cons (list 'PdeAsyncSession.add-op! 'asess 1 sub sidx poff 0 0 0 0 dt-sc 0.0 0.0) tail))
 
         (= hd 'solve-helmholtz-mg!)
           (let [phi-i (cpde-pipe-ch (car args)   chans "solve-helmholtz-mg!")
@@ -2848,28 +3495,81 @@
           (cons (list 'ignore (list 'PdeGrid.recenter-ale! 'g m-i db)) tail))
         tail))))
 
+(hidden cpde-max-param-expr)
+(defndynamic cpde-max-param-expr [solvers base-expr]
+  (if (empty? solvers)
+    base-expr
+    (cpde-max-param-expr (cdr solvers)
+      (list 'max base-expr (list (Symbol.prefix (car solvers) 'param-count))))))
+
+(hidden cpde-emit-gpu-aux-chain)
+(defndynamic cpde-emit-gpu-aux-chain [aux-solvers done-expr]
+  (if (empty? aux-solvers)
+    done-expr
+    (let [sk (car aux-solvers)]
+      (list 'let (array '_aux_w (list (Symbol.prefix sk 'wgsl)))
+        (list 'match (list 'PdeGpuSession.add-solver! 'ctx '&sess '&_aux_w
+                           (list (Symbol.prefix sk 'rk-stages))
+                           (list (Symbol.prefix sk 'solid-channel-mask))
+                           (list (Symbol.prefix sk 'param-count)))
+          '(Result.Error e) '(do (PdeGpuSession.destroy! &sess) (Result.Error e))
+          '(Result.Success _) (cpde-emit-gpu-aux-chain (cdr aux-solvers) done-expr))))))
+
+(hidden cpde-emit-async-aux-chain)
+(defndynamic cpde-emit-async-aux-chain [aux-solvers done-expr]
+  (if (empty? aux-solvers)
+    done-expr
+    (let [sk (car aux-solvers)]
+      (list 'let (array '_aux_w (list (Symbol.prefix sk 'wgsl))
+                        '_aux_i (list 'PdeAsyncSession.add-solver! 'ctx 'asess 'g '&_aux_w
+                                      (list (Symbol.prefix sk 'rk-stages))
+                                      (list (Symbol.prefix sk 'solid-channel-mask))
+                                      (list (Symbol.prefix sk 'param-count))))
+        (list 'if '(< _aux_i 0)
+          '(do (PdeAsyncSession.destroy! ctx asess) (Result.Error @"PdeAsyncSession.add-solver! failed"))
+          (cpde-emit-async-aux-chain (cdr aux-solvers) done-expr))))))
+
 (hidden cpde-expand-declarative-pipeline)
 (defndynamic cpde-expand-declarative-pipeline [pipe-name spec-list stages-list]
-  (let [chans     (cpde-to-list (cpde-spec-lookup ':channels spec-list '()))
-        solver    (cpde-spec-lookup ':solver spec-list '())
-        bind-fn   (Symbol.prefix solver 'bind-grid!)
-        wgsl-fn   (Symbol.prefix solver 'wgsl)
-        f16-fn    (Symbol.prefix solver 'f16?)
-        rks-fn    (Symbol.prefix solver 'rk-stages)
-        cpu-body  (cons 'do (cons (list bind-fn 'g) (cpde-emit-pipe-stages stages-list chans solver 'cpu)))
-        cpu-defs  (list
-                    (list 'defn 'bind-grid! (array 'g) (list bind-fn 'g))
-                    (list 'defn 'step-cpu!  (array 'g 'params-arr 'dt) cpu-body)
-                    '(defn step! [g params-arr dt] (step-cpu! g params-arr dt)))]
+  (let [chans       (cpde-to-list (cpde-spec-lookup ':channels spec-list '()))
+        raw-solvers (cpde-spec-lookup ':solvers spec-list 'none)
+        raw-solver  (cpde-spec-lookup ':solver  spec-list 'none)
+        sol-list    (if (not (= raw-solvers 'none))
+                      (cpde-to-list raw-solvers)
+                      (if (not (= raw-solver 'none))
+                        (list raw-solver)
+                        '()))
+        solvers     (if (not (empty? sol-list))
+                      sol-list
+                      (macro-error "defpipeline requires :solver SolverName or :solvers [Solver0 Solver1 ...]"))
+        solver      (car solvers)
+        aux-solvers (cdr solvers)
+        bind-fn     (Symbol.prefix solver 'bind-grid!)
+        smask-fn    (Symbol.prefix solver 'solid-channel-mask)
+        pcount-fn   (Symbol.prefix solver 'param-count)
+        wgsl-fn     (Symbol.prefix solver 'wgsl)
+        f16-fn      (Symbol.prefix solver 'f16?)
+        rks-fn      (Symbol.prefix solver 'rk-stages)
+        maxp-expr   (cpde-max-param-expr solvers 'max-params)
+        cpu-body    (cons 'do (cons (list bind-fn 'g) (cpde-emit-pipe-stages stages-list chans solvers 'cpu)))
+        cpu-defs    (list
+                      (list 'defn 'bind-grid! (array 'g) (list bind-fn 'g))
+                      (list 'defn 'step-cpu!  (array 'g 'params-arr 'dt) cpu-body)
+                      '(defn step! [g params-arr dt] (step-cpu! g params-arr dt)))]
     (if (not (cpde-wgpu-enabled?))
       (cons 'defmodule (cons pipe-name cpu-defs))
-      (let [gpu-body   (cons 'do (cons (list bind-fn 'g) (cpde-emit-pipe-stages stages-list chans solver 'gpu)))
+      (let [gpu-body   (cons 'do (cons (list bind-fn 'g) (cpde-emit-pipe-stages stages-list chans solvers 'gpu)))
+            sess-init  (list 'do
+                         (list 'PdeGpuSession.set-primary-meta! '&sess (list smask-fn) (list pcount-fn))
+                         (cpde-emit-gpu-aux-chain aux-solvers '(Result.Success sess)))
             gpu-defs   (list
                          (list 'defn 'create-session (array 'ctx 'g 'max-params)
                            (list 'do
                              (list bind-fn 'g)
                              (list 'let (array 'w (list wgsl-fn))
-                               (list 'PdeGpuSession.create-rk 'ctx '&w 'g 'max-params (list f16-fn) (list rks-fn)))))
+                               (list 'match (list 'PdeGpuSession.create-rk 'ctx '&w 'g maxp-expr (list f16-fn) (list rks-fn))
+                                 '(Result.Error e) '(Result.Error e)
+                                 '(Result.Success sess) sess-init))))
                          (list 'defn 'step-resident! (array 'ctx 'sess 'g 'params-arr 'dt) gpu-body)
                          '(defn step-gpu! [ctx g params-arr dt steps]
                             (match (create-session ctx g (Array.length params-arr))
@@ -2887,35 +3587,38 @@
                             (cpde-pipe-has-gpu-op? stages-list))
             async-defs (if (not can-async?)
                          '()
-                         (let [has-util? (cpde-pipe-needs-util? stages-list)
-                               has-ale?  (cpde-pipe-has-ale? stages-list)
-                               rb-expr   (if has-ale? true 'readback-fields?)
-                               reg-ops   (cpde-emit-async-reg-ops stages-list chans)
-                               wake-ops  (cpde-emit-async-prewake-ops stages-list chans)
-                               ale-ops   (cpde-emit-async-harvest-ale stages-list chans)
-                               sub-body  (cons 'do
-                                           (cons (list bind-fn 'g)
-                                             (cpde-list-append wake-ops
-                                               (list '(PdeAsyncSession.submit-pipeline! ctx asess g params-arr dt force-all? epoch)))))
-                               harv-fn   (if (empty? ale-ops)
-                                           '(defn harvest-async! [asess g expected-epoch]
-                                              (PdeAsyncSession.harvest! asess g expected-epoch))
-                                           (list 'defn 'harvest-async! (array 'asess 'g 'expected-epoch)
-                                             (list 'let (array 'na '(PdeAsyncSession.harvest! asess g expected-epoch))
-                                               (list 'do
-                                                 (list 'when '(> na 0)
-                                                   (cons 'do ale-ops))
-                                                 'na))))]
+                         (let [has-util?  (cpde-pipe-needs-util? stages-list)
+                               has-ale?   (cpde-pipe-has-ale? stages-list)
+                               rb-expr    (if has-ale? true 'readback-fields?)
+                               reg-ops    (cpde-emit-async-reg-ops stages-list chans solvers)
+                               wake-ops   (cpde-emit-async-prewake-ops stages-list chans)
+                               ale-ops    (cpde-emit-async-harvest-ale stages-list chans)
+                               async-done (cons 'do (cpde-list-append reg-ops (list '(Result.Success asess))))
+                               async-init (list 'do
+                                            (list 'PdeAsyncSession.set-primary-meta! 'asess (list smask-fn) (list pcount-fn))
+                                            (cpde-emit-async-aux-chain aux-solvers async-done))
+                               sub-body   (cons 'do
+                                            (cons (list bind-fn 'g)
+                                              (cpde-list-append wake-ops
+                                                (list '(PdeAsyncSession.submit-pipeline! ctx asess g params-arr dt force-all? epoch)))))
+                               harv-fn    (if (empty? ale-ops)
+                                            '(defn harvest-async! [asess g expected-epoch]
+                                               (PdeAsyncSession.harvest! asess g expected-epoch))
+                                            (list 'defn 'harvest-async! (array 'asess 'g 'expected-epoch)
+                                              (list 'let (array 'na '(PdeAsyncSession.harvest! asess g expected-epoch))
+                                                (list 'do
+                                                  (list 'when '(> na 0)
+                                                    (cons 'do ale-ops))
+                                                  'na))))]
                            (list
                              (list 'defn 'create-async-session (array 'ctx 'g 'max-params 'readback-fields?)
                                (list 'do
                                  (list bind-fn 'g)
                                  (list 'let (array 'w (list wgsl-fn))
-                                   (list 'match (list 'PdeAsyncSession.create-pipeline 'ctx '&w 'g 'max-params
+                                   (list 'match (list 'PdeAsyncSession.create-pipeline 'ctx '&w 'g maxp-expr
                                                       (list f16-fn) (list rks-fn) rb-expr has-util?)
                                      '(Result.Error e) '(Result.Error e)
-                                     '(Result.Success asess)
-                                       (cons 'do (cpde-list-append reg-ops (list '(Result.Success asess))))))))
+                                     '(Result.Success asess) async-init))))
                              (list 'defn 'submit-async! (array 'ctx 'asess 'g 'params-arr 'dt 'force-all? 'epoch) sub-body)
                              harv-fn
                              '(defn async-ready? [asess] (PdeAsyncSession.ready? asess))

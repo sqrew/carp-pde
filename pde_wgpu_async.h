@@ -106,6 +106,7 @@ typedef struct CpdeAsyncSession {
     WGPUBindGroup       bg_s1_ac;    /* RK3 Stage 1 A->C */
     WGPUBindGroup       bg_s2_cb;    /* RK3 Stage 2 C->B */
     int                 queued_has_lifecycle;
+    float               orig_xyz[4];
 } CpdeAsyncSession;
 
 static const char* k_cpde_compact_gather_wgsl =
@@ -547,7 +548,7 @@ static int cpde_async_session_init(
     s->pcap            = pcap;
     s->n_ch            = n_ch;
     s->max_params      = mp;
-    s->cfg_floats      = 8u + mp + 1112u + 65u * n_ch;
+    s->cfg_floats      = 8u + mp + 1116u + 65u * n_ch;
     s->nav_words       = ndir + pcap * CPDE_NAV_SLOT_WORDS + mact;
     s->rk_stages       = (uint32_t)rks;
     s->is_f16          = is_f16 ? 1u : 0u;
@@ -765,6 +766,10 @@ static int cpde_async_session_queue_substeps(
     uint32_t n_cfg = cpde_pack_cfg(s->cfg_scratch[0], s->n_ch, (int)s->bdim, wall_mode, cell_h, dt_sub, wake_eps, na,
                                    (int)s->pcap, 0.0f, params, np_clamp, mat_lut, fold_pal, solid_amb,
                                    wall_kin, n_wkin, fold_eps, solid_ch_mask);
+    if (n_cfg + 4u <= s->cfg_floats) {
+        memcpy(s->cfg_scratch[0] + n_cfg, s->orig_xyz, 4u * sizeof(float));
+        n_cfg += 4u;
+    }
     wgpuQueueWriteBuffer(queue, s->b_cfg[0], 0ull, s->cfg_scratch[0], (uint64_t)n_cfg * 4ull);
     if (s->rk_stages == 2u) {
         memcpy(s->cfg_scratch[1], s->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
@@ -987,6 +992,7 @@ static int cpde_async_session_harvest(
 #define CPDE_MAX_UCFG        24
 #define CPDE_MAX_ACFG        12
 #define CPDE_MAX_PIPE_OPS    16
+#define CPDE_MAX_SOLVERS     8
 
 enum {
     CPDE_OP_STEP_PDE          = 1,
@@ -1137,6 +1143,36 @@ typedef struct CpdeAsyncUtil {
     int                 n_ops;
 } CpdeAsyncUtil;
 
+typedef struct CpdeAsyncAuxSolver {
+    WGPUComputePipeline p_main;
+    int                 owns_pipe;
+    uint32_t            rk_stages;
+    int                 solid_mask;
+    int                 has_solid_mask;
+    int                 n_params; /* -1 = use caller's n_params clamped to max_params; >= 0 = exact solver param_count */
+} CpdeAsyncAuxSolver;
+
+typedef struct CpdeAsyncPdeOpSlot {
+    int           ready;
+    int           bound_solver;
+    uint32_t      rk_stages;
+    uint32_t      cfg_floats;
+    float*        cfg_scratch[3];
+    WGPUBuffer    b_cfg[3];
+    WGPUBindGroup bg_ab;
+    WGPUBindGroup bg_ba;
+    WGPUBindGroup bg_rk2_ba0;
+    WGPUBindGroup bg_rk2_ab1;
+    WGPUBindGroup cbg_ac;
+    WGPUBindGroup bg_s0_ab;
+    WGPUBindGroup bg_s1_bc;
+    WGPUBindGroup bg_s2_ca;
+    WGPUBindGroup cbg_bc;
+    WGPUBindGroup bg_s0_ba;
+    WGPUBindGroup bg_s1_ac;
+    WGPUBindGroup bg_s2_cb;
+} CpdeAsyncPdeOpSlot;
+
 typedef struct CpdeCarpAsyncSess {
     WGPUComputePipeline p_main;
     WGPUComputePipeline p_copy;
@@ -1144,6 +1180,9 @@ typedef struct CpdeCarpAsyncSess {
     CpdeAsyncSession    sess;
     CpdeAsyncUtil       util;
     int                 last_has_lifecycle;
+    CpdeAsyncAuxSolver  solvers[CPDE_MAX_SOLVERS];
+    int                 n_solvers;
+    CpdeAsyncPdeOpSlot  pde_slots[CPDE_MAX_PIPE_OPS];
 } CpdeCarpAsyncSess;
 
 static void cpde_async_util_destroy(CpdeAsyncUtil* u) {
@@ -1462,8 +1501,152 @@ static void cpde_async_encode_mg_vcycles(
     }
 }
 
+static void cpde_async_pde_slot_destroy(CpdeAsyncPdeOpSlot* sl) {
+    if (!sl) return;
+    if (sl->bg_s2_cb)   wgpuBindGroupRelease(sl->bg_s2_cb);
+    if (sl->bg_s1_ac)   wgpuBindGroupRelease(sl->bg_s1_ac);
+    if (sl->bg_s0_ba)   wgpuBindGroupRelease(sl->bg_s0_ba);
+    if (sl->cbg_bc)     wgpuBindGroupRelease(sl->cbg_bc);
+    if (sl->bg_s2_ca)   wgpuBindGroupRelease(sl->bg_s2_ca);
+    if (sl->bg_s1_bc)   wgpuBindGroupRelease(sl->bg_s1_bc);
+    if (sl->bg_s0_ab)   wgpuBindGroupRelease(sl->bg_s0_ab);
+    if (sl->cbg_ac)     wgpuBindGroupRelease(sl->cbg_ac);
+    if (sl->bg_rk2_ab1) wgpuBindGroupRelease(sl->bg_rk2_ab1);
+    if (sl->bg_rk2_ba0) wgpuBindGroupRelease(sl->bg_rk2_ba0);
+    if (sl->bg_ba)      wgpuBindGroupRelease(sl->bg_ba);
+    if (sl->bg_ab)      wgpuBindGroupRelease(sl->bg_ab);
+    for (int k = 0; k < 3; k++) {
+        if (sl->b_cfg[k]) wgpuBufferRelease(sl->b_cfg[k]);
+        free(sl->cfg_scratch[k]);
+    }
+    memset(sl, 0, sizeof(*sl));
+}
+
+static int cpde_async_pde_slot_ensure(
+    WGPUContext* ctx,
+    CpdeCarpAsyncSess* cs,
+    CpdeAsyncPdeOpSlot* sl,
+    int sidx
+) {
+    if (!ctx || !ctx->device || !cs || !sl || sidx < 0 || sidx >= cs->n_solvers) return 0;
+    const CpdeAsyncAuxSolver* sv = &cs->solvers[sidx];
+    CpdeAsyncSession* s = &cs->sess;
+    uint32_t rks = sv->rk_stages;
+    uint32_t mp  = (sv->n_params >= 0) ? (uint32_t)sv->n_params : s->max_params;
+    uint32_t cfl = 8u + mp + 1116u + 65u * s->n_ch;
+    if (sl->ready && sl->bound_solver == sidx && sl->rk_stages == rks && sl->cfg_floats >= cfl) {
+        return 1;
+    }
+    cpde_async_pde_slot_destroy(sl);
+    if (rks == 3u && (!cs->p_copy || !s->b_pc)) return 0;
+
+    WGPUBufferUsage su = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
+    sl->bound_solver = sidx;
+    sl->rk_stages    = rks;
+    sl->cfg_floats   = cfl;
+    for (uint32_t k = 0u; k < rks; k++) {
+        sl->b_cfg[k]       = cpde_make_buf(ctx->device, (uint64_t)cfl * 4ull, su);
+        sl->cfg_scratch[k] = (float*)calloc((size_t)cfl, sizeof(float));
+        if (!sl->b_cfg[k] || !sl->cfg_scratch[k]) {
+            cpde_async_pde_slot_destroy(sl);
+            return 0;
+        }
+    }
+    if (rks == 1u) {
+        sl->bg_ab = cpde_bg5(ctx, sv->p_main, sl->b_cfg[0], s->b_nav, s->b_pa, s->b_pb, s->b_meta);
+        sl->bg_ba = cpde_bg5(ctx, sv->p_main, sl->b_cfg[0], s->b_nav, s->b_pb, s->b_pa, s->b_meta);
+        if (!sl->bg_ab || !sl->bg_ba) { cpde_async_pde_slot_destroy(sl); return 0; }
+    } else if (rks == 2u) {
+        sl->bg_ab      = cpde_bg5(ctx, sv->p_main, sl->b_cfg[0], s->b_nav, s->b_pa, s->b_pb, s->b_meta);
+        sl->bg_ba      = cpde_bg5(ctx, sv->p_main, sl->b_cfg[1], s->b_nav, s->b_pb, s->b_pa, s->b_meta);
+        sl->bg_rk2_ba0 = cpde_bg5(ctx, sv->p_main, sl->b_cfg[0], s->b_nav, s->b_pb, s->b_pa, s->b_meta);
+        sl->bg_rk2_ab1 = cpde_bg5(ctx, sv->p_main, sl->b_cfg[1], s->b_nav, s->b_pa, s->b_pb, s->b_meta);
+        if (!sl->bg_ab || !sl->bg_ba || !sl->bg_rk2_ba0 || !sl->bg_rk2_ab1) {
+            cpde_async_pde_slot_destroy(sl);
+            return 0;
+        }
+    } else {
+        sl->cbg_ac   = cpde_bg5(ctx, cs->p_copy, sl->b_cfg[0], s->b_nav, s->b_pa, s->b_pc, s->b_meta);
+        sl->bg_s0_ab = cpde_bg5(ctx, sv->p_main, sl->b_cfg[0], s->b_nav, s->b_pa, s->b_pb, s->b_meta);
+        sl->bg_s1_bc = cpde_bg5(ctx, sv->p_main, sl->b_cfg[1], s->b_nav, s->b_pb, s->b_pc, s->b_meta);
+        sl->bg_s2_ca = cpde_bg5(ctx, sv->p_main, sl->b_cfg[2], s->b_nav, s->b_pc, s->b_pa, s->b_meta);
+        sl->cbg_bc   = cpde_bg5(ctx, cs->p_copy, sl->b_cfg[0], s->b_nav, s->b_pb, s->b_pc, s->b_meta);
+        sl->bg_s0_ba = cpde_bg5(ctx, sv->p_main, sl->b_cfg[0], s->b_nav, s->b_pb, s->b_pa, s->b_meta);
+        sl->bg_s1_ac = cpde_bg5(ctx, sv->p_main, sl->b_cfg[1], s->b_nav, s->b_pa, s->b_pc, s->b_meta);
+        sl->bg_s2_cb = cpde_bg5(ctx, sv->p_main, sl->b_cfg[2], s->b_nav, s->b_pc, s->b_pb, s->b_meta);
+        if (!sl->cbg_ac || !sl->bg_s0_ab || !sl->bg_s1_bc || !sl->bg_s2_ca ||
+            !sl->cbg_bc || !sl->bg_s0_ba || !sl->bg_s1_ac || !sl->bg_s2_cb) {
+            cpde_async_pde_slot_destroy(sl);
+            return 0;
+        }
+    }
+    sl->ready = 1;
+    return 1;
+}
+
+static inline void cpde_async_encode_pde_slot(
+    CpdeAsyncSession* s,
+    WGPUComputePipeline p_main,
+    WGPUComputePipeline p_copy,
+    const CpdeAsyncPdeOpSlot* sl,
+    WGPUComputePassEncoder cpass,
+    uint32_t na,
+    int n_steps
+) {
+    if (!s || !sl || !sl->ready || !p_main || !cpass || n_steps <= 0 || na == 0u) return;
+    if (sl->rk_stages == 1u) {
+        wgpuComputePassEncoderSetPipeline(cpass, p_main);
+        for (int step = 0; step < n_steps; step++) {
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, (s->gpu_ping == 0) ? sl->bg_ab : sl->bg_ba, 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+            s->gpu_ping ^= 1;
+        }
+    } else if (sl->rk_stages == 2u) {
+        wgpuComputePassEncoderSetPipeline(cpass, p_main);
+        for (int step = 0; step < n_steps; step++) {
+            WGPUBindGroup bg0 = (s->gpu_ping == 0) ? sl->bg_ab : sl->bg_rk2_ba0;
+            WGPUBindGroup bg1 = (s->gpu_ping == 0) ? sl->bg_ba : sl->bg_rk2_ab1;
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, bg0, 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, bg1, 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+        }
+    } else {
+        for (int step = 0; step < n_steps; step++) {
+            wgpuComputePassEncoderSetPipeline(cpass, p_copy);
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, (s->gpu_ping == 0) ? sl->cbg_ac : sl->cbg_bc, 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+
+            wgpuComputePassEncoderSetPipeline(cpass, p_main);
+            if (s->gpu_ping == 0) {
+                wgpuComputePassEncoderSetBindGroup(cpass, 0, sl->bg_s0_ab, 0, NULL);
+                wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+                wgpuComputePassEncoderSetBindGroup(cpass, 0, sl->bg_s1_bc, 0, NULL);
+                wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+                wgpuComputePassEncoderSetBindGroup(cpass, 0, sl->bg_s2_ca, 0, NULL);
+                wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+            } else {
+                wgpuComputePassEncoderSetBindGroup(cpass, 0, sl->bg_s0_ba, 0, NULL);
+                wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+                wgpuComputePassEncoderSetBindGroup(cpass, 0, sl->bg_s1_ac, 0, NULL);
+                wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+                wgpuComputePassEncoderSetBindGroup(cpass, 0, sl->bg_s2_cb, 0, NULL);
+                wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+            }
+        }
+    }
+}
+
 static void cpde_carp_async_destroy(WGPUContext* ctx, CpdeCarpAsyncSess* cs) {
     if (!cs) return;
+    for (int i = 0; i < CPDE_MAX_PIPE_OPS; i++) {
+        cpde_async_pde_slot_destroy(&cs->pde_slots[i]);
+    }
+    for (int i = 1; i < cs->n_solvers; i++) {
+        if (cs->solvers[i].owns_pipe && cs->solvers[i].p_main) {
+            wgpuComputePipelineRelease(cs->solvers[i].p_main);
+        }
+    }
     cpde_async_util_destroy(&cs->util);
     cpde_async_session_destroy(ctx, &cs->sess);
     cpde_gather_pipeline_destroy(&cs->gather);
@@ -1519,6 +1702,13 @@ static CpdeCarpAsyncSess* cpde_carp_async_create(
         cpde_carp_async_destroy(ctx, cs);
         return NULL;
     }
+    cs->solvers[0].p_main         = cs->p_main;
+    cs->solvers[0].owns_pipe      = 0;
+    cs->solvers[0].rk_stages      = cs->sess.rk_stages;
+    cs->solvers[0].solid_mask     = 0;
+    cs->solvers[0].has_solid_mask = 0;
+    cs->solvers[0].n_params       = -1;
+    cs->n_solvers                 = 1;
     return cs;
 }
 
@@ -1576,6 +1766,57 @@ static inline void cpde_carp_async_add_op(
 
 static inline void cpde_carp_async_reset(CpdeCarpAsyncSess* cs, int new_epoch) {
     if (cs) cpde_async_session_reset(&cs->sess, new_epoch);
+}
+
+static inline void cpde_carp_async_set_origin(CpdeCarpAsyncSess* cs, double ox, double oy, double oz) {
+    if (!cs) return;
+    cs->sess.orig_xyz[0] = (float)ox;
+    cs->sess.orig_xyz[1] = (float)oy;
+    cs->sess.orig_xyz[2] = (float)oz;
+    cs->sess.orig_xyz[3] = 0.0f;
+}
+
+static inline void cpde_carp_async_set_primary_meta(CpdeCarpAsyncSess* cs, int solid_mask, int n_params) {
+    if (!cs || cs->n_solvers < 1) return;
+    cs->solvers[0].solid_mask     = solid_mask;
+    cs->solvers[0].has_solid_mask = 1;
+    cs->solvers[0].n_params       = n_params;
+}
+
+static int cpde_carp_async_add_solver(
+    WGPUContext* ctx,
+    CpdeCarpAsyncSess* cs,
+    const char* wgsl_src,
+    const char* copy_wgsl,
+    int rk_stages,
+    int solid_mask,
+    int n_params
+) {
+    if (!ctx || !ctx->device || !cs || !wgsl_src || cs->n_solvers >= CPDE_MAX_SOLVERS) return -1;
+    int rks = (rk_stages >= 3) ? 3 : ((rk_stages == 2) ? 2 : 1);
+    if (rks == 3) {
+        if (!cs->p_copy) {
+            if (!copy_wgsl || copy_wgsl[0] == '\0') return -1;
+            cs->p_copy = wgpu_create_compute_pipeline(ctx, copy_wgsl, "cs_main");
+            if (!cs->p_copy) return -1;
+            cs->sess.p_copy = cs->p_copy;
+        }
+        if (!cs->sess.b_pc) {
+            WGPUBufferUsage su = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
+            cs->sess.b_pc = cpde_make_buf(ctx->device, (uint64_t)cs->sess.field_words * 4ull, su);
+            if (!cs->sess.b_pc) return -1;
+        }
+    }
+    WGPUComputePipeline pipe = wgpu_create_compute_pipeline(ctx, wgsl_src, "cs_main");
+    if (!pipe) return -1;
+    int idx = cs->n_solvers++;
+    cs->solvers[idx].p_main         = pipe;
+    cs->solvers[idx].owns_pipe      = 1;
+    cs->solvers[idx].rk_stages      = (uint32_t)rks;
+    cs->solvers[idx].solid_mask     = solid_mask;
+    cs->solvers[idx].has_solid_mask = 1;
+    cs->solvers[idx].n_params       = n_params;
+    return idx;
 }
 
 static inline int cpde_carp_async_in_flight(const CpdeCarpAsyncSess* cs) {
@@ -1710,6 +1951,48 @@ static int cpde_carp_async_submit_pipeline(
         const CpdePipeOp* op = &u->ops[i];
         if (op->kind == CPDE_OP_STEP_PDE) {
             if (op->i0 > 0) {
+                int sidx = (op->i1 >= 0 && op->i1 < cs->n_solvers) ? op->i1 : 0;
+                CpdeAsyncPdeOpSlot* psl = &cs->pde_slots[i];
+                if (!cpde_async_pde_slot_ensure(ctx, cs, psl, sidx)) return 0;
+                const CpdeAsyncAuxSolver* sv = &cs->solvers[sidx];
+                double dt_scale = (op->d0 > 0.0) ? op->d0 : 1.0;
+                double dt_op    = dt * dt_scale;
+                int smask       = sv->has_solid_mask ? sv->solid_mask : solid_ch_mask;
+                int poff_p      = (op->i2 > 0) ? op->i2 : 0;
+                int req_np      = (sv->n_params >= 0)
+                                ? sv->n_params
+                                : ((n_params < 0) ? 0 : ((n_params > (int)s->max_params) ? (int)s->max_params : n_params));
+                double p_buf[64];
+                const double* p_ptr = NULL;
+                if (req_np > 0) {
+                    int nlim = (req_np > 64) ? 64 : req_np;
+                    for (int pk = 0; pk < nlim; pk++) {
+                        int src_i = poff_p + pk;
+                        p_buf[pk] = (params && src_i >= 0 && src_i < n_params) ? params[src_i] : 0.0;
+                    }
+                    p_ptr  = p_buf;
+                    req_np = nlim;
+                }
+                uint32_t n_cfg = cpde_pack_cfg(psl->cfg_scratch[0], s->n_ch, (int)s->bdim, wall_mode, cell_h, dt_op, wake_eps, na,
+                                               (int)s->pcap, 0.0f, p_ptr, req_np, mat_lut, fold_pal, solid_amb,
+                                               wall_kin, n_wkin, fold_eps, smask);
+                if (n_cfg + 4u <= psl->cfg_floats) {
+                    memcpy(psl->cfg_scratch[0] + n_cfg, s->orig_xyz, 4u * sizeof(float));
+                    n_cfg += 4u;
+                }
+                wgpuQueueWriteBuffer(queue, psl->b_cfg[0], 0ull, psl->cfg_scratch[0], (uint64_t)n_cfg * 4ull);
+                if (psl->rk_stages == 2u) {
+                    memcpy(psl->cfg_scratch[1], psl->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
+                    psl->cfg_scratch[1][7] = 0.5f;
+                    wgpuQueueWriteBuffer(queue, psl->b_cfg[1], 0ull, psl->cfg_scratch[1], (uint64_t)n_cfg * 4ull);
+                } else if (psl->rk_stages == 3u) {
+                    memcpy(psl->cfg_scratch[1], psl->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
+                    memcpy(psl->cfg_scratch[2], psl->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
+                    psl->cfg_scratch[1][7] = 0.25f;
+                    psl->cfg_scratch[2][7] = (float)(2.0 / 3.0);
+                    wgpuQueueWriteBuffer(queue, psl->b_cfg[1], 0ull, psl->cfg_scratch[1], (uint64_t)n_cfg * 4ull);
+                    wgpuQueueWriteBuffer(queue, psl->b_cfg[2], 0ull, psl->cfg_scratch[2], (uint64_t)n_cfg * 4ull);
+                }
                 has_pde        = 1;
                 util_after_pde = 0;
             }
@@ -1793,26 +2076,6 @@ static int cpde_carp_async_submit_pipeline(
         }
     }
 
-    if (has_pde) {
-        int np_clamp = (n_params < 0) ? 0 : ((n_params > (int)s->max_params) ? (int)s->max_params : n_params);
-        uint32_t n_cfg = cpde_pack_cfg(s->cfg_scratch[0], s->n_ch, (int)s->bdim, wall_mode, cell_h, dt, wake_eps, na,
-                                       (int)s->pcap, 0.0f, params, np_clamp, mat_lut, fold_pal, solid_amb,
-                                       wall_kin, n_wkin, fold_eps, solid_ch_mask);
-        wgpuQueueWriteBuffer(queue, s->b_cfg[0], 0ull, s->cfg_scratch[0], (uint64_t)n_cfg * 4ull);
-        if (s->rk_stages == 2u) {
-            memcpy(s->cfg_scratch[1], s->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
-            s->cfg_scratch[1][7] = 0.5f;
-            wgpuQueueWriteBuffer(queue, s->b_cfg[1], 0ull, s->cfg_scratch[1], (uint64_t)n_cfg * 4ull);
-        } else if (s->rk_stages == 3u) {
-            memcpy(s->cfg_scratch[1], s->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
-            memcpy(s->cfg_scratch[2], s->cfg_scratch[0], (size_t)n_cfg * sizeof(float));
-            s->cfg_scratch[1][7] = 0.25f;
-            s->cfg_scratch[2][7] = (float)(2.0 / 3.0);
-            wgpuQueueWriteBuffer(queue, s->b_cfg[1], 0ull, s->cfg_scratch[1], (uint64_t)n_cfg * 4ull);
-            wgpuQueueWriteBuffer(queue, s->b_cfg[2], 0ull, s->cfg_scratch[2], (uint64_t)n_cfg * 4ull);
-        }
-    }
-
     int has_life = (has_pde || has_adv);
     if (has_life && util_after_pde && u->p_mscan && u->b_mscan_uni) {
         CpdeMetaScanUni ms = {
@@ -1843,7 +2106,11 @@ static int cpde_carp_async_submit_pipeline(
         int sl  = op_slot[i];
         int asl = adv_slot[i];
         if (op->kind == CPDE_OP_STEP_PDE) {
-            cpde_async_encode_pde_steps(s, cpass, una, op->i0 > 1 ? op->i0 : 1);
+            if (op->i0 > 0) {
+                int sidx = (op->i1 >= 0 && op->i1 < cs->n_solvers) ? op->i1 : 0;
+                cpde_async_encode_pde_slot(s, cs->solvers[sidx].p_main, cs->p_copy,
+                                           &cs->pde_slots[i], cpass, una, op->i0);
+            }
         } else if (op->kind == CPDE_OP_ADVECT_SL) {
             wgpuComputePassEncoderSetPipeline(cpass, u->p_adv);
             wgpuComputePassEncoderSetBindGroup(cpass, 0, (s->gpu_ping == 0) ? u->abg_sl_ab[asl] : u->abg_sl_ba[asl], 0, NULL);

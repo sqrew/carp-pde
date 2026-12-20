@@ -25,6 +25,13 @@
   "cpde_carp_async_create")
 (register cpde-carp-async-destroy-    (Fn [(Ptr WGPUContext) (Ptr CpdeCarpAsyncSess)] ()) "cpde_carp_async_destroy")
 (register cpde-carp-async-reset-      (Fn [(Ptr CpdeCarpAsyncSess) Int] ()) "cpde_carp_async_reset")
+(register cpde-carp-async-set-origin- (Fn [(Ptr CpdeCarpAsyncSess) Double Double Double] ()) "cpde_carp_async_set_origin")
+(register cpde-carp-async-set-primary-meta-
+  (Fn [(Ptr CpdeCarpAsyncSess) Int Int] ())
+  "cpde_carp_async_set_primary_meta")
+(register cpde-carp-async-add-solver-
+  (Fn [(Ptr WGPUContext) (Ptr CpdeCarpAsyncSess) (Ptr CChar) (Ptr CChar) Int Int Int] Int)
+  "cpde_carp_async_add_solver")
 (register cpde-carp-async-in-flight-  (Fn [(Ptr CpdeCarpAsyncSess)] Int) "cpde_carp_async_in_flight")
 (register cpde-carp-async-ready-      (Fn [(Ptr CpdeCarpAsyncSess)] Int) "cpde_carp_async_ready")
 (register cpde-carp-async-max-active- (Fn [(Ptr CpdeCarpAsyncSess)] Int) "cpde_carp_async_max_active")
@@ -86,59 +93,85 @@
   n-ch        Int
 ])
 
+;; Pre-compiled auxiliary `defpde` solver entry for zero-copy multi-solver operator splitting on `PdeGpuSession`!
+(deftype PdeGpuAuxSolver [
+  pipeline    WGPUComputePipeline
+  bg-ab       WGPUBindGroup
+  bg-ba       WGPUBindGroup
+  bg-bc       WGPUBindGroup
+  bg-ca       WGPUBindGroup
+  bg-ac       WGPUBindGroup
+  bg-cb       WGPUBindGroup
+  cbg-ac      WGPUBindGroup
+  cbg-bc      WGPUBindGroup
+  rk-stages   Int
+  solid-mask  Int
+  param-count Int
+])
+
 ;; Persistent VRAM-resident ping-pong (+ optional `SSP-RK3` stage-0, 2-level Galerkin Multigrid & Clamped MacCormack) compute session!
 (deftype PdeGpuSession [
-  pipeline     WGPUComputePipeline
-  b-cfg        WGPUBuffer
-  b-nav        WGPUBuffer
-  b-ping-a     WGPUBuffer
-  b-ping-b     WGPUBuffer
-  b-ping-c     WGPUBuffer
-  b-meta       WGPUBuffer
-  bg-ab        WGPUBindGroup
-  bg-ba        WGPUBindGroup
-  bg-bc        WGPUBindGroup
-  bg-ca        WGPUBindGroup
-  bg-ac        WGPUBindGroup
-  bg-cb        WGPUBindGroup
-  pipe-copy    WGPUComputePipeline
-  cbg-ac       WGPUBindGroup
-  cbg-bc       WGPUBindGroup
-  pipe-ellip   WGPUComputePipeline
-  ebg-ab       WGPUBindGroup
-  ebg-ba       WGPUBindGroup
-  pipe-cdiv    WGPUComputePipeline
-  dbg-ab       WGPUBindGroup
-  dbg-ba       WGPUBindGroup
-  pipe-cproj   WGPUComputePipeline
-  pbg-ab       WGPUBindGroup
-  pbg-ba       WGPUBindGroup
-  pipe-mg-res  WGPUComputePipeline
-  rbg-ab       WGPUBindGroup
-  rbg-ba       WGPUBindGroup
-  pipe-mg-crs  WGPUComputePipeline
-  crs-bg       WGPUBindGroup
-  pipe-mg-pro  WGPUComputePipeline
-  prbg-ab      WGPUBindGroup
-  prbg-ba      WGPUBindGroup
-  pipe-adv     WGPUComputePipeline
-  abg-sl-ab    WGPUBindGroup
-  abg-sl-ba    WGPUBindGroup
-  b-mc-hat     WGPUBuffer
-  abg-mc1-ac   WGPUBindGroup
-  abg-mc1-bc   WGPUBindGroup
-  abg-mc2-acb  WGPUBindGroup
-  abg-mc2-bca  WGPUBindGroup
-  mc-c-ready   Bool
-  owns-mc-hat  Bool
-  owns-pipes   Bool
-  is-f16       Bool
-  is-rk2       Bool
-  rk-stages    Int
-  gpu-ping     Int
-  slot-stride  Int
-  field-words  Int
-  zero-slot    (Array Float)
+  pipeline           WGPUComputePipeline
+  b-cfg              WGPUBuffer
+  b-nav              WGPUBuffer
+  b-ping-a           WGPUBuffer
+  b-ping-b           WGPUBuffer
+  b-ping-c           WGPUBuffer
+  b-meta             WGPUBuffer
+  bg-ab              WGPUBindGroup
+  bg-ba              WGPUBindGroup
+  bg-bc              WGPUBindGroup
+  bg-ca              WGPUBindGroup
+  bg-ac              WGPUBindGroup
+  bg-cb              WGPUBindGroup
+  pipe-copy          WGPUComputePipeline
+  cbg-ac             WGPUBindGroup
+  cbg-bc             WGPUBindGroup
+  pipe-ellip         WGPUComputePipeline
+  ebg-ab             WGPUBindGroup
+  ebg-ba             WGPUBindGroup
+  pipe-cdiv          WGPUComputePipeline
+  dbg-ab             WGPUBindGroup
+  dbg-ba             WGPUBindGroup
+  pipe-cproj         WGPUComputePipeline
+  pbg-ab             WGPUBindGroup
+  pbg-ba             WGPUBindGroup
+  pipe-mg-res        WGPUComputePipeline
+  rbg-ab             WGPUBindGroup
+  rbg-ba             WGPUBindGroup
+  pipe-mg-crs        WGPUComputePipeline
+  crs-bg             WGPUBindGroup
+  pipe-mg-pro        WGPUComputePipeline
+  prbg-ab            WGPUBindGroup
+  prbg-ba            WGPUBindGroup
+  pipe-adv           WGPUComputePipeline
+  abg-sl-ab          WGPUBindGroup
+  abg-sl-ba          WGPUBindGroup
+  b-mc-hat           WGPUBuffer
+  abg-mc1-ac         WGPUBindGroup
+  abg-mc1-bc         WGPUBindGroup
+  abg-mc2-acb        WGPUBindGroup
+  abg-mc2-bca        WGPUBindGroup
+  mc-c-ready         Bool
+  owns-mc-hat        Bool
+  owns-pipes         Bool
+  is-f16             Bool
+  is-rk2             Bool
+  rk-stages          Int
+  gpu-ping           Int
+  slot-stride        Int
+  field-words        Int
+  zero-slot          (Array Float)
+  aux-solvers        (Array PdeGpuAuxSolver)
+  primary-solid-mask Int
+  has-primary-mask   Bool
+  primary-params     Int
+  has-red-pipes      Bool
+  pipe-red-brick     WGPUComputePipeline
+  pipe-red-final     WGPUComputePipeline
+  red-bg-a           WGPUBindGroup
+  red-bg-b           WGPUBindGroup
+  red-fbg            WGPUBindGroup
 ])
 
 (deftemplate cpde-nested-inscribed-box-c
@@ -146,20 +179,42 @@
   "int $NAME(int bdc, double oxc, double oyc, double ozc, double hc, int bdf, double oxf, double oyf, double ozf, double hf, int col, int* out6)"
   "$DECL { return cpde_nested_inscribed_coarse_box(bdc, oxc, oyc, ozc, hc, bdf, oxf, oyf, ozf, hf, col, &out6[0], &out6[1], &out6[2], &out6[3], &out6[4], &out6[5]) ? 1 : 0; }")
 
+(deftemplate cpde-nested-prepare-reflux-du-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Byte)
+       Int Int Int Int
+       Double Double Double Double
+       Int Double Double Double Double
+       Int Int
+       (Ptr Double) (Ptr Double) Int
+       (Ptr Float)] Int)
+  "int $NAME(uint32_t* dirc, uint32_t* hdrc, uint8_t* spc,
+             int bdc, int pcapc, int nch, int wmc,
+             double oxc, double oyc, double ozc, double hc,
+             int bdf, double oxf, double oyf, double ozf, double hf,
+             int col, int rmask,
+             double* dphi, double* rdf, int rcap,
+             float* odu)"
+  "$DECL { return cpde_nested_prepare_reflux_du_c(dirc, hdrc, spc, bdc, pcapc, nch, wmc, oxc, oyc, ozc, hc, bdf, oxf, oyf, ozf, hf, col, rmask, dphi, rdf, rcap, odu); }")
+
 ;; Persistent VRAM-to-VRAM 2-Way Telescoping / Nested `PdeGpuSession` Coupler (`0` PCIe field readbacks!)
 (deftype PdeGpuNestedCoupler [
-  pipe-prolong WGPUComputePipeline
-  pipe-restr   WGPUComputePipeline
-  b-ncfg       WGPUBuffer
-  pbg-aa       WGPUBindGroup
-  pbg-ab       WGPUBindGroup
-  pbg-ba       WGPUBindGroup
-  pbg-bb       WGPUBindGroup
-  rbg-aa       WGPUBindGroup
-  rbg-ab       WGPUBindGroup
-  rbg-ba       WGPUBindGroup
-  rbg-bb       WGPUBindGroup
-  is-f16       Bool
+  pipe-prolong     WGPUComputePipeline
+  pipe-restr       WGPUComputePipeline
+  b-ncfg           WGPUBuffer
+  pbg-aa           WGPUBindGroup
+  pbg-ab           WGPUBindGroup
+  pbg-ba           WGPUBindGroup
+  pbg-bb           WGPUBindGroup
+  rbg-aa           WGPUBindGroup
+  rbg-ab           WGPUBindGroup
+  rbg-ba           WGPUBindGroup
+  rbg-bb           WGPUBindGroup
+  is-f16           Bool
+  has-seam-pipes   Bool
+  pipe-seam-probe  WGPUComputePipeline
+  pipe-seam-reflux WGPUComputePipeline
+  b-seam           WGPUBuffer
+  seam-cap-words   Int
 ])
 
 (defmodule PdeWGPU
@@ -236,7 +291,9 @@
           eoff (+ loff 1024)
           woff (+ eoff 8)
           aoff (+ woff 80)
-          poff (+ aoff nch)]
+          poff (+ aoff nch)
+          ooff (+ poff npal)
+          orig (PdeGrid.origin g)]
       (do
         (for [m 0 1024]
           (Array.aset! cfg (+ loff m) @(Array.unsafe-nth lut m)))
@@ -254,14 +311,19 @@
         (for [c 0 nch]
           (Array.aset! cfg (+ aoff c) @(Array.unsafe-nth samb c)))
         (for [p 0 npal]
-          (Array.aset! cfg (+ poff p) @(Array.unsafe-nth fpal p))))))
+          (Array.aset! cfg (+ poff p) @(Array.unsafe-nth fpal p)))
+        (when (>= (Array.length cfg) (+ ooff 3))
+          (do
+            (Array.aset! cfg (+ ooff 0) (cinterop-d2f @(Vector3.x orig)))
+            (Array.aset! cfg (+ ooff 1) (cinterop-d2f @(Vector3.y orig)))
+            (Array.aset! cfg (+ ooff 2) (cinterop-d2f @(Vector3.z orig))))))))
 
-  ;; Packs `[header8, params[0..np), mat_lut[0..1024), ext8, wall_kin[0..80), solid_amb[0..n_ch), fold_pal[0..64*n_ch)]` into `cpde_cfg`!
+  ;; Packs `[header8, params[0..np), mat_lut[0..1024), ext8, wall_kin[0..80), solid_amb[0..n_ch), fold_pal[0..64*n_ch), origin[4]]` into `cpde_cfg`!
   (defn pack-cfg-floats-rk [g params-arr dt na rk-blend]
     (let [nch  @(PdeGrid.n-ch g)
           np   (Array.length params-arr)
           loff (+ 8 np)
-          ncfg (+ loff (+ 1112 (* 65 nch)))
+          ncfg (+ loff (+ 1116 (* 65 nch)))
           cfg  (Array.replicate ncfg &0.0f)]
       (do
         (Array.aset! &cfg 0 (cinterop-d2f (Double.from-int (PdeGrid.bdim g))))
@@ -1801,6 +1863,443 @@
 
   (defn nested-restrict-wgsl []
     (nested-restrict-wgsl-ex false))
+
+  ;; 11. VRAM-Resident `@workgroup_size(4, 4, 4)` Per-Brick Parallel Observable Reduction (`:f32` & `:storage :f16`)!
+  ;;     4-binding layout: `[cpde_cfg, cpde_nav, cpde_src, cpde_meta]` -> writes `[vol_sum, l1_vol, l2_vol, min_v, max_v, has_cell]`
+  ;;     for each unfolded brick `wid.x < n_unf` into `cpde_meta[6u + wid.x * 6u + 0..5]`.
+  (defn reduce-brick-wgsl-ex [is-f16?]
+    (let [buf-ty (if is-f16? @"array<u32>" @"array<f32>")
+          rd-fn  (if is-f16?
+                   @"fn cpde_red_read(pid: u32, n_ch: u32, ch: u32, bit: u32) -> f32 {\n    let npairs = (n_ch + 1u) >> 1u; let pr = ch >> 1u;\n    let up = unpack2x16float(cpde_src[(pid * npairs + pr) * 64u + bit]);\n    return select(up.x, up.y, (ch & 1u) != 0u);\n}\n\n"
+                   @"fn cpde_red_read(pid: u32, n_ch: u32, ch: u32, bit: u32) -> f32 {\n    return cpde_src[(pid * n_ch + ch) * 64u + bit];\n}\n\n")]
+      (String.concat &[
+        (BlasWGSL.common-bitmask-wgsl)
+        @"@group(0) @binding(0) var<storage, read> cpde_cfg: array<f32>;\n"
+        @"@group(0) @binding(1) var<storage, read> cpde_nav: array<u32>;\n"
+        @"@group(0) @binding(2) var<storage, read> cpde_src: " buf-ty @";\n"
+        @"@group(0) @binding(3) var<storage, read_write> cpde_meta: array<f32>;\n\n"
+        rd-fn
+        @"var<workgroup> sm_vol: array<f32, 64>;\n"
+        @"var<workgroup> sm_l1:  array<f32, 64>;\n"
+        @"var<workgroup> sm_l2:  array<f32, 64>;\n"
+        @"var<workgroup> sm_min: array<f32, 64>;\n"
+        @"var<workgroup> sm_max: array<f32, 64>;\n"
+        @"var<workgroup> sm_has: array<u32, 64>;\n\n"
+        @"@compute @workgroup_size(4, 4, 4)\n"
+        @"fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
+        @"    let bdim     = u32(cpde_cfg[0] + 0.5);\n"
+        @"    let n_unf    = u32(cpde_cfg[1] + 0.5);\n"
+        @"    let pool_cap = u32(cpde_cfg[2] + 0.5);\n"
+        @"    let n_ch     = u32(cpde_cfg[3] + 0.5);\n"
+        @"    let ch       = u32(cpde_cfg[4] + 0.5);\n"
+        @"    let is_sch   = cpde_cfg[5] > 0.5;\n"
+        @"    let hdr_off  = bdim * bdim * bdim;\n"
+        @"    let sdf_off  = hdr_off + pool_cap * 24u;\n"
+        @"    let act_off  = hdr_off + pool_cap * 40u;\n"
+        @"    let tid      = (lid.z << 4u) | (lid.y << 2u) | lid.x;\n"
+        @"    var v_vol: f32 = 0.0;\n"
+        @"    var v_l1:  f32 = 0.0;\n"
+        @"    var v_l2:  f32 = 0.0;\n"
+        @"    var v_min: f32 = 0.0;\n"
+        @"    var v_max: f32 = 0.0;\n"
+        @"    var v_has: u32 = 0u;\n"
+        @"    if (wid.x < n_unf) {\n"
+        @"        let bi = cpde_nav[act_off + wid.x];\n"
+        @"        let sl = cpde_nav[bi];\n"
+        @"        if (sl != 0u && (sl & CBLAS_FOLD_BIT) == 0u) {\n"
+        @"            let pid    = sl & CBLAS_PAYLOAD30;\n"
+        @"            let sw     = cpde_nav[hdr_off + pid * 8u + 2u + (tid >> 5u)];\n"
+        @"            let is_sol = ((sw >> (tid & 31u)) & 1u) != 0u;\n"
+        @"            if (is_sch || !is_sol) {\n"
+        @"                var beta: f32 = 1.0;\n"
+        @"                if (!is_sch) {\n"
+        @"                    let sqw = cpde_nav[sdf_off + pid * 16u + (tid >> 2u)];\n"
+        @"                    let sq  = (sqw >> ((tid & 3u) * 8u)) & 0xFFu;\n"
+        @"                    let dv  = select(f32(i32(sq) - 128) * (1.0 / 64.0), 1.0, sq == 0u);\n"
+        @"                    beta    = clamp(0.5 + dv, 0.15, 1.0);\n"
+        @"                }\n"
+        @"                let uv = cpde_red_read(pid, n_ch, ch, tid);\n"
+        @"                v_vol  = beta * uv;\n"
+        @"                v_l1   = beta * abs(uv);\n"
+        @"                v_l2   = beta * (uv * uv);\n"
+        @"                v_min  = uv;\n"
+        @"                v_max  = uv;\n"
+        @"                v_has  = 1u;\n"
+        @"            }\n"
+        @"        }\n"
+        @"    }\n"
+        @"    sm_vol[tid] = v_vol; sm_l1[tid] = v_l1; sm_l2[tid] = v_l2;\n"
+        @"    sm_min[tid] = v_min; sm_max[tid] = v_max; sm_has[tid] = v_has;\n"
+        @"    workgroupBarrier();\n"
+        @"    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {\n"
+        @"        if (tid < st) {\n"
+        @"            let j = tid + st;\n"
+        @"            sm_vol[tid] = sm_vol[tid] + sm_vol[j];\n"
+        @"            sm_l1[tid]  = sm_l1[tid]  + sm_l1[j];\n"
+        @"            sm_l2[tid]  = sm_l2[tid]  + sm_l2[j];\n"
+        @"            if (sm_has[j] != 0u) {\n"
+        @"                if (sm_has[tid] != 0u) {\n"
+        @"                    sm_min[tid] = min(sm_min[tid], sm_min[j]);\n"
+        @"                    sm_max[tid] = max(sm_max[tid], sm_max[j]);\n"
+        @"                } else {\n"
+        @"                    sm_min[tid] = sm_min[j];\n"
+        @"                    sm_max[tid] = sm_max[j];\n"
+        @"                    sm_has[tid] = 1u;\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n"
+        @"        workgroupBarrier();\n"
+        @"    }\n"
+        @"    if (tid == 0u && wid.x < n_unf) {\n"
+        @"        let mbase = 6u + wid.x * 6u;\n"
+        @"        cpde_meta[mbase + 0u] = sm_vol[0];\n"
+        @"        cpde_meta[mbase + 1u] = sm_l1[0];\n"
+        @"        cpde_meta[mbase + 2u] = sm_l2[0];\n"
+        @"        cpde_meta[mbase + 3u] = sm_min[0];\n"
+        @"        cpde_meta[mbase + 4u] = sm_max[0];\n"
+        @"        cpde_meta[mbase + 5u] = select(0.0, 1.0, sm_has[0] != 0u);\n"
+        @"    }\n"
+        @"}\n"
+      ])))
+
+  ;; 12. Single-Workgroup (`@workgroup_size(64)`) Final Reduction Shader (`cpde_meta[6 .. 6 + 6*n_unf)` -> `cpde_meta[0..5]`, `24` bytes!)
+  (defn reduce-final-wgsl []
+    (String.concat &[
+      @"@group(0) @binding(0) var<storage, read> cpde_cfg: array<f32>;\n"
+      @"@group(0) @binding(1) var<storage, read_write> cpde_meta: array<f32>;\n\n"
+      @"var<workgroup> sm_vol: array<f32, 64>;\n"
+      @"var<workgroup> sm_l1:  array<f32, 64>;\n"
+      @"var<workgroup> sm_l2:  array<f32, 64>;\n"
+      @"var<workgroup> sm_min: array<f32, 64>;\n"
+      @"var<workgroup> sm_max: array<f32, 64>;\n"
+      @"var<workgroup> sm_has: array<u32, 64>;\n\n"
+      @"@compute @workgroup_size(64)\n"
+      @"fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {\n"
+      @"    let n_unf = u32(cpde_cfg[1] + 0.5);\n"
+      @"    let tid   = lid.x;\n"
+      @"    var v_vol: f32 = 0.0;\n"
+      @"    var v_l1:  f32 = 0.0;\n"
+      @"    var v_l2:  f32 = 0.0;\n"
+      @"    var v_min: f32 = 0.0;\n"
+      @"    var v_max: f32 = 0.0;\n"
+      @"    var v_has: u32 = 0u;\n"
+      @"    for (var k: u32 = tid; k < n_unf; k = k + 64u) {\n"
+      @"        let mbase = 6u + k * 6u;\n"
+      @"        v_vol = v_vol + cpde_meta[mbase + 0u];\n"
+      @"        v_l1  = v_l1  + cpde_meta[mbase + 1u];\n"
+      @"        v_l2  = v_l2  + cpde_meta[mbase + 2u];\n"
+      @"        if (cpde_meta[mbase + 5u] > 0.5) {\n"
+      @"            let bmin = cpde_meta[mbase + 3u];\n"
+      @"            let bmax = cpde_meta[mbase + 4u];\n"
+      @"            if (v_has != 0u) {\n"
+      @"                v_min = min(v_min, bmin);\n"
+      @"                v_max = max(v_max, bmax);\n"
+      @"            } else {\n"
+      @"                v_min = bmin;\n"
+      @"                v_max = bmax;\n"
+      @"                v_has = 1u;\n"
+      @"            }\n"
+      @"        }\n"
+      @"    }\n"
+      @"    sm_vol[tid] = v_vol; sm_l1[tid] = v_l1; sm_l2[tid] = v_l2;\n"
+      @"    sm_min[tid] = v_min; sm_max[tid] = v_max; sm_has[tid] = v_has;\n"
+      @"    workgroupBarrier();\n"
+      @"    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {\n"
+      @"        if (tid < st) {\n"
+      @"            let j = tid + st;\n"
+      @"            sm_vol[tid] = sm_vol[tid] + sm_vol[j];\n"
+      @"            sm_l1[tid]  = sm_l1[tid]  + sm_l1[j];\n"
+      @"            sm_l2[tid]  = sm_l2[tid]  + sm_l2[j];\n"
+      @"            if (sm_has[j] != 0u) {\n"
+      @"                if (sm_has[tid] != 0u) {\n"
+      @"                    sm_min[tid] = min(sm_min[tid], sm_min[j]);\n"
+      @"                    sm_max[tid] = max(sm_max[tid], sm_max[j]);\n"
+      @"                } else {\n"
+      @"                    sm_min[tid] = sm_min[j];\n"
+      @"                    sm_max[tid] = sm_max[j];\n"
+      @"                    sm_has[tid] = 1u;\n"
+      @"                }\n"
+      @"            }\n"
+      @"        }\n"
+      @"        workgroupBarrier();\n"
+      @"    }\n"
+      @"    if (tid == 0u) {\n"
+      @"        cpde_meta[0] = sm_vol[0];\n"
+      @"        cpde_meta[1] = sm_l1[0];\n"
+      @"        cpde_meta[2] = sm_l2[0];\n"
+      @"        cpde_meta[3] = sm_min[0];\n"
+      @"        cpde_meta[4] = sm_max[0];\n"
+      @"        cpde_meta[5] = select(0.0, 1.0, sm_has[0] != 0u);\n"
+      @"    }\n"
+      @"}\n"
+    ]))
+
+  ;; 13. Race-Free Disjoint-Partition VRAM Nested Seam Ring & Coarse Core Mass Probe (`:f32` & `:storage :f16`)!
+  ;;     6-binding layout: `[ncfg, nav_c, src_c, nav_f, src_f, seam_out]`
+  ;;     - `mode == 0`: coarse core `[cx0..cx1) x [cy0..cy1) x [cz0..cz1)` mass `h_c^3 * beta_c * u_c` per cell & channel.
+  ;;     - `mode == 1`: fine exterior collar `V_{f \ Omega_seam} * beta_f * u_f` binned into coarse ring cells `[cx0-1..cx1]`.
+  (defn nested-ring-probe-wgsl-ex [is-f16?]
+    (let [buf-ty (if is-f16? @"array<u32>" @"array<f32>")
+          io-fns (if is-f16?
+                   (String.concat &[
+                     @"fn cpde_nsp_read_c(pid: u32, n_ch_c: u32, ch: u32, bit: u32) -> f32 {\n"
+                     @"    let npairs = (n_ch_c + 1u) >> 1u; let pr = ch >> 1u;\n"
+                     @"    let up = unpack2x16float(src_c[(pid * npairs + pr) * 64u + bit]);\n"
+                     @"    return select(up.x, up.y, (ch & 1u) != 0u);\n}\n"
+                     @"fn cpde_nsp_read_f(pid: u32, n_ch_f: u32, ch: u32, bit: u32) -> f32 {\n"
+                     @"    let npairs = (n_ch_f + 1u) >> 1u; let pr = ch >> 1u;\n"
+                     @"    let up = unpack2x16float(src_f[(pid * npairs + pr) * 64u + bit]);\n"
+                     @"    return select(up.x, up.y, (ch & 1u) != 0u);\n}\n\n"])
+                   (String.concat &[
+                     @"fn cpde_nsp_read_c(pid: u32, n_ch_c: u32, ch: u32, bit: u32) -> f32 {\n"
+                     @"    return src_c[(pid * n_ch_c + ch) * 64u + bit];\n}\n"
+                     @"fn cpde_nsp_read_f(pid: u32, n_ch_f: u32, ch: u32, bit: u32) -> f32 {\n"
+                     @"    return src_f[(pid * n_ch_f + ch) * 64u + bit];\n}\n\n"]))]
+      (String.concat &[
+        (BlasWGSL.common-bitmask-wgsl)
+        @"const CPDE_SOLID_FOLD_TAG: u32 = 0x3FFF0000u;\nconst CPDE_STATE_FOLD_TAG: u32 = 0x3FFE0000u;\n\n"
+        @"@group(0) @binding(0) var<storage, read> ncfg: array<f32>;\n"
+        @"@group(0) @binding(1) var<storage, read> nav_c: array<u32>;\n"
+        @"@group(0) @binding(2) var<storage, read> src_c: " (String.copy &buf-ty) @";\n"
+        @"@group(0) @binding(3) var<storage, read> nav_f: array<u32>;\n"
+        @"@group(0) @binding(4) var<storage, read> src_f: " buf-ty @";\n"
+        @"@group(0) @binding(5) var<storage, read_write> seam_out: array<f32>;\n\n"
+        @"fn cpde_nsp_beta(sq: u32) -> f32 {\n"
+        @"    let dv = select(f32(i32(sq) - 128) * (1.0 / 64.0), 1.0, sq == 0u);\n"
+        @"    return clamp(0.5 + dv, 0.15, 1.0);\n"
+        @"}\n\n"
+        io-fns
+        @"@compute @workgroup_size(64)\n"
+        @"fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+        @"    let bdim_c = u32(ncfg[0] + 0.5);\n"
+        @"    let bdim_f = u32(ncfg[1] + 0.5);\n"
+        @"    let n_ch   = u32(ncfg[2] + 0.5);\n"
+        @"    let pcap_c = u32(ncfg[3] + 0.5);\n"
+        @"    let pcap_f = u32(ncfg[4] + 0.5);\n"
+        @"    let mode   = i32(ncfg[5] + 0.5);\n"
+        @"    let cx0    = i32(ncfg[7]);\n"
+        @"    let cx1    = i32(ncfg[8]);\n"
+        @"    let cy0    = i32(ncfg[9]);\n"
+        @"    let cy1    = i32(ncfg[10]);\n"
+        @"    let cz0    = i32(ncfg[11]);\n"
+        @"    let cz1    = i32(ncfg[12]);\n"
+        @"    let dox_fc = ncfg[13];\n"
+        @"    let doy_fc = ncfg[14];\n"
+        @"    let doz_fc = ncfg[15];\n"
+        @"    let h_c    = ncfg[16];\n"
+        @"    let h_f    = ncfg[17];\n"
+        @"    let inv_hc = ncfg[18];\n"
+        @"    let inv_hf = ncfg[19];\n"
+        @"    let n_ch_c = max(n_ch, u32(ncfg[22] + 0.5));\n"
+        @"    let n_ch_f = max(n_ch, u32(ncfg[23] + 0.5));\n"
+        @"    let rx_dim = cx1 - cx0 + 2;\n"
+        @"    let ry_dim = cy1 - cy0 + 2;\n"
+        @"    let rz_dim = cz1 - cz0 + 2;\n"
+        @"    let r_vol  = u32(rx_dim * ry_dim * rz_dim);\n"
+        @"    let tid_g  = gid.x;\n"
+        @"    if (tid_g >= r_vol) { return; }\n"
+        @"    let rxy    = u32(rx_dim * ry_dim);\n"
+        @"    let riz    = i32(tid_g / rxy);\n"
+        @"    let rrem   = tid_g - u32(riz) * rxy;\n"
+        @"    let riy    = i32(rrem / u32(rx_dim));\n"
+        @"    let rix    = i32(rrem - u32(riy) * u32(rx_dim));\n"
+        @"    let cx_raw = (cx0 - 1) + rix;\n"
+        @"    let cy_raw = (cy0 - 1) + riy;\n"
+        @"    let cz_raw = (cz0 - 1) + riz;\n"
+        @"    let obase  = tid_g * n_ch;\n"
+        @"    for (var c0: u32 = 0u; c0 < n_ch; c0 = c0 + 1u) { seam_out[obase + c0] = 0.0; }\n"
+        @"    if (mode == 0) {\n"
+        @"        if (cx_raw < cx0 || cx_raw >= cx1 || cy_raw < cy0 || cy_raw >= cy1 || cz_raw < cz0 || cz_raw >= cz1) { return; }\n"
+        @"        let vol_c = h_c * h_c * h_c;\n"
+        @"        let csl   = nav_c[(u32(cz_raw >> 2) * bdim_c + u32(cy_raw >> 2)) * bdim_c + u32(cx_raw >> 2)];\n"
+        @"        if (csl == 0u) { return; }\n"
+        @"        if ((csl & CBLAS_FOLD_BIT) != 0u) {\n"
+        @"            let pay  = csl & CBLAS_PAYLOAD30;\n"
+        @"            let ftag = pay & 0x3FFF0000u;\n"
+        @"            if (ftag == CPDE_SOLID_FOLD_TAG) { return; }\n"
+        @"            if (ftag == CPDE_STATE_FOLD_TAG) {\n"
+        @"                let pal = pay & 0x3Fu;\n"
+        @"                for (var c: u32 = 0u; c < n_ch; c = c + 1u) {\n"
+        @"                    seam_out[obase + c] = vol_c * ncfg[32u + pal * n_ch_c + c];\n"
+        @"                }\n"
+        @"            } else {\n"
+        @"                seam_out[obase] = vol_c * (f32(pay & 0xFFFFu) * (1.0 / 256.0));\n"
+        @"            }\n"
+        @"            return;\n"
+        @"        }\n"
+        @"        let cpid     = csl & CBLAS_PAYLOAD30;\n"
+        @"        let cbit     = (u32(cz_raw & 3) << 4u) | (u32(cy_raw & 3) << 2u) | u32(cx_raw & 3);\n"
+        @"        let chdr_off = bdim_c * bdim_c * bdim_c;\n"
+        @"        let csdf_off = chdr_off + pcap_c * 24u;\n"
+        @"        let csw      = nav_c[chdr_off + cpid * 8u + 2u + (cbit >> 5u)];\n"
+        @"        if (((csw >> (cbit & 31u)) & 1u) != 0u) { return; }\n"
+        @"        let csqw = nav_c[csdf_off + cpid * 16u + (cbit >> 2u)];\n"
+        @"        let csq  = (csqw >> ((cbit & 3u) * 8u)) & 0xFFu;\n"
+        @"        let dv   = vol_c * cpde_nsp_beta(csq);\n"
+        @"        for (var c: u32 = 0u; c < n_ch; c = c + 1u) {\n"
+        @"            seam_out[obase + c] = dv * cpde_nsp_read_c(cpid, n_ch_c, c, cbit);\n"
+        @"        }\n"
+        @"        return;\n"
+        @"    }\n"
+        @"    if (h_f <= h_c && cx_raw > cx0 && cx_raw < cx1 - 1 && cy_raw > cy0 && cy_raw < cy1 - 1 && cz_raw > cz0 && cz_raw < cz1 - 1) {\n"
+        @"        return;\n"
+        @"    }\n"
+        @"    let fdim    = i32(bdim_f * 4u);\n"
+        @"    let fx_lo   = select(clamp(i32(floor((f32(cx_raw) * h_c - dox_fc) * inv_hf)) - 2, 0, fdim), 0, rix == 0);\n"
+        @"    let fx_hi   = select(clamp(i32(ceil((f32(cx_raw + 1) * h_c - dox_fc) * inv_hf)) + 2, 0, fdim), fdim, rix == rx_dim - 1);\n"
+        @"    let fy_lo   = select(clamp(i32(floor((f32(cy_raw) * h_c - doy_fc) * inv_hf)) - 2, 0, fdim), 0, riy == 0);\n"
+        @"    let fy_hi   = select(clamp(i32(ceil((f32(cy_raw + 1) * h_c - doy_fc) * inv_hf)) + 2, 0, fdim), fdim, riy == ry_dim - 1);\n"
+        @"    let fz_lo   = select(clamp(i32(floor((f32(cz_raw) * h_c - doz_fc) * inv_hf)) - 2, 0, fdim), 0, riz == 0);\n"
+        @"    let fz_hi   = select(clamp(i32(ceil((f32(cz_raw + 1) * h_c - doz_fc) * inv_hf)) + 2, 0, fdim), fdim, riz == rz_dim - 1);\n"
+        @"    if (fx_lo >= fx_hi || fy_lo >= fy_hi || fz_lo >= fz_hi) { return; }\n"
+        @"    let sx0_rel  = f32(cx0) * h_c; let sx1_rel = f32(cx1) * h_c;\n"
+        @"    let sy0_rel  = f32(cy0) * h_c; let sy1_rel = f32(cy1) * h_c;\n"
+        @"    let sz0_rel  = f32(cz0) * h_c; let sz1_rel = f32(cz1) * h_c;\n"
+        @"    let vol_f    = h_f * h_f * h_f;\n"
+        @"    let eps_f    = 1.0e-6 * h_f;\n"
+        @"    let fhdr_off = bdim_f * bdim_f * bdim_f;\n"
+        @"    let fsdf_off = fhdr_off + pcap_f * 24u;\n"
+        @"    for (var c: u32 = 0u; c < n_ch; c = c + 1u) {\n"
+        @"        var acc_c: f32 = 0.0;\n"
+        @"        for (var fz: i32 = fz_lo; fz < fz_hi; fz = fz + 1) {\n"
+        @"            let z0  = doz_fc + f32(fz) * h_f;\n"
+        @"            let rfz = clamp(i32(floor((z0 + 0.5 * h_f) * inv_hc)) - (cz0 - 1), 0, rz_dim - 1);\n"
+        @"            if (rfz == riz) {\n"
+        @"                let z1   = z0 + h_f;\n"
+        @"                let in_z = (z0 >= sz0_rel - eps_f) && (z1 <= sz1_rel + eps_f);\n"
+        @"                let iz   = max(0.0, min(sz1_rel, z1) - max(sz0_rel, z0));\n"
+        @"                for (var fy: i32 = fy_lo; fy < fy_hi; fy = fy + 1) {\n"
+        @"                    let y0  = doy_fc + f32(fy) * h_f;\n"
+        @"                    let rfy = clamp(i32(floor((y0 + 0.5 * h_f) * inv_hc)) - (cy0 - 1), 0, ry_dim - 1);\n"
+        @"                    if (rfy == riy) {\n"
+        @"                        let y1   = y0 + h_f;\n"
+        @"                        let in_y = (y0 >= sy0_rel - eps_f) && (y1 <= sy1_rel + eps_f);\n"
+        @"                        let iy   = max(0.0, min(sy1_rel, y1) - max(sy0_rel, y0));\n"
+        @"                        for (var fx: i32 = fx_lo; fx < fx_hi; fx = fx + 1) {\n"
+        @"                            let x0  = dox_fc + f32(fx) * h_f;\n"
+        @"                            let rfx = clamp(i32(floor((x0 + 0.5 * h_f) * inv_hc)) - (cx0 - 1), 0, rx_dim - 1);\n"
+        @"                            if (rfx == rix) {\n"
+        @"                                let x1   = x0 + h_f;\n"
+        @"                                let in_x = (x0 >= sx0_rel - eps_f) && (x1 <= sx1_rel + eps_f);\n"
+        @"                                if (!(in_x && in_y && in_z)) {\n"
+        @"                                    let ix    = max(0.0, min(sx1_rel, x1) - max(sx0_rel, x0));\n"
+        @"                                    let v_ext = vol_f - (ix * iy * iz);\n"
+        @"                                    if (v_ext > 1.0e-7 * vol_f) {\n"
+        @"                                        let fsl = nav_f[(u32(fz >> 2) * bdim_f + u32(fy >> 2)) * bdim_f + u32(fx >> 2)];\n"
+        @"                                        if (fsl != 0u) {\n"
+        @"                                            if ((fsl & CBLAS_FOLD_BIT) != 0u) {\n"
+        @"                                                let pay  = fsl & CBLAS_PAYLOAD30;\n"
+        @"                                                let ftag = pay & 0x3FFF0000u;\n"
+        @"                                                if (ftag == CPDE_STATE_FOLD_TAG) {\n"
+        @"                                                    let pal = pay & 0x3Fu;\n"
+        @"                                                    acc_c = acc_c + v_ext * ncfg[32u + pal * n_ch_f + c];\n"
+        @"                                                } else if (ftag != CPDE_SOLID_FOLD_TAG && c == 0u) {\n"
+        @"                                                    acc_c = acc_c + v_ext * (f32(pay & 0xFFFFu) * (1.0 / 256.0));\n"
+        @"                                                }\n"
+        @"                                            } else {\n"
+        @"                                                let fpid = fsl & CBLAS_PAYLOAD30;\n"
+        @"                                                let fbit = (u32(fz & 3) << 4u) | (u32(fy & 3) << 2u) | u32(fx & 3);\n"
+        @"                                                let fsw  = nav_f[fhdr_off + fpid * 8u + 2u + (fbit >> 5u)];\n"
+        @"                                                if (((fsw >> (fbit & 31u)) & 1u) == 0u) {\n"
+        @"                                                    let fsqw = nav_f[fsdf_off + fpid * 16u + (fbit >> 2u)];\n"
+        @"                                                    let fsq  = (fsqw >> ((fbit & 3u) * 8u)) & 0xFFu;\n"
+        @"                                                    let dv   = v_ext * cpde_nsp_beta(fsq);\n"
+        @"                                                    acc_c    = acc_c + dv * cpde_nsp_read_f(fpid, n_ch_f, c, fbit);\n"
+        @"                                                }\n"
+        @"                                            }\n"
+        @"                                        }\n"
+        @"                                    }\n"
+        @"                                }\n"
+        @"                            }\n"
+        @"                        }\n"
+        @"                    }\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n"
+        @"        seam_out[obase + c] = acc_c;\n"
+        @"    }\n"
+        @"}\n"
+      ])))
+
+  ;; 14. Race-Free In-Place VRAM Berger-Colella Nested Seam Reflux Shader (`:f32` & `:storage :f16` `pack2x16float`)!
+  ;;     4-binding layout: `[ncfg, nav_c, seam_du, dst_c]`
+  (defn nested-reflux-wgsl-ex [is-f16?]
+    (let [buf-ty  (if is-f16? @"array<u32>" @"array<f32>")
+          wr-loop (if is-f16?
+                    (String.concat &[
+                      @"    let npairs_c = (n_ch_c + 1u) >> 1u;\n"
+                      @"    let base     = cpid * npairs_c * 64u + cbit;\n"
+                      @"    for (var pr: u32 = 0u; pr < npairs_c; pr = pr + 1u) {\n"
+                      @"        let c0  = pr * 2u;\n"
+                      @"        let c1  = c0 + 1u;\n"
+                      @"        let du0 = select(0.0, seam_du[sbase + 1u + c0], c0 < n_ch);\n"
+                      @"        let du1 = select(0.0, seam_du[sbase + 1u + c1], c1 < n_ch);\n"
+                      @"        if (du0 != 0.0 || du1 != 0.0) {\n"
+                      @"            let up = unpack2x16float(dst_c[base + pr * 64u]);\n"
+                      @"            let v0 = up.x + du0;\n"
+                      @"            let v1 = select(0.0, up.y + du1, c1 < n_ch_c);\n"
+                      @"            dst_c[base + pr * 64u] = pack2x16float(vec2<f32>(v0, v1));\n"
+                      @"        }\n"
+                      @"    }\n"])
+                    (String.concat &[
+                      @"    let base = cpid * n_ch_c * 64u + cbit;\n"
+                      @"    for (var c: u32 = 0u; c < n_ch; c = c + 1u) {\n"
+                      @"        let du = seam_du[sbase + 1u + c];\n"
+                      @"        if (du != 0.0) {\n"
+                      @"            dst_c[base + c * 64u] = dst_c[base + c * 64u] + du;\n"
+                      @"        }\n"
+                      @"    }\n"]))]
+      (String.concat &[
+        (BlasWGSL.common-bitmask-wgsl)
+        @"@group(0) @binding(0) var<storage, read> ncfg: array<f32>;\n"
+        @"@group(0) @binding(1) var<storage, read> nav_c: array<u32>;\n"
+        @"@group(0) @binding(2) var<storage, read> seam_du: array<f32>;\n"
+        @"@group(0) @binding(3) var<storage, read_write> dst_c: " buf-ty @";\n\n"
+        @"fn cpde_nref_wrap(coord: i32, n: i32) -> i32 {\n"
+        @"    let r = coord % n;\n"
+        @"    return select(r, r + n, r < 0);\n"
+        @"}\n\n"
+        @"@compute @workgroup_size(64)\n"
+        @"fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+        @"    let bdim_c = u32(ncfg[0] + 0.5);\n"
+        @"    let n_ch   = u32(ncfg[2] + 0.5);\n"
+        @"    let wm_c   = i32(ncfg[6] + 0.5);\n"
+        @"    let cx0    = i32(ncfg[7]);\n"
+        @"    let cx1    = i32(ncfg[8]);\n"
+        @"    let cy0    = i32(ncfg[9]);\n"
+        @"    let cy1    = i32(ncfg[10]);\n"
+        @"    let cz0    = i32(ncfg[11]);\n"
+        @"    let cz1    = i32(ncfg[12]);\n"
+        @"    let n_ch_c = max(n_ch, u32(ncfg[22] + 0.5));\n"
+        @"    let rx_dim = cx1 - cx0 + 2;\n"
+        @"    let ry_dim = cy1 - cy0 + 2;\n"
+        @"    let rz_dim = cz1 - cz0 + 2;\n"
+        @"    let r_vol  = u32(rx_dim * ry_dim * rz_dim);\n"
+        @"    let tid_g  = gid.x;\n"
+        @"    if (tid_g >= r_vol) { return; }\n"
+        @"    let sbase  = tid_g * (n_ch + 1u);\n"
+        @"    if (seam_du[sbase] < 0.5) { return; }\n"
+        @"    let rxy    = u32(rx_dim * ry_dim);\n"
+        @"    let riz    = i32(tid_g / rxy);\n"
+        @"    let rrem   = tid_g - u32(riz) * rxy;\n"
+        @"    let riy    = i32(rrem / u32(rx_dim));\n"
+        @"    let rix    = i32(rrem - u32(riy) * u32(rx_dim));\n"
+        @"    let cx_raw = (cx0 - 1) + rix;\n"
+        @"    let cy_raw = (cy0 - 1) + riy;\n"
+        @"    let cz_raw = (cz0 - 1) + riz;\n"
+        @"    let cdim   = i32(bdim_c * 4u);\n"
+        @"    let oob    = (cx_raw < 0 || cx_raw >= cdim || cy_raw < 0 || cy_raw >= cdim || cz_raw < 0 || cz_raw >= cdim);\n"
+        @"    if (oob && wm_c != 0) { return; }\n"
+        @"    let cx     = select(cx_raw, cpde_nref_wrap(cx_raw, cdim), wm_c == 0);\n"
+        @"    let cy     = select(cy_raw, cpde_nref_wrap(cy_raw, cdim), wm_c == 0);\n"
+        @"    let cz     = select(cz_raw, cpde_nref_wrap(cz_raw, cdim), wm_c == 0);\n"
+        @"    let csl    = nav_c[(u32(cz >> 2) * bdim_c + u32(cy >> 2)) * bdim_c + u32(cx >> 2)];\n"
+        @"    if (csl == 0u || (csl & CBLAS_FOLD_BIT) != 0u) { return; }\n"
+        @"    let cpid   = csl & CBLAS_PAYLOAD30;\n"
+        @"    let cbit   = (u32(cz & 3) << 4u) | (u32(cy & 3) << 2u) | u32(cx & 3);\n"
+        wr-loop
+        @"}\n"
+      ])))
 )
 
 (defmodule PdeGpuPipelines
@@ -1894,10 +2393,30 @@
   (defn nav-buffer [sess]
     @(PdeGpuSession.b-nav sess))
 
-  ;; Release all persistent GPU bind groups, storage buffers, and (if owned) pre-cached pipelines
+  ;; Release all persistent GPU bind groups, storage buffers, auxiliary solvers, and (if owned) pre-cached pipelines
   (defn destroy! [sess]
-    (let [owns? @(PdeGpuSession.owns-pipes sess)]
+    (let [owns? @(PdeGpuSession.owns-pipes sess)
+          auxs  (PdeGpuSession.aux-solvers sess)]
       (do
+        (for [i 0 (Array.length auxs)]
+          (let [ax (Array.unsafe-nth auxs i)]
+            (do
+              (WGPU.free-bind-group @(PdeGpuAuxSolver.cbg-bc ax))
+              (WGPU.free-bind-group @(PdeGpuAuxSolver.cbg-ac ax))
+              (WGPU.free-bind-group @(PdeGpuAuxSolver.bg-cb ax))
+              (WGPU.free-bind-group @(PdeGpuAuxSolver.bg-ac ax))
+              (WGPU.free-bind-group @(PdeGpuAuxSolver.bg-ca ax))
+              (WGPU.free-bind-group @(PdeGpuAuxSolver.bg-bc ax))
+              (WGPU.free-bind-group @(PdeGpuAuxSolver.bg-ba ax))
+              (WGPU.free-bind-group @(PdeGpuAuxSolver.bg-ab ax))
+              (WGPU.free-pipeline   @(PdeGpuAuxSolver.pipeline ax)))))
+        (when @(PdeGpuSession.has-red-pipes sess)
+          (do
+            (WGPU.free-bind-group @(PdeGpuSession.red-fbg sess))
+            (WGPU.free-bind-group @(PdeGpuSession.red-bg-b sess))
+            (WGPU.free-bind-group @(PdeGpuSession.red-bg-a sess))
+            (WGPU.free-pipeline   @(PdeGpuSession.pipe-red-final sess))
+            (WGPU.free-pipeline   @(PdeGpuSession.pipe-red-brick sess))))
         (WGPU.free-bind-group @(PdeGpuSession.abg-mc2-bca sess))
         (WGPU.free-bind-group @(PdeGpuSession.abg-mc2-acb sess))
         (WGPU.free-bind-group @(PdeGpuSession.abg-mc1-bc sess))
@@ -2014,7 +2533,9 @@
                                   p-adv abg-sl-ab abg-sl-ba b-pc
                                   abg-mc1-ac abg-mc1-bc abg-mc2-acb abg-mc2-bca
                                   (= rks 3) false
-                                  owns-pipes? is-f16? (= rks 2) rks 0 stride fwords zslot))))))))))
+                                  owns-pipes? is-f16? (= rks 2) rks 0 stride fwords zslot
+                                  (the (Array PdeGpuAuxSolver) []) 0 false -1
+                                  false pipe pipe bg-ab bg-ab bg-ab))))))))))
 
   (defn- create-mg-bgs [ctx pipe p-copy p-ell p-div p-prj p-mres p-mcrs p-mpro p-adv
                         b-cfg b-nav b-pa b-pb b-pc b-meta
@@ -2197,9 +2718,9 @@
           stride  (if is-f16? (* npairs 64) (* nch 64))
           fwords  (* pcap stride)
           c3words (if (= rks 3) fwords 4)
-          nwords  (+ ndir (+ nhdr (+ (* pcap 32) pcap)))
-          cwords  (+ 20 (+ (if (> max-params 16) max-params 16) (+ 1112 (* 65 nch))))
-          mwords  (max (* pcap 4) (* ndir 12))
+          nwords  (+ ndir (+ nhdr (+ (* pcap 32) (max pcap ndir))))
+          cwords  (+ 20 (+ (if (> max-params 16) max-params 16) (+ 1116 (* 65 nch))))
+          mwords  (max (+ 6 (* pcap 6)) (* ndir 12))
           zslot   (Array.replicate stride &0.0f)
           free-p  (fn []
                     (when owns-pipes?
@@ -2512,6 +3033,26 @@
       (for [s 0 steps]
         (step-resident-burst! ctx sess g params-arr dt 1))))
 
+  ;; Configure primary solver (`solver-idx == 0`) `:solid-channels` mask & exact `:params` count for multi-solver pipelines!
+  (defn set-primary-meta! [sess solid-mask param-count]
+    (do
+      (PdeGpuSession.set-primary-solid-mask! sess solid-mask)
+      (PdeGpuSession.set-has-primary-mask!   sess true)
+      (PdeGpuSession.set-primary-params!     sess param-count)))
+
+  (defn- slice-solver-params [params-arr param-off req-np]
+    (if (< req-np 0)
+      @params-arr
+      (let [out (Array.replicate req-np &0.0)
+            n   (Array.length params-arr)
+            off (if (> param-off 0) param-off 0)]
+        (do
+          (for [k 0 req-np]
+            (let [si (+ off k)]
+              (when (and (>= si 0) (< si n))
+                (Array.aset! &out k @(Array.unsafe-nth params-arr si)))))
+          out))))
+
   ;; VRAM-Resident Adaptive Auto-CFL Substepping (`1` step when calm, automatic CFL clamping during Mach blasts)!
   ;; Returns the exact number of substeps executed in VRAM.
   (defn step-cfl-resident! [ctx sess g params-arr total-dt cfl-number max-substeps]
@@ -2540,10 +3081,10 @@
                   (set! taken (+ taken 1))))))
           taken))))
 
-  ;; Pack `[0..19]` utility config + `[20..1044)` `mat_lut` + `ext8` + `wall_kin[0..80)` + `solid_amb[n_ch]` + `fold_pal[64 * n_ch]`!
+  ;; Pack `[0..19]` utility config + `[20..1044)` `mat_lut` + `ext8` + `wall_kin[0..80)` + `solid_amb[n_ch]` + `fold_pal[64 * n_ch]` + `origin[4]`!
   (defn- pack-util-cfg [g dt na p8 p9 p10 p11 p12 p13 p14 p15]
     (let [nch @(PdeGrid.n-ch g)
-          cfg (Array.replicate (+ 20 (+ 1112 (* 65 nch))) &0.0f)]
+          cfg (Array.replicate (+ 20 (+ 1116 (* 65 nch))) &0.0f)]
       (do
         (Array.aset! &cfg 0  (cinterop-d2f (Double.from-int (PdeGrid.bdim g))))
         (Array.aset! &cfg 1  (cinterop-d2f (Double.from-int @(PdeGrid.wall-mode g))))
@@ -2983,6 +3524,229 @@
   (defn advect-sl-chs-resident! [ctx sess g vx-ch vy-ch vz-ch chs-arr dt]
     (advect-sl-resident! ctx sess g vx-ch vy-ch vz-ch (PdeGrid.channels-to-mask g chs-arr) dt))
 
+  ;; Register an auxiliary compiled `defpde` WGSL shader (`solver-idx >= 1`) sharing `sess`'s VRAM `b-ping-a/b` buffers (`0` copies)!
+  (defn add-solver! [ctx sess wgsl-src rk-stages solid-mask param-count]
+    (let [rks (Int.clamp 1 3 rk-stages)]
+      (if (and (= rks 3) (not (ensure-mc-hat! ctx sess)))
+        (Result.Error @"PdeGpuSession.add-solver! failed to allocate RK3 scratch buffer")
+        (match (WGPU.create-pipeline ctx wgsl-src "cs_main")
+          (Result.Error e) (Result.Error e)
+          (Result.Success pipe)
+            (let [b-cfg   @(PdeGpuSession.b-cfg sess)
+                  b-nav   @(PdeGpuSession.b-nav sess)
+                  b-pa    @(PdeGpuSession.b-ping-a sess)
+                  b-pb    @(PdeGpuSession.b-ping-b sess)
+                  b-pc    (if (= rks 3) @(PdeGpuSession.b-mc-hat sess) @(PdeGpuSession.b-ping-c sess))
+                  b-meta  @(PdeGpuSession.b-meta sess)
+                  p-copy  @(PdeGpuSession.pipe-copy sess)
+                  bufs-ab [b-cfg b-nav b-pa b-pb b-meta]
+                  bufs-ba [b-cfg b-nav b-pb b-pa b-meta]
+                  bufs-bc [b-cfg b-nav b-pb b-pc b-meta]
+                  bufs-ca [b-cfg b-nav b-pc b-pa b-meta]
+                  bufs-ac [b-cfg b-nav b-pa b-pc b-meta]
+                  bufs-cb [b-cfg b-nav b-pc b-pb b-meta]]
+              (match (WGPU.create-bind-group ctx pipe &bufs-ab)
+                (Result.Error e) (do (WGPU.free-pipeline pipe) (Result.Error e))
+                (Result.Success bg-ab)
+                  (match (WGPU.create-bind-group ctx pipe &bufs-ba)
+                    (Result.Error e) (do (WGPU.free-bind-group bg-ab) (WGPU.free-pipeline pipe) (Result.Error e))
+                    (Result.Success bg-ba)
+                      (match (WGPU.create-bind-group ctx pipe &bufs-bc)
+                        (Result.Error e)
+                          (do (WGPU.free-bind-group bg-ba) (WGPU.free-bind-group bg-ab) (WGPU.free-pipeline pipe) (Result.Error e))
+                        (Result.Success bg-bc)
+                          (match (WGPU.create-bind-group ctx pipe &bufs-ca)
+                            (Result.Error e)
+                              (do (WGPU.free-bind-group bg-bc) (WGPU.free-bind-group bg-ba)
+                                  (WGPU.free-bind-group bg-ab) (WGPU.free-pipeline pipe) (Result.Error e))
+                            (Result.Success bg-ca)
+                              (match (WGPU.create-bind-group ctx pipe &bufs-ac)
+                                (Result.Error e)
+                                  (do (WGPU.free-bind-group bg-ca) (WGPU.free-bind-group bg-bc)
+                                      (WGPU.free-bind-group bg-ba) (WGPU.free-bind-group bg-ab)
+                                      (WGPU.free-pipeline pipe) (Result.Error e))
+                                (Result.Success bg-ac)
+                                  (match (WGPU.create-bind-group ctx pipe &bufs-cb)
+                                    (Result.Error e)
+                                      (do (WGPU.free-bind-group bg-ac) (WGPU.free-bind-group bg-ca)
+                                          (WGPU.free-bind-group bg-bc) (WGPU.free-bind-group bg-ba)
+                                          (WGPU.free-bind-group bg-ab) (WGPU.free-pipeline pipe) (Result.Error e))
+                                    (Result.Success bg-cb)
+                                      (match (WGPU.create-bind-group ctx p-copy &bufs-ac)
+                                        (Result.Error e)
+                                          (do (WGPU.free-bind-group bg-cb) (WGPU.free-bind-group bg-ac)
+                                              (WGPU.free-bind-group bg-ca) (WGPU.free-bind-group bg-bc)
+                                              (WGPU.free-bind-group bg-ba) (WGPU.free-bind-group bg-ab)
+                                              (WGPU.free-pipeline pipe) (Result.Error e))
+                                        (Result.Success cbg-ac)
+                                          (match (WGPU.create-bind-group ctx p-copy &bufs-bc)
+                                            (Result.Error e)
+                                              (do (WGPU.free-bind-group cbg-ac) (WGPU.free-bind-group bg-cb)
+                                                  (WGPU.free-bind-group bg-ac) (WGPU.free-bind-group bg-ca)
+                                                  (WGPU.free-bind-group bg-bc) (WGPU.free-bind-group bg-ba)
+                                                  (WGPU.free-bind-group bg-ab) (WGPU.free-pipeline pipe) (Result.Error e))
+                                            (Result.Success cbg-bc)
+                                              (let [auxs (PdeGpuSession.aux-solvers sess)]
+                                                (do
+                                                  (Array.push-back! auxs
+                                                    (PdeGpuAuxSolver.init
+                                                      pipe bg-ab bg-ba bg-bc bg-ca bg-ac bg-cb
+                                                      cbg-ac cbg-bc rks solid-mask param-count))
+                                                  (Result.Success (Array.length auxs)))))))))))))))))
+
+  ;; Zero-copy VRAM-resident multi-solver operator-splitting dispatch (`solver-idx == 0` => primary, `1..N` => auxiliary)!
+  (defn step-solver-resident-noblock-ex! [ctx sess g solver-idx params-arr param-off dt substeps]
+    (if (<= solver-idx 0)
+      (let [p-sl (slice-solver-params params-arr param-off @(PdeGpuSession.primary-params sess))]
+        (do
+          (when @(PdeGpuSession.has-primary-mask sess)
+            (PdeGrid.set-solid-channels-mask! g @(PdeGpuSession.primary-solid-mask sess)))
+          (step-resident-noblock! ctx sess g &p-sl dt substeps)))
+      (let [auxs (PdeGpuSession.aux-solvers sess)
+            aidx (- solver-idx 1)]
+        (when (and (>= aidx 0) (< aidx (Array.length auxs)))
+          (let [ax   (Array.unsafe-nth auxs aidx)
+                p-sl (slice-solver-params params-arr param-off @(PdeGpuAuxSolver.param-count ax))
+                rks  @(PdeGpuAuxSolver.rk-stages ax)
+                pipe @(PdeGpuAuxSolver.pipeline ax)]
+            (do
+              (PdeGrid.set-solid-channels-mask! g @(PdeGpuAuxSolver.solid-mask ax))
+              (flush-dirty-slots! ctx sess g)
+              (let [blas  (PdeGrid.blas g)
+                    act   (PyramidBlas64.compact-active-bricks blas)
+                    na    (Array.length &act)
+                    steps (if (> substeps 1) substeps 1)]
+                (when (> na 0)
+                  (let [cfg-f   (PdeWGPU.pack-cfg-floats-rk g &p-sl dt na 0.0)
+                        nav-u32 (PdeWGPU.pack-nav-u32 g &act)
+                        b-cfg   @(PdeGpuSession.b-cfg sess)
+                        b-nav   @(PdeGpuSession.b-nav sess)
+                        p-copy  @(PdeGpuSession.pipe-copy sess)
+                        f-zero  [0.0f]
+                        f-qtr   [0.25f]
+                        f-half  [0.5f]
+                        f-twth  [(cinterop-d2f (/ 2.0 3.0))]]
+                    (do
+                      (WGPU.write-floats ctx b-cfg &cfg-f)
+                      (WGPU.write-buffer- ctx b-nav (cinterop-u32-arr-as-f32-ptr &nav-u32)
+                                          (wbytes (Array.length &nav-u32)))
+                      (for [s 0 steps]
+                        (if (= rks 3)
+                          (let [gp0 @(PdeGpuSession.gpu-ping sess)
+                                cbg (if (= gp0 0) @(PdeGpuAuxSolver.cbg-ac ax) @(PdeGpuAuxSolver.cbg-bc ax))
+                                bg1 (if (= gp0 0) @(PdeGpuAuxSolver.bg-ab ax)  @(PdeGpuAuxSolver.bg-ba ax))
+                                bg2 (if (= gp0 0) @(PdeGpuAuxSolver.bg-bc ax)  @(PdeGpuAuxSolver.bg-ac ax))
+                                bg3 (if (= gp0 0) @(PdeGpuAuxSolver.bg-ca ax)  @(PdeGpuAuxSolver.bg-cb ax))]
+                            (do
+                              (WGPU.dispatch ctx p-copy cbg na)
+                              (WGPU.write-floats-offset ctx b-cfg 28l &f-zero)
+                              (WGPU.dispatch ctx pipe bg1 na)
+                              (WGPU.write-floats-offset ctx b-cfg 28l &f-qtr)
+                              (WGPU.dispatch ctx pipe bg2 na)
+                              (WGPU.write-floats-offset ctx b-cfg 28l &f-twth)
+                              (WGPU.dispatch ctx pipe bg3 na)))
+                          (if (= rks 2)
+                            (let [gp0 @(PdeGpuSession.gpu-ping sess)
+                                  bg0 (if (= gp0 0) @(PdeGpuAuxSolver.bg-ab ax) @(PdeGpuAuxSolver.bg-ba ax))
+                                  gp1 (if (= gp0 0) 1 0)
+                                  bg1 (if (= gp1 0) @(PdeGpuAuxSolver.bg-ab ax) @(PdeGpuAuxSolver.bg-ba ax))]
+                              (do
+                                (WGPU.write-floats-offset ctx b-cfg 28l &f-zero)
+                                (WGPU.dispatch ctx pipe bg0 na)
+                                (PdeGrid.flip-ping! g)
+                                (WGPU.write-floats-offset ctx b-cfg 28l &f-half)
+                                (WGPU.dispatch ctx pipe bg1 na)
+                                (PdeGpuSession.set-gpu-ping! sess gp0)
+                                (PdeGrid.flip-ping! g)))
+                            (let [gp @(PdeGpuSession.gpu-ping sess)
+                                  bg (if (= gp 0) @(PdeGpuAuxSolver.bg-ab ax) @(PdeGpuAuxSolver.bg-ba ax))]
+                              (do
+                                (WGPU.dispatch ctx pipe bg na)
+                                (PdeGpuSession.set-gpu-ping! sess (if (= gp 0) 1 0))
+                                (PdeGrid.flip-ping! g))))))))))))))))
+
+  (defn step-solver-resident-noblock! [ctx sess g solver-idx params-arr dt substeps]
+    (step-solver-resident-noblock-ex! ctx sess g solver-idx params-arr 0 dt substeps))
+
+  (defn step-solver-resident-burst-ex! [ctx sess g solver-idx params-arr param-off dt substeps]
+    (do
+      (step-solver-resident-noblock-ex! ctx sess g solver-idx params-arr param-off dt substeps)
+      (sync-lifecycle-from-gpu! ctx sess g)))
+
+  (defn step-solver-resident-burst! [ctx sess g solver-idx params-arr dt substeps]
+    (step-solver-resident-burst-ex! ctx sess g solver-idx params-arr 0 dt substeps))
+
+  (defn max-solver-cfl-speed-resident! [ctx sess g solver-idx params-arr param-off]
+    (if (<= solver-idx 0)
+      (let [p-sl (slice-solver-params params-arr param-off @(PdeGpuSession.primary-params sess))]
+        (do
+          (when @(PdeGpuSession.has-primary-mask sess)
+            (PdeGrid.set-solid-channels-mask! g @(PdeGpuSession.primary-solid-mask sess)))
+          (max-cfl-speed-resident! ctx sess g &p-sl)))
+      (let [auxs (PdeGpuSession.aux-solvers sess)
+            aidx (- solver-idx 1)]
+        (if (or (< aidx 0) (>= aidx (Array.length auxs)))
+          0.0
+          (let [ax   (Array.unsafe-nth auxs aidx)
+                p-sl (slice-solver-params params-arr param-off @(PdeGpuAuxSolver.param-count ax))]
+            (do
+              (PdeGrid.set-solid-channels-mask! g @(PdeGpuAuxSolver.solid-mask ax))
+              (flush-dirty-slots! ctx sess g)
+              (let [blas (PdeGrid.blas g)
+                    act  (PyramidBlas64.compact-active-bricks blas)
+                    na   (Array.length &act)]
+                (if (<= na 0)
+                  0.0
+                  (let [pcap    @(PdeGrid.pool-cap g)
+                        cfl-off (* pcap 2)
+                        nmeta   (+ cfl-off na)
+                        meta-f  (Array.replicate nmeta &0.0f)
+                        cfg-f   (PdeWGPU.pack-cfg-floats-rk g &p-sl 0.0 na -1.0)
+                        nav-u32 (PdeWGPU.pack-nav-u32 g &act)
+                        b-cfg   @(PdeGpuSession.b-cfg sess)
+                        b-nav   @(PdeGpuSession.b-nav sess)
+                        b-meta  @(PdeGpuSession.b-meta sess)
+                        pipe    @(PdeGpuAuxSolver.pipeline ax)
+                        gp      @(PdeGpuSession.gpu-ping sess)
+                        bg      (if (= gp 0) @(PdeGpuAuxSolver.bg-ab ax) @(PdeGpuAuxSolver.bg-ba ax))
+                        mcfl    0.0]
+                    (do
+                      (WGPU.write-floats ctx b-cfg &cfg-f)
+                      (WGPU.write-buffer- ctx b-nav (cinterop-u32-arr-as-f32-ptr &nav-u32)
+                                          (wbytes (Array.length &nav-u32)))
+                      (WGPU.dispatch ctx pipe bg na)
+                      (WGPU.read-buffer- ctx b-meta (cinterop-f32-arr-ptr &meta-f) (wbytes nmeta))
+                      (for [k 0 na]
+                        (let [cv (cinterop-f2d @(Array.unsafe-nth &meta-f (+ cfl-off k)))]
+                          (when (> cv mcfl) (set! mcfl cv))))
+                      mcfl))))))))))
+
+  (defn step-solver-cfl-resident! [ctx sess g solver-idx params-arr param-off total-dt cfl-number max-substeps]
+    (if (<= total-dt 0.0)
+      0
+      (let [h       @(PdeGrid.cell-h g)
+            cfl-lim (if (> cfl-number 0.01) cfl-number 0.38)
+            max-sub (if (> max-substeps 1) max-substeps 1)
+            s-max   (max-solver-cfl-speed-resident! ctx sess g solver-idx params-arr param-off)
+            t-rem   total-dt
+            taken   0]
+        (do
+          (while (and (> t-rem (* 0.0000001 total-dt)) (< taken max-sub))
+            (if (<= (PdeGrid.active-brick-count g) 0)
+              (set! t-rem 0.0)
+              (let [rem-b   (- max-sub taken)
+                    dt-safe (if (> s-max 0.000001) (/ (* cfl-lim h) s-max) t-rem)
+                    n-need  (Double.ceil (/ t-rem (max 0.000000000001 dt-safe)))
+                    dt      (if (<= n-need (Double.from-int rem-b))
+                              (/ t-rem (max 1.0 n-need))
+                              (min t-rem dt-safe))]
+                (do
+                  (step-solver-resident-noblock-ex! ctx sess g solver-idx params-arr param-off dt 1)
+                  (set! s-max (sync-lifecycle-cfl-impl! ctx sess g true))
+                  (set! t-rem (- t-rem dt))
+                  (set! taken (+ taken 1))))))
+          taken))))
+
   ;; 100% VRAM-Resident Unconditionally-Stable 2-Pass Clamped MacCormack (BFECC) Wall-Safe Advection (`:f32` & `:f16`)!
   (defn advect-maccormack-resident-noblock! [ctx sess g vx-ch vy-ch vz-ch adv-mask dt]
     (let [nch   @(PdeGrid.n-ch g)
@@ -3041,6 +3805,141 @@
 
   (defn advect-maccormack-chs-resident! [ctx sess g vx-ch vy-ch vz-ch chs-arr dt]
     (advect-maccormack-resident! ctx sess g vx-ch vy-ch vz-ch (PdeGrid.channels-to-mask g chs-arr) dt))
+
+  ;; Lazily compile & cache the 2 parallel observable reduction pipelines (`reduce-brick` + `reduce-final`) on first call!
+  (defn- ensure-red-pipes! [ctx sess]
+    (if @(PdeGpuSession.has-red-pipes sess)
+      true
+      (let [w-brk  (PdeWGPU.reduce-brick-wgsl-ex @(PdeGpuSession.is-f16 sess))
+            w-fin  (PdeWGPU.reduce-final-wgsl)
+            b-cfg  @(PdeGpuSession.b-cfg sess)
+            b-nav  @(PdeGpuSession.b-nav sess)
+            b-pa   @(PdeGpuSession.b-ping-a sess)
+            b-pb   @(PdeGpuSession.b-ping-b sess)
+            b-meta @(PdeGpuSession.b-meta sess)
+            bufs-a [b-cfg b-nav b-pa b-meta]
+            bufs-b [b-cfg b-nav b-pb b-meta]
+            bufs-f [b-cfg b-meta]]
+        (match (WGPU.create-pipeline ctx &w-brk "cs_main")
+          (Result.Error _) false
+          (Result.Success p-brk)
+            (match (WGPU.create-pipeline ctx &w-fin "cs_main")
+              (Result.Error _) (do (WGPU.free-pipeline p-brk) false)
+              (Result.Success p-fin)
+                (match (WGPU.create-bind-group ctx p-brk &bufs-a)
+                  (Result.Error _) (do (WGPU.free-pipeline p-fin) (WGPU.free-pipeline p-brk) false)
+                  (Result.Success bg-a)
+                    (match (WGPU.create-bind-group ctx p-brk &bufs-b)
+                      (Result.Error _) (do (WGPU.free-bind-group bg-a) (WGPU.free-pipeline p-fin) (WGPU.free-pipeline p-brk) false)
+                      (Result.Success bg-b)
+                        (match (WGPU.create-bind-group ctx p-fin &bufs-f)
+                          (Result.Error _)
+                            (do (WGPU.free-bind-group bg-b) (WGPU.free-bind-group bg-a)
+                                (WGPU.free-pipeline p-fin) (WGPU.free-pipeline p-brk) false)
+                          (Result.Success fbg)
+                            (do
+                              (PdeGpuSession.set-pipe-red-brick! sess p-brk)
+                              (PdeGpuSession.set-pipe-red-final! sess p-fin)
+                              (PdeGpuSession.set-red-bg-a!       sess bg-a)
+                              (PdeGpuSession.set-red-bg-b!       sess bg-b)
+                              (PdeGpuSession.set-red-fbg!        sess fbg)
+                              (PdeGpuSession.set-has-red-pipes!  sess true)
+                              true)))))))))
+
+  ;; VRAM-Resident Parallel Channel Observable Reduction (`24`-byte PCIe readback, `0` `download-fields!`):
+  ;;   Returns `[vol_sum, l1_vol, l2_vol, min_val, max_val]` in voxel units (`multiply [0..2] by cell_h^3` for physical integrals),
+  ;;   matching `(PdeGrid.reduce-channel g ch)` across empty, active, sleeping, cut-cell, `CPDE_STATE_FOLD_TAG`, & `:solid-channels` bricks!
+  (defn reduce-resident-ex! [ctx sess g ch solid-mask]
+    (let [nch @(PdeGrid.n-ch g)]
+      (if (or (< ch 0) (>= ch nch))
+        [0.0 0.0 0.0 0.0 0.0]
+        (do
+          (flush-dirty-slots! ctx sess g)
+          (let [blas   (PdeGrid.blas g)
+                dir    (PyramidBlas64.dir blas)
+                ndir   (Array.length dir)
+                fpal   (PdeGrid.fold-pal g)
+                samb   (PdeGrid.solid-ambient g)
+                is-sch (if (= solid-mask -1)
+                         true
+                         (if (< ch 31)
+                           (not (= (Int.bit-and solid-mask (Int.bit-shift-left 1 ch)) 0))
+                           false))
+                uz     (Uint32.from-long 0l)
+                unf-bi (the (Array Int) [])
+                s-vol  0.0
+                s-l1   0.0
+                s-l2   0.0
+                vmin   0.0
+                vmax   0.0
+                any-v  false]
+            (do
+              (for [bi 0 ndir]
+                (let [sl @(Array.unsafe-nth dir bi)]
+                  (if (Uint32.= sl uz)
+                    (if (not any-v)
+                      (do (set! vmin 0.0) (set! vmax 0.0) (set! any-v true))
+                      (do (when (< 0.0 vmin) (set! vmin 0.0))
+                          (when (> 0.0 vmax) (set! vmax 0.0))))
+                    (if (cblas-fold? sl)
+                      (let [is-stf (cpde-is-state-fold sl)
+                            is-slf (cpde-is-solid-fold sl)
+                            ok     (if is-slf is-sch true)
+                            uv     (if is-stf
+                                     (cinterop-f2d @(Array.unsafe-nth fpal (+ (* (cpde-state-fold-pal-id sl) nch) ch)))
+                                     (if is-slf
+                                       (if is-sch (cinterop-f2d @(Array.unsafe-nth samb ch)) 0.0)
+                                       (if (= ch 0)
+                                         (* (Double.from-int (Int.bit-and (cblas-payload-int sl) 65535)) (/ 1.0 256.0))
+                                         0.0)))]
+                        (when ok
+                          (do
+                            (set! s-vol (+ s-vol (* 64.0 uv)))
+                            (set! s-l1  (+ s-l1  (* 64.0 (Double.abs uv))))
+                            (set! s-l2  (+ s-l2  (* 64.0 (* uv uv))))
+                            (if (not any-v)
+                              (do (set! vmin uv) (set! vmax uv) (set! any-v true))
+                              (do (when (< uv vmin) (set! vmin uv))
+                                  (when (> uv vmax) (set! vmax uv)))))))
+                      (Array.push-back! &unf-bi bi)))))
+              (let [nunf (Array.length &unf-bi)]
+                (do
+                  (when (and (> nunf 0) (ensure-red-pipes! ctx sess))
+                    (let [rcfg    [(cinterop-d2f (Double.from-int (PdeGrid.bdim g)))
+                                   (cinterop-d2f (Double.from-int nunf))
+                                   (cinterop-d2f (Double.from-int @(PdeGrid.pool-cap g)))
+                                   (cinterop-d2f (Double.from-int nch))
+                                   (cinterop-d2f (Double.from-int ch))
+                                   (if is-sch 1.0f 0.0f)
+                                   0.0f 0.0f]
+                          nav-u32 (PdeWGPU.pack-nav-u32 g &unf-bi)
+                          b-cfg   @(PdeGpuSession.b-cfg sess)
+                          b-nav   @(PdeGpuSession.b-nav sess)
+                          b-meta  @(PdeGpuSession.b-meta sess)
+                          gp      @(PdeGpuSession.gpu-ping sess)
+                          rbg     (if (= gp 0) @(PdeGpuSession.red-bg-a sess) @(PdeGpuSession.red-bg-b sess))]
+                      (do
+                        (WGPU.write-floats ctx b-cfg &rcfg)
+                        (WGPU.write-buffer- ctx b-nav (cinterop-u32-arr-as-f32-ptr &nav-u32)
+                                            (wbytes (Array.length &nav-u32)))
+                        (WGPU.dispatch ctx @(PdeGpuSession.pipe-red-brick sess) rbg nunf)
+                        (WGPU.dispatch ctx @(PdeGpuSession.pipe-red-final sess) @(PdeGpuSession.red-fbg sess) 1)
+                        (let [out6 (WGPU.read-floats ctx b-meta 6)]
+                          (do
+                            (set! s-vol (+ s-vol (cinterop-f2d @(Array.unsafe-nth &out6 0))))
+                            (set! s-l1  (+ s-l1  (cinterop-f2d @(Array.unsafe-nth &out6 1))))
+                            (set! s-l2  (+ s-l2  (cinterop-f2d @(Array.unsafe-nth &out6 2))))
+                            (when (> (cinterop-f2d @(Array.unsafe-nth &out6 5)) 0.5)
+                              (let [gmin (cinterop-f2d @(Array.unsafe-nth &out6 3))
+                                    gmax (cinterop-f2d @(Array.unsafe-nth &out6 4))]
+                                (if (not any-v)
+                                  (do (set! vmin gmin) (set! vmax gmax) (set! any-v true))
+                                  (do (when (< gmin vmin) (set! vmin gmin))
+                                      (when (> gmax vmax) (set! vmax gmax)))))))))))
+                  [s-vol s-l1 s-l2 (if any-v vmin 0.0) (if any-v vmax 0.0)]))))))))
+
+  (defn reduce-resident! [ctx sess g ch]
+    (reduce-resident-ex! ctx sess g ch @(PdeGrid.solid-ch-mask g)))
 )
 
 (defmodule PdeWGPU
@@ -3127,6 +4026,16 @@
   (defn add-op! [cs kind i0 i1 i2 i3 i4 i5 i6 d0 d1 d2]
     (cpde-carp-async-add-op- cs kind i0 i1 i2 i3 i4 i5 i6 d0 d1 d2))
 
+  (defn set-primary-meta! [cs solid-mask param-count]
+    (cpde-carp-async-set-primary-meta- cs solid-mask param-count))
+
+  (defn add-solver! [ctx cs g wgsl-src rk-stages solid-mask param-count]
+    (let [is-f16? (> (cpde-carp-async-is-f16- cs) 0)
+          cp-wgsl (if (>= rk-stages 3) (PdeWGPU.slot-copy-wgsl-ex is-f16? @(PdeGrid.n-ch g)) @"")]
+      (cpde-carp-async-add-solver-
+        ctx cs (String.cstr wgsl-src) (String.cstr &cp-wgsl)
+        rk-stages solid-mask param-count)))
+
   (defn destroy! [ctx cs]
     (cpde-carp-async-destroy- ctx cs))
 
@@ -3144,9 +4053,11 @@
 
   (defn submit-burst! [ctx cs g params-arr dt-sub substeps force-all? epoch]
     (let [blas    (PdeGrid.blas g)
+          orig    (PdeGrid.origin g)
           us      (PdeGrid.unfolded-slots g)
           is-f16? (> (cpde-carp-async-is-f16- cs) 0)]
       (do
+        (cpde-carp-async-set-origin- cs @(Vector3.x orig) @(Vector3.y orig) @(Vector3.z orig))
         (when (and is-f16? (or force-all? (> (Array.length us) 0)))
           (PdeGrid.pack-to-f16! g))
         (let [cpu-p (if is-f16?
@@ -3184,9 +4095,11 @@
 
   (defn submit-pipeline! [ctx cs g params-arr dt force-all? epoch]
     (let [blas    (PdeGrid.blas g)
+          orig    (PdeGrid.origin g)
           us      (PdeGrid.unfolded-slots g)
           is-f16? (> (cpde-carp-async-is-f16- cs) 0)]
       (do
+        (cpde-carp-async-set-origin- cs @(Vector3.x orig) @(Vector3.y orig) @(Vector3.z orig))
         (when (and is-f16? (or force-all? (> (Array.length us) 0)))
           (PdeGrid.pack-to-f16! g))
         (let [cpu-p (if is-f16?
@@ -3415,6 +4328,11 @@
 
   (defn destroy! [cpl]
     (do
+      (when @(PdeGpuNestedCoupler.has-seam-pipes cpl)
+        (do
+          (WGPU.free-buffer   @(PdeGpuNestedCoupler.b-seam cpl))
+          (WGPU.free-pipeline @(PdeGpuNestedCoupler.pipe-seam-reflux cpl))
+          (WGPU.free-pipeline @(PdeGpuNestedCoupler.pipe-seam-probe cpl))))
       (WGPU.free-bind-group @(PdeGpuNestedCoupler.rbg-bb cpl))
       (WGPU.free-bind-group @(PdeGpuNestedCoupler.rbg-ba cpl))
       (WGPU.free-bind-group @(PdeGpuNestedCoupler.rbg-ab cpl))
@@ -3503,7 +4421,8 @@
                                                           p-pro p-res b-ncfg
                                                           pbg-aa pbg-ab pbg-ba pbg-bb
                                                           rbg-aa rbg-ab rbg-ba rbg-bb
-                                                          is-f16?)))))))))))))))))
+                                                          is-f16?
+                                                          false p-pro p-res b-ncfg 0)))))))))))))))))
 
   ;; Wake fine bricks in target region (`collar-vox <= 0` => all, `> 0` => collar) that overlap any open coarse brick in `dir_c`!
   (defn- wake-fine-from-coarse-dir! [g-coarse g-fine collar-vox]
@@ -3728,4 +4647,311 @@
 
   (defn restrict-to-coarse-resident! [ctx cpl sess-fine g-fine sess-coarse g-coarse collar-vox conserve-mask]
     (restrict-to-coarse-resident-ex! ctx cpl sess-fine g-fine sess-coarse g-coarse collar-vox 0 conserve-mask))
+
+  ;; Lazily compile & cache the 2 VRAM seam-reflux pipelines (`nested-ring-probe` + `nested-reflux`) & `b-seam` buffer!
+  (defn- ensure-seam-pipes! [ctx cpl need-words]
+    (let [req (max 64 need-words)]
+      (if @(PdeGpuNestedCoupler.has-seam-pipes cpl)
+        (if (<= req @(PdeGpuNestedCoupler.seam-cap-words cpl))
+          true
+          (match (WGPU.create-buffer ctx req)
+            (Result.Error _) false
+            (Result.Success nb)
+              (do
+                (WGPU.free-buffer @(PdeGpuNestedCoupler.b-seam cpl))
+                (PdeGpuNestedCoupler.set-b-seam!         cpl nb)
+                (PdeGpuNestedCoupler.set-seam-cap-words! cpl req)
+                true)))
+        (let [is-f16? @(PdeGpuNestedCoupler.is-f16 cpl)
+              w-prb   (PdeWGPU.nested-ring-probe-wgsl-ex is-f16?)
+              w-ref   (PdeWGPU.nested-reflux-wgsl-ex is-f16?)]
+          (match (WGPU.create-pipeline ctx &w-prb "cs_main")
+            (Result.Error _) false
+            (Result.Success p-prb)
+              (match (WGPU.create-pipeline ctx &w-ref "cs_main")
+                (Result.Error _) (do (WGPU.free-pipeline p-prb) false)
+                (Result.Success p-ref)
+                  (match (WGPU.create-buffer ctx req)
+                    (Result.Error _) (do (WGPU.free-pipeline p-ref) (WGPU.free-pipeline p-prb) false)
+                    (Result.Success b-sm)
+                      (do
+                        (PdeGpuNestedCoupler.set-pipe-seam-probe!  cpl p-prb)
+                        (PdeGpuNestedCoupler.set-pipe-seam-reflux! cpl p-ref)
+                        (PdeGpuNestedCoupler.set-b-seam!           cpl b-sm)
+                        (PdeGpuNestedCoupler.set-seam-cap-words!   cpl req)
+                        (PdeGpuNestedCoupler.set-has-seam-pipes!   cpl true)
+                        true))))))))
+
+  ;; Internal helper: dispatch `nested-ring-probe-wgsl-ex` (`mode == 0` => coarse core, `mode == 1` => fine collar + ring)
+  ;; and read back ONLY the compact `r_vol * n_ch` ring array (`0` `download-fields!` of `g-coarse` or `g-fine`)!
+  (defn- run-seam-probe-resident! [ctx cpl mode sess-coarse g-coarse sess-fine g-fine collar-vox out-sum out-ring]
+    (let [nch-c @(PdeGrid.n-ch g-coarse)
+          nch-f @(PdeGrid.n-ch g-fine)
+          nch   (min nch-c nch-f)
+          bdc   (PdeGrid.bdim g-coarse)
+          bdf   (PdeGrid.bdim g-fine)
+          oc    (PdeGrid.origin g-coarse)
+          of    (PdeGrid.origin g-fine)
+          hc    @(PdeGrid.cell-h g-coarse)
+          hf    @(PdeGrid.cell-h g-fine)
+          box6  [0 0 0 0 0 0]
+          ok    (cpde-nested-inscribed-box-c
+                  bdc @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                  bdf @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                  collar-vox (cinterop-i32-arr-ptr &box6))]
+      (do
+        (for [c 0 (min nch (Array.length out-sum))]
+          (Array.aset! out-sum c 0.0))
+        (when (and (> nch 0) (= ok 1))
+          (let [cx0  @(Array.unsafe-nth &box6 0) cx1 @(Array.unsafe-nth &box6 1)
+                cy0  @(Array.unsafe-nth &box6 2) cy1 @(Array.unsafe-nth &box6 3)
+                cz0  @(Array.unsafe-nth &box6 4) cz1 @(Array.unsafe-nth &box6 5)
+                rvol (* (* (+ (- cx1 cx0) 2) (+ (- cy1 cy0) 2)) (+ (- cz1 cz0) 2))
+                nw   (* rvol nch)]
+            (when (and (> rvol 0) (ensure-seam-pipes! ctx cpl (* rvol (+ nch 1))))
+              (do
+                (PdeGpuSession.flush-dirty-slots! ctx sess-coarse g-coarse)
+                (PdeGpuSession.flush-dirty-slots! ctx sess-fine g-fine)
+                (let [act-c  (PyramidBlas64.compact-active-bricks (PdeGrid.blas g-coarse))
+                      act-f  (PyramidBlas64.compact-active-bricks (PdeGrid.blas g-fine))
+                      nav-c  (PdeWGPU.pack-nav-u32 g-coarse &act-c)
+                      nav-f  (PdeWGPU.pack-nav-u32 g-fine &act-f)
+                      fpal   (if (= mode 0) (PdeGrid.fold-pal g-coarse) (PdeGrid.fold-pal g-fine))
+                      nch-p  (if (= mode 0) nch-c nch-f)
+                      npal   (min (Array.length fpal) (* 64 nch-p))
+                      ncfg   (Array.replicate (+ 32 (* 64 nch-p)) &0.0f)
+                      b-ncfg @(PdeGpuNestedCoupler.b-ncfg cpl)
+                      b-navc @(PdeGpuSession.b-nav sess-coarse)
+                      b-navf @(PdeGpuSession.b-nav sess-fine)
+                      b-srcc (PdeGpuSession.active-buffer sess-coarse)
+                      b-srcf (PdeGpuSession.active-buffer sess-fine)
+                      b-seam @(PdeGpuNestedCoupler.b-seam cpl)
+                      p-prb  @(PdeGpuNestedCoupler.pipe-seam-probe cpl)
+                      bufs   [b-ncfg b-navc b-srcc b-navf b-srcf b-seam]]
+                  (do
+                    (Array.aset! &ncfg 0  (cinterop-d2f (Double.from-int bdc)))
+                    (Array.aset! &ncfg 1  (cinterop-d2f (Double.from-int bdf)))
+                    (Array.aset! &ncfg 2  (cinterop-d2f (Double.from-int nch)))
+                    (Array.aset! &ncfg 3  (cinterop-d2f (Double.from-int @(PdeGrid.pool-cap g-coarse))))
+                    (Array.aset! &ncfg 4  (cinterop-d2f (Double.from-int @(PdeGrid.pool-cap g-fine))))
+                    (Array.aset! &ncfg 5  (cinterop-d2f (Double.from-int mode)))
+                    (Array.aset! &ncfg 6  (cinterop-d2f (Double.from-int @(PdeGrid.wall-mode g-coarse))))
+                    (Array.aset! &ncfg 7  (cinterop-d2f (Double.from-int cx0)))
+                    (Array.aset! &ncfg 8  (cinterop-d2f (Double.from-int cx1)))
+                    (Array.aset! &ncfg 9  (cinterop-d2f (Double.from-int cy0)))
+                    (Array.aset! &ncfg 10 (cinterop-d2f (Double.from-int cy1)))
+                    (Array.aset! &ncfg 11 (cinterop-d2f (Double.from-int cz0)))
+                    (Array.aset! &ncfg 12 (cinterop-d2f (Double.from-int cz1)))
+                    (Array.aset! &ncfg 13 (cinterop-d2f (- @(Vector3.x of) @(Vector3.x oc))))
+                    (Array.aset! &ncfg 14 (cinterop-d2f (- @(Vector3.y of) @(Vector3.y oc))))
+                    (Array.aset! &ncfg 15 (cinterop-d2f (- @(Vector3.z of) @(Vector3.z oc))))
+                    (Array.aset! &ncfg 16 (cinterop-d2f hc))
+                    (Array.aset! &ncfg 17 (cinterop-d2f hf))
+                    (Array.aset! &ncfg 18 (cinterop-d2f (/ 1.0 hc)))
+                    (Array.aset! &ncfg 19 (cinterop-d2f (/ 1.0 hf)))
+                    (Array.aset! &ncfg 22 (cinterop-d2f (Double.from-int nch-c)))
+                    (Array.aset! &ncfg 23 (cinterop-d2f (Double.from-int nch-f)))
+                    (for [p 0 npal]
+                      (Array.aset! &ncfg (+ 32 p) @(Array.unsafe-nth fpal p)))
+                    (WGPU.write-floats ctx b-ncfg &ncfg)
+                    (WGPU.write-buffer- ctx b-navc (cinterop-u32-arr-as-f32-ptr &nav-c) (nc-wbytes (Array.length &nav-c)))
+                    (WGPU.write-buffer- ctx b-navf (cinterop-u32-arr-as-f32-ptr &nav-f) (nc-wbytes (Array.length &nav-f)))
+                    (match (WGPU.create-bind-group ctx p-prb &bufs)
+                      (Result.Error _) ()
+                      (Result.Success bg)
+                        (do
+                          (WGPU.dispatch ctx p-prb bg (WGPU.workgroups-for rvol))
+                          (WGPU.free-bind-group bg)
+                          (let [raw-f (WGPU.read-floats ctx b-seam nw)
+                                has-r (>= (Array.length out-ring) nw)]
+                            (for [r 0 rvol]
+                              (for [c 0 nch]
+                                (let [k (+ (* r nch) c)
+                                      v (cinterop-f2d @(Array.unsafe-nth &raw-f k))]
+                                  (do
+                                    (when has-r (Array.aset! out-ring k v))
+                                    (when (< c (Array.length out-sum))
+                                      (Array.aset! out-sum c (+ @(Array.unsafe-nth out-sum c) v)))))))))))))))))))
+
+  (defn- accumulate-seam-collar-delta-resident! [ctx cpl seam sess-coarse g-coarse sess-fine g-fine]
+    (let [nch   (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+          rcap  @(PdeNestedSeam.ring-cap seam)
+          col   @(PdeNestedSeam.collar-vox seam)
+          col-m (Array.replicate (max 1 nch) &0.0)
+          fbase (PdeNestedSeam.fine-col-base seam)
+          fout  (PdeNestedSeam.fine-outflow seam)
+          rbase (PdeNestedSeam.ring-base seam)
+          rcur  (PdeNestedSeam.ring-cur seam)
+          rdf   (PdeNestedSeam.ring-df seam)]
+      (do
+        (run-seam-probe-resident! ctx cpl 1 sess-coarse g-coarse sess-fine g-fine col &col-m rcur)
+        (for [c 0 nch]
+          (Array.aset! fout c
+            (+ @(Array.unsafe-nth fout c)
+               (- @(Array.unsafe-nth &col-m c) @(Array.unsafe-nth fbase c)))))
+        (let [nw (* rcap nch)]
+          (for [k 0 nw]
+            (Array.aset! rdf k
+              (+ @(Array.unsafe-nth rdf k)
+                 (- @(Array.unsafe-nth rcur k) @(Array.unsafe-nth rbase k)))))))))
+
+  ;; Begin a 100% VRAM-Resident 2-Way Berger-Colella Refluxed Macro-Step `[t, t + dt_c]` (`0` `download-fields!`):
+  ;;   1. Snapshots `sess-coarse` core mass at `t` in VRAM,
+  ;;   2. Prolongates `sess-coarse(t)` into `sess-fine`'s outer `collar-vox` halo in VRAM (setting closed-box `wall-mode = 1` on `g-fine`),
+  ;;   3. Snapshots `sess-fine`'s collar + per-ring-cell mass baseline in VRAM!
+  (defn begin-step-resident! [ctx cpl seam sess-coarse g-coarse sess-fine g-fine]
+    (let [nch   (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))
+          rvol  (PdeGrid.ensure-seam-ring-cap! seam g-coarse g-fine)
+          rcap  @(PdeNestedSeam.ring-cap seam)
+          col   @(PdeNestedSeam.collar-vox seam)
+          fout  (PdeNestedSeam.fine-outflow seam)
+          rdf   (PdeNestedSeam.ring-df seam)
+          empty (the (Array Double) [])]
+      (when (and (> nch 0) (> rvol 0))
+        (do
+          (PdeGrid.set-wall-mode! g-fine 1)
+          (run-seam-probe-resident! ctx cpl 0 sess-coarse g-coarse sess-fine g-fine col
+                                    (PdeNestedSeam.coarse-core-m0 seam) &empty)
+          (ignore (prolongate-halo-resident! ctx cpl sess-coarse g-coarse sess-fine g-fine col))
+          (for [c 0 nch] (Array.aset! fout c 0.0))
+          (for [k 0 (* rcap nch)] (Array.aset! rdf k 0.0))
+          (run-seam-probe-resident! ctx cpl 1 sess-coarse g-coarse sess-fine g-fine col
+                                    (PdeNestedSeam.fine-col-base seam)
+                                    (PdeNestedSeam.ring-base seam))
+          (PdeNestedSeam.set-active?! seam true)))))
+
+  ;; Mid-macrostep VRAM halo refresh (accumulates fine flux crossed so far before re-prolongating `sess-fine`'s collar in VRAM!).
+  (defn refresh-halo-resident! [ctx cpl seam sess-coarse g-coarse sess-fine g-fine]
+    (when @(PdeNestedSeam.active? seam)
+      (let [col @(PdeNestedSeam.collar-vox seam)]
+        (do
+          (accumulate-seam-collar-delta-resident! ctx cpl seam sess-coarse g-coarse sess-fine g-fine)
+          (ignore (prolongate-halo-resident! ctx cpl sess-coarse g-coarse sess-fine g-fine col))
+          (run-seam-probe-resident! ctx cpl 1 sess-coarse g-coarse sess-fine g-fine col
+                                    (PdeNestedSeam.fine-col-base seam)
+                                    (PdeNestedSeam.ring-base seam))))))
+
+  ;; Complete a 100% VRAM-Resident 2-Way Berger-Colella Refluxed Macro-Step `[t, t + dt_c]` (`0` `download-fields!`):
+  ;;   1. Harvests net fine outflow `Phi_f` into collar & net coarse outflow `Phi_c = M_c(t) - M_c^{pre}(t + dt_c)`,
+  ;;   2. Restricts `sess-fine`'s interior core onto `sess-coarse` in VRAM (`conserve-mask`),
+  ;;   3. Applies exact Berger-Colella seam reflux `Delta Phi = Phi_f - Phi_c` onto `sess-coarse`'s 1-cell ring in VRAM (`:f32` & `:f16`)!
+  (defn end-step-resident! [ctx cpl seam sess-coarse g-coarse sess-fine g-fine]
+    (when @(PdeNestedSeam.active? seam)
+      (let [nch-c @(PdeGrid.n-ch g-coarse)
+            nch-f @(PdeGrid.n-ch g-fine)
+            nch   (min nch-c nch-f)
+            col   @(PdeNestedSeam.collar-vox seam)
+            cmask @(PdeNestedSeam.conserve-mask seam)
+            rmask @(PdeNestedSeam.reflux-mask seam)
+            rcap  @(PdeNestedSeam.ring-cap seam)
+            m0    (PdeNestedSeam.coarse-core-m0 seam)
+            m1    (Array.replicate (max 1 nch) &0.0)
+            fout  (PdeNestedSeam.fine-outflow seam)
+            dphi  (Array.replicate (max 1 nch) &0.0)
+            empty (the (Array Double) [])]
+        (do
+          (accumulate-seam-collar-delta-resident! ctx cpl seam sess-coarse g-coarse sess-fine g-fine)
+          (run-seam-probe-resident! ctx cpl 0 sess-coarse g-coarse sess-fine g-fine col &m1 &empty)
+          (for [c 0 nch]
+            (let [phi-c (- @(Array.unsafe-nth m0 c) @(Array.unsafe-nth &m1 c))
+                  phi-f @(Array.unsafe-nth fout c)]
+              (Array.aset! &dphi c (- phi-f phi-c))))
+          (PdeGrid.wake-coarse-for-nested! g-coarse g-fine col (not (= rmask 0)))
+          (PdeGpuSession.flush-dirty-slots! ctx sess-coarse g-coarse)
+          (ignore (restrict-to-coarse-resident! ctx cpl sess-fine g-fine sess-coarse g-coarse col cmask))
+          (when (not (= rmask 0))
+            (let [bdc    (PdeGrid.bdim g-coarse)
+                  bdf    (PdeGrid.bdim g-fine)
+                  oc     (PdeGrid.origin g-coarse)
+                  of     (PdeGrid.origin g-fine)
+                  hc     @(PdeGrid.cell-h g-coarse)
+                  hf     @(PdeGrid.cell-h g-fine)
+                  box6   [0 0 0 0 0 0]
+                  ok     (cpde-nested-inscribed-box-c
+                           bdc @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                           bdf @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                           col (cinterop-i32-arr-ptr &box6))]
+              (when (= ok 1)
+                (let [cx0    @(Array.unsafe-nth &box6 0) cx1 @(Array.unsafe-nth &box6 1)
+                      cy0    @(Array.unsafe-nth &box6 2) cy1 @(Array.unsafe-nth &box6 3)
+                      cz0    @(Array.unsafe-nth &box6 4) cz1 @(Array.unsafe-nth &box6 5)
+                      rvol   (* (* (+ (- cx1 cx0) 2) (+ (- cy1 cy0) 2)) (+ (- cz1 cz0) 2))
+                      du-len (* rvol (+ nch 1))
+                      du-f   (Array.replicate du-len &0.0f)
+                      blas-c (PdeGrid.blas g-coarse)
+                      nown   (cpde-nested-prepare-reflux-du-c
+                               (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-c))
+                               (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-c))
+                               (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g-coarse))
+                               bdc @(PdeGrid.pool-cap g-coarse) nch @(PdeGrid.wall-mode g-coarse)
+                               @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                               bdf @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                               col rmask
+                               (cinterop-f64-arr-ptr &dphi)
+                               (cinterop-f64-arr-ptr (PdeNestedSeam.ring-df seam))
+                               rcap
+                               (cinterop-f32-arr-ptr &du-f))]
+                  (when (and (> nown 0) (ensure-seam-pipes! ctx cpl du-len))
+                    (let [act-c  (PyramidBlas64.compact-active-bricks blas-c)
+                          nav-c  (PdeWGPU.pack-nav-u32 g-coarse &act-c)
+                          ncfg   (Array.replicate 32 &0.0f)
+                          b-ncfg @(PdeGpuNestedCoupler.b-ncfg cpl)
+                          b-navc @(PdeGpuSession.b-nav sess-coarse)
+                          b-seam @(PdeGpuNestedCoupler.b-seam cpl)
+                          b-dstc (PdeGpuSession.active-buffer sess-coarse)
+                          p-ref  @(PdeGpuNestedCoupler.pipe-seam-reflux cpl)
+                          bufs   [b-ncfg b-navc b-seam b-dstc]]
+                      (do
+                        (Array.aset! &ncfg 0  (cinterop-d2f (Double.from-int bdc)))
+                        (Array.aset! &ncfg 2  (cinterop-d2f (Double.from-int nch)))
+                        (Array.aset! &ncfg 6  (cinterop-d2f (Double.from-int @(PdeGrid.wall-mode g-coarse))))
+                        (Array.aset! &ncfg 7  (cinterop-d2f (Double.from-int cx0)))
+                        (Array.aset! &ncfg 8  (cinterop-d2f (Double.from-int cx1)))
+                        (Array.aset! &ncfg 9  (cinterop-d2f (Double.from-int cy0)))
+                        (Array.aset! &ncfg 10 (cinterop-d2f (Double.from-int cy1)))
+                        (Array.aset! &ncfg 11 (cinterop-d2f (Double.from-int cz0)))
+                        (Array.aset! &ncfg 12 (cinterop-d2f (Double.from-int cz1)))
+                        (Array.aset! &ncfg 22 (cinterop-d2f (Double.from-int nch-c)))
+                        (WGPU.write-floats ctx b-ncfg &ncfg)
+                        (WGPU.write-buffer- ctx b-navc (cinterop-u32-arr-as-f32-ptr &nav-c) (nc-wbytes (Array.length &nav-c)))
+                        (WGPU.write-floats ctx b-seam &du-f)
+                        (match (WGPU.create-bind-group ctx p-ref &bufs)
+                          (Result.Error _) ()
+                          (Result.Success bg)
+                            (do
+                              (WGPU.dispatch ctx p-ref bg (WGPU.workgroups-for rvol))
+                              (WGPU.free-bind-group bg))))))))))
+          (PdeNestedSeam.set-active?! seam false)))))
+
+  ;; Compute exact composite multi-resolution integral `int_{Omega_c \ Omega_seam} beta_c u_c dV + int_{Omega_seam} beta_f u_f dV`
+  ;; directly in VRAM (`0` `download-fields!`)!
+  (defn composite-mass-resident! [ctx cpl sess-coarse g-coarse sess-fine g-fine collar-vox ch]
+    (let [nch (min @(PdeGrid.n-ch g-coarse) @(PdeGrid.n-ch g-fine))]
+      (if (or (< ch 0) (>= ch nch))
+        0.0
+        (let [hc    @(PdeGrid.cell-h g-coarse)
+              hf    @(PdeGrid.cell-h g-fine)
+              vol-c (* hc (* hc hc))
+              vol-f (* hf (* hf hf))
+              red-c (PdeGpuSession.reduce-resident-ex! ctx sess-coarse g-coarse ch 0)
+              tot-c (* vol-c @(Array.unsafe-nth &red-c 0))
+              oc    (PdeGrid.origin g-coarse)
+              of    (PdeGrid.origin g-fine)
+              box6  [0 0 0 0 0 0]
+              ok    (cpde-nested-inscribed-box-c
+                      (PdeGrid.bdim g-coarse) @(Vector3.x oc) @(Vector3.y oc) @(Vector3.z oc) hc
+                      (PdeGrid.bdim g-fine)   @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) hf
+                      collar-vox (cinterop-i32-arr-ptr &box6))]
+          (if (= ok 0)
+            tot-c
+            (let [core-c (Array.replicate nch &0.0)
+                  col-f  (Array.replicate nch &0.0)
+                  empty  (the (Array Double) [])
+                  red-f  (PdeGpuSession.reduce-resident-ex! ctx sess-fine g-fine ch 0)
+                  tot-f  (* vol-f @(Array.unsafe-nth &red-f 0))]
+              (do
+                (run-seam-probe-resident! ctx cpl 0 sess-coarse g-coarse sess-fine g-fine collar-vox &core-c &empty)
+                (run-seam-probe-resident! ctx cpl 1 sess-coarse g-coarse sess-fine g-fine collar-vox &col-f  &empty)
+                (+ (- tot-c @(Array.unsafe-nth &core-c ch))
+                   (- tot-f @(Array.unsafe-nth &col-f  ch))))))))))
 )
