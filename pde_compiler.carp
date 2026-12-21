@@ -209,7 +209,7 @@
           (cpde-ext-shift1)
           (let [lpair (cpde-assoc-lookup expr locals)]
             (if (not (empty? lpair))
-              (cpde-expr-extents (cadr lpair) locals)
+              (cadr lpair)
               (cpde-ext-chan)))))
     (list? expr)
       (if (empty? expr)
@@ -329,7 +329,7 @@
       (let [v-sym  (car pairs)
             v-expr (cadr pairs)
             e0     (cpde-expr-extents v-expr locals)
-            nlocs  (cons (list v-sym v-expr) locals)
+            nlocs  (cons (list v-sym e0) locals)
             rest-r (cpde-let-extents (cddr pairs) nlocs)]
         (list (cpde-ext-max e0 (car rest-r)) (cadr rest-r))))))
 
@@ -903,7 +903,7 @@
             (cond
               (not (empty? lpair))
                 (if (cpde-off-zero? off)
-                  (Dynamic.String.concat ["_l_" (cpde-sym-c expr)])
+                  (caddr lpair)
                   (cpde-emit-expr (cadr lpair) chans params locals off target))
               (> ci -1) (cpde-ch-read ci ai target)
               (> pi -1) (Dynamic.String.concat ["_p_" (cpde-sym-c expr)])
@@ -1297,11 +1297,12 @@
       (let [v-sym  (car pairs)
             v-expr (cadr pairs)
             v-c    (cpde-sym-c v-sym)
+            l-var  (Dynamic.String.concat ["_l_" v-c])
             rhs    (cpde-emit-expr v-expr chans params locals '(0 0 0) target)
             line   (if (= target 'c)
-                     (Dynamic.String.concat ["                    float _l_" v-c " = " rhs ";\n"])
-                     (Dynamic.String.concat ["        let _l_" v-c ": f32 = " rhs ";\n"]))
-            nlocs  (cons (list v-sym v-expr) locals)
+                     (Dynamic.String.concat ["                    float " l-var " = " rhs ";\n"])
+                     (Dynamic.String.concat ["        let " l-var ": f32 = " rhs ";\n"]))
+            nlocs  (cons (list v-sym v-expr l-var) locals)
             rest-r (cpde-emit-let-bindings (cddr pairs) chans params nlocs target)]
         (list (Dynamic.String.concat [line (car rest-r)])
               (cadr rest-r))))))
