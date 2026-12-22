@@ -20,5 +20,6 @@
 
 (load "pde_grid.carp")
 (load "pde_compiler.carp")
+(load "pde_adjoint.carp")
 (load "pde_coupling.carp")
 (load "pde_multiscale.carp")

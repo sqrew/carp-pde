@@ -6911,4 +6911,6 @@ static inline double cpde_composite_nested_mass_c(
     return m_total;
 }
 
+#include "pde_adjoint_runtime.h"
+
 #endif /* CARP_PDE_RUNTIME_H */

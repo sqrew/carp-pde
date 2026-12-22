@@ -126,6 +126,19 @@
   "void $NAME(uint32_t* dir, int nb, uint32_t* sh, uint32_t* dc, int nch)"
   "$DECL { cpde_rk3_copy_live_f16_c(dir, nb, sh, dc, nch); }")
 
+(deftemplate cpde-opt-f64-ptr
+  (Fn [(Ref (Array Double)) Int] (Ptr Double))
+  "double* $NAME(Array* a, int min_len)"
+  "$DECL { return (a && (int)a->len >= min_len && min_len > 0) ? (double*)a->data : NULL; }")
+
+(deftemplate cpde-adj-axpby-bricks-c
+  (Fn [(Ptr Uint32) (Ptr Float)
+       (Ptr Uint32) (Ptr Float) Double
+       (Ptr Uint32) (Ptr Float) Double
+       Int Int] ())
+  "void $NAME(uint32_t* ddir, float* df, uint32_t* adir, float* af, double alpha, uint32_t* bdir, float* bf, double beta, int nb, int nch)"
+  "$DECL { cpde_adj_axpby_bricks_c(ddir, df, adir, af, alpha, bdir, bf, beta, nb, nch); }")
+
 (deftemplate cpde-helmholtz-coarse-c
   (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte) (Ptr Float)
        Int Int Int (Ptr Int) Int Int Int Int Int Double Double Double Int] ())
@@ -2186,8 +2199,8 @@
                     (* f-alpha @(Array.unsafe-nth sbuf (+ ub bit))))))))
           (solve-helmholtz-pcg! g u-ch scratch-rhs-ch -1 lut-mode alpha kappa max-iters eff-tol)))))
 
-  ;; Fast `MGCG`-Accelerated 3D Cut-Cell Chorin-Temam Helmholtz-Hodge Incompressible Velocity Projection!
-  (defn project-incompressible-pcg! [g vx-ch vy-ch vz-ch p-ch div-ch dt max-iters tol]
+  ;; Single-pass Cut-Cell Chorin-Temam Helmholtz-Hodge Velocity Projection (`u -> u_proj, p`)!
+  (defn project-incompressible-pass-pcg! [g vx-ch vy-ch vz-ch p-ch div-ch dt max-iters tol]
     (let [blas (PdeGrid.blas g)
           act  (PyramidBlas64.compact-active-bricks blas)
           na   (Array.length &act)
@@ -2197,36 +2210,39 @@
           h    @(PdeGrid.cell-h g)]
       (if (<= na 0)
         0.0
-        (let [sub-it (if (> max-iters 2) max-iters 24)
-              mdiv   0.0]
+        (let [sub-it (if (> max-iters 2) max-iters 24)]
           (do
-            (for [ps 0 2]
-              (do
-                (cpde-vel-div-c
-                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
-                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
-                  (cinterop-f32-arr-ptr (src-buf g))
-                  (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
-                  (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
-                  (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
-                  @(PdeGrid.wall-kin-count g)
-                  bd nch wm
-                  (cinterop-i32-arr-ptr &act) na
-                  vx-ch vy-ch vz-ch p-ch div-ch h dt)
-                (ignore (solve-poisson-pcg! g p-ch div-ch -1 false sub-it tol))
-                (set! mdiv
-                  (cpde-vel-sub-grad-c
-                    (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
-                    (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
-                    (cinterop-f32-arr-ptr (src-buf g))
-                    (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
-                    (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
-                    (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
-                    @(PdeGrid.wall-kin-count g)
-                    bd nch wm
-                    (cinterop-i32-arr-ptr &act) na
-                    vx-ch vy-ch vz-ch p-ch h dt))))
-            mdiv)))))
+            (cpde-vel-div-c
+              (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+              (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+              (cinterop-f32-arr-ptr (src-buf g))
+              (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+              (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+              (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
+              @(PdeGrid.wall-kin-count g)
+              bd nch wm
+              (cinterop-i32-arr-ptr &act) na
+              vx-ch vy-ch vz-ch p-ch div-ch h dt)
+            (ignore (solve-poisson-pcg! g p-ch div-ch -1 false sub-it tol))
+            (cpde-vel-sub-grad-c
+              (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+              (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+              (cinterop-f32-arr-ptr (src-buf g))
+              (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+              (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+              (cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
+              @(PdeGrid.wall-kin-count g)
+              bd nch wm
+              (cinterop-i32-arr-ptr &act) na
+              vx-ch vy-ch vz-ch p-ch h dt))))))
+
+  ;; Fast `MGCG`-Accelerated 3D Cut-Cell Chorin-Temam Helmholtz-Hodge Incompressible Velocity Projection!
+  (defn project-incompressible-pcg! [g vx-ch vy-ch vz-ch p-ch div-ch dt max-iters tol]
+    (let [mdiv 0.0]
+      (do
+        (for [ps 0 2]
+          (set! mdiv (project-incompressible-pass-pcg! g vx-ch vy-ch vz-ch p-ch div-ch dt max-iters tol)))
+        mdiv)))
 
   ;; Measure exact FVM cut-cell `max |div_moving(u)|` across all active open cells (`u . n = v_wall . n` on moving walls)
   (defn max-divergence [g vx-ch vy-ch vz-ch]
@@ -3630,4 +3646,92 @@
         @(PyramidBlas64.bdim blas-f)
         @(Vector3.x of) @(Vector3.y of) @(Vector3.z of) @(PdeGrid.cell-h g-fine)
         collar-vox ch)))
+
+  ;; Copy all live unfolded `RingPool` slots from `(src-buf g)` / `(src-f16 g)` into `(dst-buf g)` / `(dst-f16 g)`!
+  (defn copy-live-src-to-dst! [g is-f16?]
+    (let [dir (PyramidBlas64.dir (PdeGrid.blas g))
+          nb  (Array.length dir)
+          nch @(PdeGrid.n-ch g)]
+      (if is-f16?
+        (cpde-rk3-copy-f16-c
+          (cinterop-u32-arr-ptr dir) nb
+          (cinterop-u32-arr-ptr (src-f16 g))
+          (cinterop-u32-arr-ptr (dst-f16 g))
+          nch)
+        (cpde-rk3-copy-f32-c
+          (cinterop-u32-arr-ptr dir) nb
+          (cinterop-f32-arr-ptr (src-buf g))
+          (cinterop-f32-arr-ptr (dst-buf g))
+          nch))))
+
+  ;; In-place `(dst-buf g) = alpha * (rk-buf g) + beta * (dst-buf g)` across all unfolded bricks (used by `:rk3` adjoint)!
+  (defn axpby-dst-from-rk-dst! [g alpha beta]
+    (let [dir (PyramidBlas64.dir (PdeGrid.blas g))
+          dp  (cinterop-u32-arr-ptr dir)
+          nb  (Array.length dir)
+          nch @(PdeGrid.n-ch g)
+          df  (cinterop-f32-arr-ptr (dst-buf g))
+          rf  (cinterop-f32-arr-ptr (rk-buf g))]
+      (cpde-adj-axpby-bricks-c dp df dp rf alpha dp df beta nb nch)))
+
+  ;; Mirror `primal-g`'s unfolded brick support & solid-voxel bitmasks onto `adj-g`, freeing any non-primal
+  ;; slots in `adj-g` so `live-pool-slots(adj-g) == live-pool-slots(primal-g)` always, and return `adj_bricks`!
+  (defn prepare-adjoint-bricks! [primal-g adj-g]
+    (let [p-blas (PdeGrid.blas primal-g)
+          a-blas (PdeGrid.blas adj-g)
+          p-dir  (PyramidBlas64.dir p-blas)
+          a-dir  (PyramidBlas64.dir a-blas)
+          p-hdr  (PyramidBlas64.headers p-blas)
+          a-hdr  (PyramidBlas64.headers a-blas)
+          bd     @(PyramidBlas64.bdim p-blas)
+          bd2    (* bd bd)
+          nb     (Array.length p-dir)
+          uz     (u32-z)
+          ff     (u32-f)
+          out    (the (Array Int) [])]
+      (do
+        (PdeGrid.set-solid-ch-mask! adj-g @(PdeGrid.solid-ch-mask primal-g))
+        (PdeGrid.set-wall-mode!     adj-g @(PdeGrid.wall-mode primal-g))
+        (PdeGrid.set-cell-h!        adj-g @(PdeGrid.cell-h primal-g))
+        (PdeGrid.set-origin!        adj-g @(PdeGrid.origin primal-g))
+        (for [bi 0 nb]
+          (let [psl   @(Array.unsafe-nth p-dir bi)
+                asl   @(Array.unsafe-nth a-dir bi)
+                p-unf (and (not (Uint32.= psl uz)) (not (cblas-fold? psl)))
+                a-unf (and (not (Uint32.= asl uz)) (not (cblas-fold? asl)))
+                bz    (/ bi bd2)
+                rem   (- bi (* bz bd2))
+                by    (/ rem bd)
+                bx    (- rem (* by bd))]
+            (if (and a-unf (not p-unf))
+              (let [apid (cblas-payload-int asl)
+                    ahb  (* apid 8)]
+                (do
+                  (zero-slot! adj-g apid)
+                  (Array.aset! a-hdr (+ ahb 0) uz)
+                  (Array.aset! a-hdr (+ ahb 1) uz)
+                  (Array.aset! a-hdr (+ ahb 2) uz)
+                  (Array.aset! a-hdr (+ ahb 3) uz)
+                  (Array.aset! a-hdr (+ ahb 4) uz)
+                  (Array.aset! a-hdr (+ ahb 5) uz)
+                  (ignore (PyramidBlas64.try-fold-or-free-brick! a-blas (PdeGrid.pool adj-g) bx by bz))))
+              (when p-unf
+                (let [ppid (cblas-payload-int psl)
+                      phb  (* ppid 8)
+                      apid (if a-unf
+                             (cblas-payload-int asl)
+                             (PyramidBlas64.ensure-unfolded-brick! a-blas (PdeGrid.pool adj-g) bx by bz false))]
+                  (when (> apid 0)
+                    (let [ahb (* apid 8)]
+                      (do
+                        (when (not a-unf)
+                          (zero-slot! adj-g apid))
+                        (Array.aset! a-hdr (+ ahb 0) @(Array.unsafe-nth p-hdr (+ phb 0)))
+                        (Array.aset! a-hdr (+ ahb 1) @(Array.unsafe-nth p-hdr (+ phb 1)))
+                        (Array.aset! a-hdr (+ ahb 2) @(Array.unsafe-nth p-hdr (+ phb 2)))
+                        (Array.aset! a-hdr (+ ahb 3) @(Array.unsafe-nth p-hdr (+ phb 3)))
+                        (Array.aset! a-hdr (+ ahb 4) ff)
+                        (Array.aset! a-hdr (+ ahb 5) ff)
+                        (Array.push-back! &out bi)))))))))
+        out)))
 )

@@ -566,6 +566,14 @@
   (dt! u (* ku (laplacian u)))
   (dt! v (* kv (laplacian v))))
 
+(defpde AdjointMppiCtrlPde
+  [:channels   [u src-mask]
+   :params     [ux-ctrl uy-ctrl diff-k src-gain]
+   :integrator :rk2]
+  (dt! u (+ (- (* diff-k (laplacian u))
+               (advect u ux-ctrl uy-ctrl 0.0))
+            (* src-gain src-mask))))
+
 (defn assert-wgsl-compiles [ctx state wgsl label]
   (match (WGPU.create-pipeline ctx wgsl "cs_main")
     (Result.Error e)
@@ -4515,6 +4523,879 @@
                                                     (set! state (Test.assert-true &state
                                                                   (< eh 0.008)
                                                                   "PdeGpuNestedCoupler :storage :f16 VRAM 2-way seam reflux conserves composite mass (< 8e-3 f16 precision) on RX 580!"))))))))))))))
+
+                      ;; =============================================================
+                      ;; 25. First-Class Discrete Adjoints:
+                      ;;     - Dawn/Tint RX 580 `.adjoint-wgsl` Compilation Sweep (23 PDEs)
+                      ;;     - Exact Discrete Transpose / Directional-Derivative Checks
+                      ;;       (`:euler`, `:rk2`, `:rk3`, `:f16`, `:solid-channels`, `halo=2`, Cut-Cells)
+                      ;;     - `PdeTape` (`stride = 1` vs Revolve Keyframe `stride = 4`) &
+                      ;;       Adjoint-MPPI Time-Varying Control Schedule Optimization
+                      ;;     - Cut-Cell `grad-sdf`, `grad-mat-lut`, `wall-force-axis-topo!` &
+                      ;;       Spatial `div-var` Topology Optimization
+                      ;;     - Zero-Checkpoint IFT `solve-poisson-adjoint!`,
+                      ;;       `diffuse-implicit-adjoint!`, & Cut-Cell `project-incompressible-adjoint!`
+                      ;;     - Live Radeon RX 580 `PdeGpuAdjoint` Parity (`:euler`, `:rk2`, `:rk3`, `:f16`)!
+                      ;; =============================================================
+
+                      ;; 25A. Dawn/Tint RX 580 `.adjoint-wgsl` Shader Compilation Sweep!
+                      (let [aw1  (SpaceAtmos.adjoint-wgsl)
+                            aw2  (ElectroThermal.adjoint-wgsl)
+                            aw3  (AcousticWave.adjoint-wgsl)
+                            aw4  (MaxwellEM.adjoint-wgsl)
+                            aw5  (MhdAdvect.adjoint-wgsl)
+                            aw6  (MusclPlume.adjoint-wgsl)
+                            aw7  (CahnHilliard.adjoint-wgsl)
+                            aw8  (ConjugateBulkhead.adjoint-wgsl)
+                            aw9  (HamiltonJacobiSdf.adjoint-wgsl)
+                            aw10 (AdvectRk3.adjoint-wgsl)
+                            aw11 (WaveRk3F16.adjoint-wgsl)
+                            aw12 (DielectricEikonal.adjoint-wgsl)
+                            aw13 (VofLiquidPde.adjoint-wgsl)
+                            aw14 (StiffExpPde.adjoint-wgsl)
+                            aw15 (SmoothCutAcoustic.adjoint-wgsl)
+                            aw16 (MovingWallAcousticPde.adjoint-wgsl)
+                            aw17 (Continuum16Pde.adjoint-wgsl)
+                            aw18 (Spectrum20Pde.adjoint-wgsl)
+                            aw19 (NestedMixed1HopPde.adjoint-wgsl)
+                            aw20 (NavierCauchy2HopPde.adjoint-wgsl)
+                            aw21 (VarDiffusivityPde.adjoint-wgsl)
+                            aw22 (WorldSurfaceRobinPde.adjoint-wgsl)
+                            aw23 (AdjointMppiCtrlPde.adjoint-wgsl)]
+                        (do
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw1  "SpaceAtmos.adjoint-wgsl compiles via Dawn/Tint on RX 580"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw2  "ElectroThermal.adjoint-wgsl compiles via Dawn/Tint on RX 580"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw3  "AcousticWave.adjoint-wgsl compiles via Dawn/Tint on RX 580"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw4  "MaxwellEM.adjoint-wgsl (:storage :f16) compiles via Dawn/Tint on RX 580"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw5  "MhdAdvect.adjoint-wgsl (curl/cross/dot3/len3/smoothstep) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw6  "MusclPlume.adjoint-wgsl (halo=2 div-muscl :rk2) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw7  "CahnHilliard.adjoint-wgsl (halo=2 biharmonic :rk2) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw8  "ConjugateBulkhead.adjoint-wgsl (:solid-channels) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw9  "HamiltonJacobiSdf.adjoint-wgsl (redist-sdf/eikonal) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw10 "AdvectRk3.adjoint-wgsl (halo=2 :rk3) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw11 "WaveRk3F16.adjoint-wgsl (:f16 :rk3 laplacian19) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw12 "DielectricEikonal.adjoint-wgsl (eikonal-solve) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw13 "VofLiquidPde.adjoint-wgsl (halo=2 div-vof) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw14 "StiffExpPde.adjoint-wgsl (relax!/decay!/etd1!) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw15 "SmoothCutAcoustic.adjoint-wgsl (div-cut/grad :rk2) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw16 "MovingWallAcousticPde.adjoint-wgsl (div-moving) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw17 "Continuum16Pde.adjoint-wgsl (16-ch overflow + :solid-channels) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw18 "Spectrum20Pde.adjoint-wgsl (20-ch overflow) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw19 "NestedMixed1HopPde.adjoint-wgsl (viscous-x/y/z + nested grad) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw20 "NavierCauchy2HopPde.adjoint-wgsl (2-hop nested laplacian + viscous) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw21 "VarDiffusivityPde.adjoint-wgsl (div-var) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw22 "WorldSurfaceRobinPde.adjoint-wgsl (cut-area + cell-x/y/z) compiles via Dawn/Tint"))
+                          (set! state (assert-wgsl-compiles ctx3 &state &aw23 "AdjointMppiCtrlPde.adjoint-wgsl compiles via Dawn/Tint"))))
+
+                      ;; 25B-1 & 25F-1: Nonlinear 7-Channel `SpaceAtmos` (`arrhenius`, `div-upwind`, `grad`, `if`, clamps):
+                      ;;                Central-FD Co-State + 6-Parameter Taylor Check AND Live RX 580 `PdeGpuAdjoint` Parity!
+                      (let [sa-0    (PdeGrid.new 7 16 128 1.0 1 0.00001 0.0)
+                            sa-p    (PdeGrid.new 7 16 128 1.0 1 0.00001 0.0)
+                            sa-m    (PdeGrid.new 7 16 128 1.0 1 0.00001 0.0)
+                            sa-du   (PdeGrid.new 7 16 128 1.0 1 0.00001 0.0)
+                            sa-adjc (PdeAdjoint.create-like &sa-0)
+                            sa-adjg (PdeAdjoint.create-like &sa-0)
+                            sa-par  [0.004 1800.0 18.0 2200.0 2.0 0.30]
+                            gpar-c  (Array.replicate 6 &0.0)
+                            gpar-g  (Array.replicate 6 &0.0)
+                            eps-u   0.002
+                            dt-sa   0.02]
+                        (do
+                          (PdeGrid.fill-solid-box! &sa-0  3 3 5 10 5 10 1)
+                          (PdeGrid.fill-solid-box! &sa-p  3 3 5 10 5 10 1)
+                          (PdeGrid.fill-solid-box! &sa-m  3 3 5 10 5 10 1)
+                          (PdeGrid.fill-solid-box! &sa-du 3 3 5 10 5 10 1)
+                          (for [vz 4 12]
+                            (for [vy 4 12]
+                              (for [vx 4 12]
+                                (let [dx   (- (Double.from-int vx) 7.5)
+                                      dy   (- (Double.from-int vy) 7.5)
+                                      dz   (- (Double.from-int vz) 7.5)
+                                      r2   (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                                      gaus (Double.exp (* -0.20 r2))
+                                      rho0 (+ 1.5 (* 1.2 gaus))
+                                      o20  (+ 0.6 (* 0.5 gaus))
+                                      pl0  (+ 0.5 (* 0.4 gaus))
+                                      tm0  (+ 950.0 (* 600.0 gaus))
+                                      vx0  (* 0.35 dx)
+                                      vy0  (* -0.25 dy)
+                                      vz0  (* 0.20 dz)
+                                      drho (* 0.15 (Double.sin (+ (* 0.7 dx) dy)))
+                                      dtm  (* 25.0 (Double.cos (- dx (* 0.5 dz))))
+                                      dvx  (* 0.12 (Double.sin (+ dy dz)))]
+                                  (do
+                                    (PdeGrid.set-val! &sa-0 0 vx vy vz rho0)
+                                    (PdeGrid.set-val! &sa-0 1 vx vy vz o20)
+                                    (PdeGrid.set-val! &sa-0 2 vx vy vz pl0)
+                                    (PdeGrid.set-val! &sa-0 3 vx vy vz tm0)
+                                    (PdeGrid.set-val! &sa-0 4 vx vy vz vx0)
+                                    (PdeGrid.set-val! &sa-0 5 vx vy vz vy0)
+                                    (PdeGrid.set-val! &sa-0 6 vx vy vz vz0)
+                                    (PdeGrid.set-val! &sa-du 0 vx vy vz drho)
+                                    (PdeGrid.set-val! &sa-du 3 vx vy vz dtm)
+                                    (PdeGrid.set-val! &sa-du 4 vx vy vz dvx)
+                                    (PdeGrid.set-val! &sa-p 0 vx vy vz (+ rho0 (* eps-u drho)))
+                                    (PdeGrid.set-val! &sa-p 1 vx vy vz o20)
+                                    (PdeGrid.set-val! &sa-p 2 vx vy vz pl0)
+                                    (PdeGrid.set-val! &sa-p 3 vx vy vz (+ tm0 (* eps-u dtm)))
+                                    (PdeGrid.set-val! &sa-p 4 vx vy vz (+ vx0 (* eps-u dvx)))
+                                    (PdeGrid.set-val! &sa-p 5 vx vy vz vy0)
+                                    (PdeGrid.set-val! &sa-p 6 vx vy vz vz0)
+                                    (PdeGrid.set-val! &sa-m 0 vx vy vz (- rho0 (* eps-u drho)))
+                                    (PdeGrid.set-val! &sa-m 1 vx vy vz o20)
+                                    (PdeGrid.set-val! &sa-m 2 vx vy vz pl0)
+                                    (PdeGrid.set-val! &sa-m 3 vx vy vz (- tm0 (* eps-u dtm)))
+                                    (PdeGrid.set-val! &sa-m 4 vx vy vz (- vx0 (* eps-u dvx)))
+                                    (PdeGrid.set-val! &sa-m 5 vx vy vz vy0)
+                                    (PdeGrid.set-val! &sa-m 6 vx vy vz vz0))))))
+                          (let [snap0 (PdeSnapshot.capture 0 &sa-0)]
+                            (do
+                              (SpaceAtmos.step-cpu! &sa-0 &sa-par dt-sa 1)
+                              (SpaceAtmos.step-cpu! &sa-p &sa-par dt-sa 1)
+                              (SpaceAtmos.step-cpu! &sa-m &sa-par dt-sa 1)
+                              (let [tmp-a (PdeAdjoint.create-like &sa-0)
+                                    j-0   (+ (PdeObjective.l2-box-raw! &sa-0 &sa-adjc 3 4 11 4 11 4 11 1100.0 0.01)
+                                             (PdeObjective.l2-box-raw! &sa-0 &sa-adjc 0 4 11 4 11 4 11 1.8    2.0))
+                                    j-p   (+ (PdeObjective.l2-box-raw! &sa-p &tmp-a   3 4 11 4 11 4 11 1100.0 0.01)
+                                             (PdeObjective.l2-box-raw! &sa-p &tmp-a   0 4 11 4 11 4 11 1.8    2.0))
+                                    j-m   (+ (PdeObjective.l2-box-raw! &sa-m &tmp-a   3 4 11 4 11 4 11 1100.0 0.01)
+                                             (PdeObjective.l2-box-raw! &sa-m &tmp-a   0 4 11 4 11 4 11 1.8    2.0))
+                                    fd-du (/ (- j-p j-m) (* 2.0 eps-u))]
+                                (do
+                                  (ignore j-0)
+                                  (PdeAdjoint.axpby! &sa-adjg &sa-adjc 1.0 &sa-adjc 0.0)
+                                  (PdeSnapshot.restore! &snap0 &sa-0)
+                                  (SpaceAtmos.step-adjoint-cpu! &sa-0 &sa-adjc &sa-par dt-sa &gpar-c)
+                                  (let [adj-du  (PdeAdjoint.inner-product &sa-adjc &sa-du)
+                                        rel-err (/ (Double.abs (- adj-du fd-du)) (max 0.0001 (Double.abs fd-du)))
+                                        par-pp  [0.004 1800.0 18.02 2200.0 2.0 0.30]
+                                        par-mm  [0.004 1800.0 17.98 2200.0 2.0 0.30]]
+                                    (do
+                                      (PdeSnapshot.restore! &snap0 &sa-p)
+                                      (PdeSnapshot.restore! &snap0 &sa-m)
+                                      (SpaceAtmos.step-cpu! &sa-p &par-pp dt-sa 1)
+                                      (SpaceAtmos.step-cpu! &sa-m &par-mm dt-sa 1)
+                                      (let [jp2    (+ (PdeObjective.l2-box-raw! &sa-p &tmp-a 3 4 11 4 11 4 11 1100.0 0.01)
+                                                      (PdeObjective.l2-box-raw! &sa-p &tmp-a 0 4 11 4 11 4 11 1.8    2.0))
+                                            jm2    (+ (PdeObjective.l2-box-raw! &sa-m &tmp-a 3 4 11 4 11 4 11 1100.0 0.01)
+                                                      (PdeObjective.l2-box-raw! &sa-m &tmp-a 0 4 11 4 11 4 11 1.8    2.0))
+                                            fd-p2  (/ (- jp2 jm2) 0.04)
+                                            ad-p2  @(Array.unsafe-nth &gpar-c 2)
+                                            rel-p2 (/ (Double.abs (- ad-p2 fd-p2)) (max 0.0001 (Double.abs fd-p2)))
+                                            w-sa   (SpaceAtmos.wgsl)
+                                            aw-sa  (SpaceAtmos.adjoint-wgsl)]
+                                        (do
+                                          (set! state (Test.assert-true &state
+                                                        (and (< rel-err 0.0008) (< rel-p2 0.0008))
+                                                        "SpaceAtmos (7-ch arrhenius/div-upwind/grad/if) discrete adjoint matches central-FD directional & burn-rate derivatives (< 8e-4)!"))
+                                          (match (PdeGpuSession.create-rk ctx3 &w-sa &sa-0 6 false 1)
+                                            (Result.Error _)
+                                              (set! state (Test.assert-true &state false "Create SpaceAtmos PdeGpuSession for RX 580 adjoint test"))
+                                            (Result.Success sess-sa)
+                                              (match (PdeGpuAdjoint.create ctx3 &aw-sa &sa-0 6 1 0)
+                                                (Result.Error _)
+                                                  (do (PdeGpuSession.destroy! &sess-sa)
+                                                      (set! state (Test.assert-true &state false "Create SpaceAtmos PdeGpuAdjoint on RX 580")))
+                                                (Result.Success agpu-sa)
+                                                  (do
+                                                    (PdeSnapshot.restore! &snap0 &sa-0)
+                                                    (PdeGpuAdjoint.step! ctx3 &sess-sa &agpu-sa &sa-0 &sa-adjg &sa-par dt-sa &gpar-g)
+                                                    (PdeGpuAdjoint.destroy! &agpu-sa)
+                                                    (PdeGpuSession.destroy! &sess-sa)
+                                                    (let [dc0 (max-grid-diff &sa-adjc &sa-adjg 0)
+                                                          dc3 (max-grid-diff &sa-adjc &sa-adjg 3)
+                                                          dc4 (max-grid-diff &sa-adjc &sa-adjg 4)
+                                                          dp2 (/ (Double.abs (- @(Array.unsafe-nth &gpar-c 2) @(Array.unsafe-nth &gpar-g 2)))
+                                                                 (max 0.0001 (Double.abs @(Array.unsafe-nth &gpar-c 2))))]
+                                                      (set! state (Test.assert-true &state
+                                                                    (and (< dc0 0.0002) (and (< dc3 0.0002) (and (< dc4 0.0002) (< dp2 0.0005))))
+                                                                    "RX 580 PdeGpuAdjoint matches CPU SpaceAtmos co-state (< 2e-4) & reduced parameter gradients (< 5e-4)!"))))))))))))))))
+
+                      ;; 25B-2, 25D-1 & 25F-2: `:rk2` Curved Cut-Cell `SmoothCutAcoustic` + `PdeObjective.wall-force-axis-topo!`:
+                      ;;                       Verify `SSP-RK2` Co-State, Exact Cut-Cell Shape `grad-sdf` (`+-1/64` LSB FD!), & RX 580 GPU `grad-sdf` Parity!
+                      (let [ca-0    (PdeGrid.new 4 16 128 1.0 1 0.00001 0.0)
+                            ca-p    (PdeGrid.new 4 16 128 1.0 1 0.00001 0.0)
+                            ca-m    (PdeGrid.new 4 16 128 1.0 1 0.00001 0.0)
+                            ca-adjc (PdeAdjoint.create-like &ca-0)
+                            ca-adjg (PdeAdjoint.create-like &ca-0)
+                            ca-par  [1.25]
+                            gpar-c  [0.0]
+                            gpar-g  [0.0]
+                            gsdf-c  (PdeAdjoint.new-sdf-grad &ca-0)
+                            gsdf-g  (PdeAdjoint.new-sdf-grad &ca-0)
+                            ctr-s   (Vector3.init 6.2 8.0 8.0)
+                            dt-ca   0.18]
+                        (do
+                          (PdeGrid.fill-sdf-sphere! &ca-0 &ctr-s 2.6 false 1)
+                          (for [vz 3 13]
+                            (for [vy 3 13]
+                              (for [vx 3 13]
+                                (when (> (PdeGrid.cut-volume &ca-0 vx vy vz) 0.0)
+                                  (let [dx (- (+ (Double.from-int vx) 0.5) 9.4)
+                                        dy (- (+ (Double.from-int vy) 0.5) 8.0)
+                                        dz (- (+ (Double.from-int vz) 0.5) 8.0)
+                                        r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                                        p0 (* 3.0 (Double.exp (* -0.35 r2)))]
+                                    (do
+                                      (PdeGrid.set-val! &ca-0 0 vx vy vz p0)
+                                      (PdeGrid.set-val! &ca-0 1 vx vy vz (* -0.6 p0))))))))
+                          (let [tvx    8 tvy 8 tvz 8
+                                d-base (PdeGrid.get-sdf &ca-0 tvx tvy tvz)
+                                snap0  (PdeSnapshot.capture 0 &ca-0)
+                                delta  (/ 1.0 64.0)]
+                            (do
+                              (PdeSnapshot.restore! &snap0 &ca-p)
+                              (PdeSnapshot.restore! &snap0 &ca-m)
+                              (PdeGrid.set-sdf! &ca-p tvx tvy tvz (+ d-base delta) 1)
+                              (PdeGrid.set-sdf! &ca-m tvx tvy tvz (- d-base delta) 1)
+                              (SmoothCutAcoustic.step-cpu! &ca-0 &ca-par dt-ca 1)
+                              (SmoothCutAcoustic.step-cpu! &ca-p &ca-par dt-ca 1)
+                              (SmoothCutAcoustic.step-cpu! &ca-m &ca-par dt-ca 1)
+                              (let [tmp-a (PdeAdjoint.create-like &ca-0)
+                                    esdf  (the (Array Double) [])
+                                    j0    (+ (PdeObjective.wall-force-axis-topo! &ca-0 &ca-adjc 0 -1 0.0 3 12 3 12 3 12 0 1.0 &gsdf-c)
+                                             (PdeObjective.l2-box-topo! &ca-0 &ca-adjc 0 3 12 3 12 3 12 0.0 1.0 1 &gsdf-c))
+                                    jp    (+ (PdeObjective.wall-force-axis-topo! &ca-p &tmp-a   0 -1 0.0 3 12 3 12 3 12 0 1.0 &esdf)
+                                             (PdeObjective.l2-box-topo! &ca-p &tmp-a   0 3 12 3 12 3 12 0.0 1.0 1 &esdf))
+                                    jm    (+ (PdeObjective.wall-force-axis-topo! &ca-m &tmp-a   0 -1 0.0 3 12 3 12 3 12 0 1.0 &esdf)
+                                             (PdeObjective.l2-box-topo! &ca-m &tmp-a   0 3 12 3 12 3 12 0.0 1.0 1 &esdf))
+                                    fd-sd (/ (- jp jm) (* 2.0 delta))]
+                                (do
+                                  (ignore j0)
+                                  (PdeAdjoint.axpby! &ca-adjg &ca-adjc 1.0 &ca-adjc 0.0)
+                                  (for [k 0 (Array.length &gsdf-c)]
+                                    (Array.aset! &gsdf-g k @(Array.unsafe-nth &gsdf-c k)))
+                                  (PdeSnapshot.restore! &snap0 &ca-0)
+                                  (let [elut (the (Array Double) [])]
+                                    (SmoothCutAcoustic.step-adjoint-topo-cpu! &ca-0 &ca-adjc &ca-par dt-ca &gpar-c &gsdf-c &elut))
+                                  (let [ad-sd  (PdeAdjoint.voxel-sdf-grad &ca-0 &gsdf-c tvx tvy tvz)
+                                        rel-sd (/ (Double.abs (- ad-sd fd-sd)) (max 0.001 (Double.abs fd-sd)))
+                                        w-ca   (SmoothCutAcoustic.wgsl)
+                                        aw-ca  (SmoothCutAcoustic.adjoint-wgsl)]
+                                    (do
+                                      (set! state (Test.assert-true &state
+                                                    (and (> (Double.abs ad-sd) 0.01) (< rel-sd 0.003))
+                                                    "SmoothCutAcoustic (:rk2) + wall-force-axis-topo! exact cut-cell shape sensitivity dJ/d(sdf) matches +-1/64 LSB central FD (< 3e-3)!"))
+                                      (match (PdeGpuSession.create-rk ctx3 &w-ca &ca-0 1 false 2)
+                                        (Result.Error _)
+                                          (set! state (Test.assert-true &state false "Create SmoothCutAcoustic :rk2 PdeGpuSession on RX 580"))
+                                        (Result.Success sess-ca)
+                                          (match (PdeGpuAdjoint.create ctx3 &aw-ca &ca-0 1 2 0)
+                                            (Result.Error _)
+                                              (do (PdeGpuSession.destroy! &sess-ca)
+                                                  (set! state (Test.assert-true &state false "Create SmoothCutAcoustic :rk2 PdeGpuAdjoint on RX 580")))
+                                            (Result.Success agpu-ca)
+                                              (do
+                                                (PdeSnapshot.restore! &snap0 &ca-0)
+                                                (PdeGpuAdjoint.step-topo! ctx3 &sess-ca &agpu-ca &ca-0 &ca-adjg &ca-par dt-ca &gpar-g &gsdf-g)
+                                                (PdeGpuAdjoint.destroy! &agpu-ca)
+                                                (PdeGpuSession.destroy! &sess-ca)
+                                                (let [dp0  (max-grid-diff &ca-adjc &ca-adjg 0)
+                                                      dvx  (max-grid-diff &ca-adjc &ca-adjg 1)
+                                                      gs-g (PdeAdjoint.voxel-sdf-grad &ca-0 &gsdf-g tvx tvy tvz)
+                                                      dsdf (Double.abs (- ad-sd gs-g))
+                                                      dpar (Double.abs (- @(Array.unsafe-nth &gpar-c 0) @(Array.unsafe-nth &gpar-g 0)))]
+                                                  (set! state (Test.assert-true &state
+                                                                (and (< dp0 0.0001) (and (< dvx 0.0001) (and (< dsdf 0.0002) (< dpar 0.0002))))
+                                                                "RX 580 PdeGpuAdjoint (:rk2) matches CPU SmoothCutAcoustic co-state, param grad, AND per-voxel cut-cell grad-sdf (< 2e-4)!"))))))))))))))
+
+                      ;; 25B-3 & 25F-3/4: 3-Stage Shu-Osher `:integrator :rk3` + `halo = 2` (`12^3` Apron `AdvectRk3`)
+                      ;;                  AND `:storage :f16` `:rk3` (`WaveRk3F16`) Central-FD + RX 580 Parity!
+                      (let [rk-0    (PdeGrid.new 4 16 128 1.0 0 0.00001 0.0)
+                            rk-p    (PdeGrid.new 4 16 128 1.0 0 0.00001 0.0)
+                            rk-m    (PdeGrid.new 4 16 128 1.0 0 0.00001 0.0)
+                            rk-du   (PdeGrid.new 4 16 128 1.0 0 0.00001 0.0)
+                            rk-adjc (PdeAdjoint.create-like &rk-0)
+                            rk-adjg (PdeAdjoint.create-like &rk-0)
+                            rk-par  [0.25]
+                            gpar-c  [0.0]
+                            gpar-g  [0.0]
+                            eps-rk  0.002
+                            dt-rk   0.18]
+                        (do
+                          (for [vz 4 12]
+                            (for [vy 4 12]
+                              (for [vx 2 14]
+                                (let [dx  (- (Double.from-int vx) 7.5)
+                                      dy  (- (Double.from-int vy) 7.5)
+                                      dz  (- (Double.from-int vz) 7.5)
+                                      r2  (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                                      q0  (+ 0.2 (* 1.5 (Double.exp (* -0.28 r2))))
+                                      vx0 (+ 1.1 (* 0.2 dy))
+                                      vy0 (- -0.4 (* 0.15 dx))
+                                      dq  (* 0.15 (Double.cos (* 0.6 dx)))
+                                      dvx (* 0.10 (Double.sin (* 0.5 dy)))]
+                                  (do
+                                    (PdeGrid.set-val! &rk-0  0 vx vy vz q0)
+                                    (PdeGrid.set-val! &rk-0  1 vx vy vz vx0)
+                                    (PdeGrid.set-val! &rk-0  2 vx vy vz vy0)
+                                    (PdeGrid.set-val! &rk-du 0 vx vy vz dq)
+                                    (PdeGrid.set-val! &rk-du 1 vx vy vz dvx)
+                                    (PdeGrid.set-val! &rk-p  0 vx vy vz (+ q0  (* eps-rk dq)))
+                                    (PdeGrid.set-val! &rk-p  1 vx vy vz (+ vx0 (* eps-rk dvx)))
+                                    (PdeGrid.set-val! &rk-p  2 vx vy vz vy0)
+                                    (PdeGrid.set-val! &rk-m  0 vx vy vz (- q0  (* eps-rk dq)))
+                                    (PdeGrid.set-val! &rk-m  1 vx vy vz (- vx0 (* eps-rk dvx)))
+                                    (PdeGrid.set-val! &rk-m  2 vx vy vz vy0))))))
+                          (let [snap0 (PdeSnapshot.capture 0 &rk-0)]
+                            (do
+                              (AdvectRk3.step-cpu! &rk-0 &rk-par dt-rk 1)
+                              (AdvectRk3.step-cpu! &rk-p &rk-par dt-rk 1)
+                              (AdvectRk3.step-cpu! &rk-m &rk-par dt-rk 1)
+                              (let [tmp-a (PdeAdjoint.create-like &rk-0)
+                                    j0    (PdeObjective.l2-box-raw! &rk-0 &rk-adjc 0 3 13 4 11 4 11 0.5 1.0)
+                                    jp    (PdeObjective.l2-box-raw! &rk-p &tmp-a   0 3 13 4 11 4 11 0.5 1.0)
+                                    jm    (PdeObjective.l2-box-raw! &rk-m &tmp-a   0 3 13 4 11 4 11 0.5 1.0)
+                                    fd-rk (/ (- jp jm) (* 2.0 eps-rk))]
+                                (do
+                                  (ignore j0)
+                                  (PdeAdjoint.axpby! &rk-adjg &rk-adjc 1.0 &rk-adjc 0.0)
+                                  (PdeSnapshot.restore! &snap0 &rk-0)
+                                  (AdvectRk3.step-adjoint-cpu! &rk-0 &rk-adjc &rk-par dt-rk &gpar-c)
+                                  (let [ad-rk  (PdeAdjoint.inner-product &rk-adjc &rk-du)
+                                        rel-rk (/ (Double.abs (- ad-rk fd-rk)) (max 0.0001 (Double.abs fd-rk)))
+                                        w-rk   (AdvectRk3.wgsl)
+                                        aw-rk  (AdvectRk3.adjoint-wgsl)]
+                                    (do
+                                      (set! state (Test.assert-true &state
+                                                    (< rel-rk 0.001)
+                                                    "AdvectRk3 (halo=2 TVD div-muscl + 3-stage SSP-RK3) discrete adjoint matches central FD (< 1e-3)!"))
+                                      (match (PdeGpuSession.create-rk ctx3 &w-rk &rk-0 1 false 3)
+                                        (Result.Error _)
+                                          (set! state (Test.assert-true &state false "Create AdvectRk3 :rk3 PdeGpuSession on RX 580"))
+                                        (Result.Success sess-rk)
+                                          (match (PdeGpuAdjoint.create ctx3 &aw-rk &rk-0 1 3 0)
+                                            (Result.Error _)
+                                              (do (PdeGpuSession.destroy! &sess-rk)
+                                                  (set! state (Test.assert-true &state false "Create AdvectRk3 :rk3 PdeGpuAdjoint on RX 580")))
+                                            (Result.Success agpu-rk)
+                                              (do
+                                                (PdeSnapshot.restore! &snap0 &rk-0)
+                                                (PdeGpuAdjoint.step! ctx3 &sess-rk &agpu-rk &rk-0 &rk-adjg &rk-par dt-rk &gpar-g)
+                                                (PdeGpuAdjoint.destroy! &agpu-rk)
+                                                (PdeGpuSession.destroy! &sess-rk)
+                                                (let [dq0 (max-grid-diff &rk-adjc &rk-adjg 0)
+                                                      dv0 (max-grid-diff &rk-adjc &rk-adjg 1)
+                                                      dpr (Double.abs (- @(Array.unsafe-nth &gpar-c 0) @(Array.unsafe-nth &gpar-g 0)))]
+                                                  (set! state (Test.assert-true &state
+                                                                (and (< dq0 0.0001) (and (< dv0 0.0001) (< dpr 0.0001)))
+                                                                "RX 580 PdeGpuAdjoint (halo=2 12^3 apron + 3-stage SSP-RK3) matches CPU AdvectRk3 (< 1e-4)!"))))))))))))))
+
+                      ;; `:storage :f16` + `:rk3` (`WaveRk3F16`) CPU vs RX 580 Adjoint Parity!
+                      (let [wf-0    (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                            wf-adjc (PdeAdjoint.create-like &wf-0)
+                            wf-adjg (PdeAdjoint.create-like &wf-0)
+                            wf-par  [1.2 0.15]
+                            gpar-c  [0.0 0.0]
+                            gpar-g  [0.0 0.0]
+                            w-wf    (WaveRk3F16.wgsl)
+                            aw-wf   (WaveRk3F16.adjoint-wgsl)]
+                        (do
+                          (for [vz 4 12]
+                            (for [vy 4 12]
+                              (for [vx 4 12]
+                                (let [dx (- (Double.from-int vx) 7.5)
+                                      dy (- (Double.from-int vy) 7.5)
+                                      dz (- (Double.from-int vz) 7.5)
+                                      r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                                      u0 (* 2.0 (Double.exp (* -0.30 r2)))]
+                                  (do
+                                    (PdeGrid.set-val! &wf-0 0 vx vy vz u0)
+                                    (PdeGrid.set-val! &wf-0 1 vx vy vz (* -0.4 u0)))))))
+                          (let [snap0 (PdeSnapshot.capture 0 &wf-0)]
+                            (do
+                              (WaveRk3F16.step-cpu! &wf-0 &wf-par 0.15 1)
+                              (ignore (PdeObjective.l2-box-raw! &wf-0 &wf-adjc 0 4 11 4 11 4 11 0.0 1.0))
+                              (PdeAdjoint.axpby! &wf-adjg &wf-adjc 1.0 &wf-adjc 0.0)
+                              (PdeSnapshot.restore! &snap0 &wf-0)
+                              (WaveRk3F16.step-adjoint-cpu! &wf-0 &wf-adjc &wf-par 0.15 &gpar-c)
+                              (match (PdeGpuSession.create-rk ctx3 &w-wf &wf-0 2 true 3)
+                                (Result.Error _)
+                                  (set! state (Test.assert-true &state false "Create WaveRk3F16 :f16 :rk3 PdeGpuSession on RX 580"))
+                                (Result.Success sess-wf)
+                                  (match (PdeGpuAdjoint.create ctx3 &aw-wf &wf-0 2 3 0)
+                                    (Result.Error _)
+                                      (do (PdeGpuSession.destroy! &sess-wf)
+                                          (set! state (Test.assert-true &state false "Create WaveRk3F16 :f16 :rk3 PdeGpuAdjoint on RX 580")))
+                                    (Result.Success agpu-wf)
+                                      (do
+                                        (PdeSnapshot.restore! &snap0 &wf-0)
+                                        (PdeGpuAdjoint.step! ctx3 &sess-wf &agpu-wf &wf-0 &wf-adjg &wf-par 0.15 &gpar-g)
+                                        (PdeGpuAdjoint.destroy! &agpu-wf)
+                                        (PdeGpuSession.destroy! &sess-wf)
+                                        (let [du0 (max-grid-diff &wf-adjc &wf-adjg 0)
+                                              dv0 (max-grid-diff &wf-adjc &wf-adjg 1)
+                                              dp0 (Double.abs (- @(Array.unsafe-nth &gpar-c 0) @(Array.unsafe-nth &gpar-g 0)))]
+                                          (set! state (Test.assert-true &state
+                                                        (and (< du0 0.002) (and (< dv0 0.002) (< dp0 0.005)))
+                                                        "RX 580 PdeGpuAdjoint (:storage :f16 + :rk3) matches CPU WaveRk3F16 within f16 precision (< 2e-3)!"))))))))))
+
+                      ;; 25C. Adjoint-MPPI Multi-Step Trajectory Checkpointing (`PdeTape` `stride = 1` vs Revolve Keyframe `stride = 4`)
+                      ;;      + Time-Varying Control Schedule Taylor Check & 8-Iteration Trajectory Steering Optimization!
+                      (let [mp-g    (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                            mp-adj1 (PdeAdjoint.create-like &mp-g)
+                            mp-adj4 (PdeAdjoint.create-like &mp-g)
+                            tape1   (PdeTape.new 1)
+                            tape4   (PdeTape.new 4)
+                            nsteps  12
+                            npar    4
+                            dt-mp   0.18
+                            sched   (PdeTape.new-schedule 12 4)
+                            gsched1 (PdeTape.new-schedule 12 4)
+                            gsched4 (PdeTape.new-schedule 12 4)]
+                        (do
+                          (let [obs (Vector3.init 6.5 6.8 7.5)]
+                            (PdeGrid.fill-sdf-sphere! &mp-g &obs 1.1 false 1))
+                          (for [vz 5 11]
+                            (for [vy 3 13]
+                              (for [vx 3 13]
+                                (when (> (PdeGrid.cut-volume &mp-g vx vy vz) 0.0)
+                                  (let [dx (- (Double.from-int vx) 4.5)
+                                        dy (- (Double.from-int vy) 6.5)
+                                        dz (- (Double.from-int vz) 7.5)
+                                        r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                                        s0 (Double.exp (* -0.55 r2))]
+                                    (do
+                                      (PdeGrid.set-val! &mp-g 0 vx vy vz (* 1.4 s0))
+                                      (PdeGrid.set-val! &mp-g 1 vx vy vz (* 1.2 s0))))))))
+                          (for [t 0 nsteps]
+                            (let [tf (Double.from-int t)]
+                              (do
+                                (PdeTape.set-step-param! &sched npar t 0 (+ 1.05 (* 0.15 (Double.sin (* 0.4 tf)))))
+                                (PdeTape.set-step-param! &sched npar t 1 (+ -0.25 (* 0.10 (Double.cos (* 0.3 tf)))))
+                                (PdeTape.set-step-param! &sched npar t 2 0.08)
+                                (PdeTape.set-step-param! &sched npar t 3 0.35))))
+                          (let [init-snap (PdeSnapshot.capture 0 &mp-g)]
+                            (do
+                              (for [t 0 nsteps]
+                                (let [pt (PdeTape.get-step-params &sched npar t)]
+                                  (do
+                                    (PdeTape.record! &tape1 t &mp-g)
+                                    (PdeTape.record! &tape4 t &mp-g)
+                                    (AdjointMppiCtrlPde.step-cpu! &mp-g &pt dt-mp 1))))
+                              (let [j-base (+ (PdeObjective.l2-box-raw! &mp-g &mp-adj1 0 8 9 6 7 7 8 1.1 1.0)
+                                              (PdeObjective.softmax-box! &mp-g &mp-adj1 0 4 5 6 7 7 8 4.0 0.10))]
+                                (do
+                                  (PdeAdjoint.axpby! &mp-adj4 &mp-adj1 1.0 &mp-adj1 0.0)
+                                  (for [k 0 nsteps]
+                                    (let [t  (- (- nsteps 1) k)
+                                          pt (PdeTape.get-step-params &sched npar t)
+                                          sg [0.0 0.0 0.0 0.0]]
+                                      (do
+                                        (pde-tape-restore! &tape1 t &mp-g s
+                                          (let [ps (PdeTape.get-step-params &sched npar s)]
+                                            (AdjointMppiCtrlPde.step-cpu! &mp-g &ps dt-mp 1)))
+                                        (AdjointMppiCtrlPde.step-adjoint-cpu! &mp-g &mp-adj1 &pt dt-mp &sg)
+                                        (PdeTape.accum-step-grad! &gsched1 npar t &sg))))
+                                  (for [k 0 nsteps]
+                                    (let [t  (- (- nsteps 1) k)
+                                          pt (PdeTape.get-step-params &sched npar t)
+                                          sg [0.0 0.0 0.0 0.0]]
+                                      (do
+                                        (pde-tape-restore! &tape4 t &mp-g s
+                                          (let [ps (PdeTape.get-step-params &sched npar s)]
+                                            (AdjointMppiCtrlPde.step-cpu! &mp-g &ps dt-mp 1)))
+                                        (AdjointMppiCtrlPde.step-adjoint-cpu! &mp-g &mp-adj4 &pt dt-mp &sg)
+                                        (PdeTape.accum-step-grad! &gsched4 npar t &sg))))
+                                  (let [d-lam0  (max-grid-diff &mp-adj1 &mp-adj4 0)
+                                        d-sched (let [md 0.0]
+                                                  (do
+                                                    (for [i 0 (Array.length &gsched1)]
+                                                      (let [df (Double.abs (- @(Array.unsafe-nth &gsched1 i) @(Array.unsafe-nth &gsched4 i)))]
+                                                        (when (> df md) (set! md df))))
+                                                    md))
+                                        eps-p   0.005
+                                        p-orig  (PdeTape.get-step-param &sched npar 2 0)
+                                        tmp-a   (PdeAdjoint.create-like &mp-g)]
+                                    (do
+                                      (set! state (Test.assert-true &state
+                                                    (and (= 12 (PdeTape.keyframe-count &tape1))
+                                                         (and (= 3 (PdeTape.keyframe-count &tape4))
+                                                         (and (< d-lam0 0.000000001)
+                                                              (< d-sched 0.000000001))))
+                                                    "PdeTape Revolve keyframe replay (stride=4, 4x fewer checkpoints) matches stride=1 to machine precision (< 1e-9)!"))
+                                      (PdeTape.set-step-param! &sched npar 2 0 (+ p-orig eps-p))
+                                      (PdeSnapshot.restore! &init-snap &mp-g)
+                                      (for [t 0 nsteps]
+                                        (let [pt (PdeTape.get-step-params &sched npar t)]
+                                          (AdjointMppiCtrlPde.step-cpu! &mp-g &pt dt-mp 1)))
+                                      (let [jp (+ (PdeObjective.l2-box-raw! &mp-g &tmp-a 0 8 9 6 7 7 8 1.1 1.0)
+                                                  (PdeObjective.softmax-box! &mp-g &tmp-a 0 4 5 6 7 7 8 4.0 0.10))]
+                                        (do
+                                          (PdeTape.set-step-param! &sched npar 2 0 (- p-orig eps-p))
+                                          (PdeSnapshot.restore! &init-snap &mp-g)
+                                          (for [t 0 nsteps]
+                                            (let [pt (PdeTape.get-step-params &sched npar t)]
+                                              (AdjointMppiCtrlPde.step-cpu! &mp-g &pt dt-mp 1)))
+                                          (let [jm     (+ (PdeObjective.l2-box-raw! &mp-g &tmp-a 0 8 9 6 7 7 8 1.1 1.0)
+                                                          (PdeObjective.softmax-box! &mp-g &tmp-a 0 4 5 6 7 7 8 4.0 0.10))
+                                                fd-t2  (/ (- jp jm) (* 2.0 eps-p))
+                                                ad-t2  (PdeTape.get-step-param &gsched4 npar 2 0)
+                                                rel-t2 (/ (Double.abs (- ad-t2 fd-t2)) (max 0.0001 (Double.abs fd-t2)))]
+                                            (do
+                                              (PdeTape.set-step-param! &sched npar 2 0 p-orig)
+                                              (set! state (Test.assert-true &state
+                                                            (< rel-t2 0.001)
+                                                            "Adjoint-MPPI 12-step trajectory control schedule gradient dJ/dp_{t=2} (with softmax-box!) matches central FD (< 1e-3)!"))
+                                              (let [j-cur j-base]
+                                                (do
+                                                  (for [it 0 8]
+                                                    (do
+                                                      (PdeTape.clear! &tape4)
+                                                      (PdeAdjoint.zero! &mp-adj4)
+                                                      (PdeAdjoint.zero-grad! &gsched4)
+                                                      (PdeSnapshot.restore! &init-snap &mp-g)
+                                                      (for [t 0 nsteps]
+                                                        (let [pt (PdeTape.get-step-params &sched npar t)]
+                                                          (do
+                                                            (PdeTape.record! &tape4 t &mp-g)
+                                                            (AdjointMppiCtrlPde.step-cpu! &mp-g &pt dt-mp 1))))
+                                                      (set! j-cur (+ (PdeObjective.l2-box-raw! &mp-g &mp-adj4 0 8 9 6 7 7 8 1.1 1.0)
+                                                                     (PdeObjective.softmax-box! &mp-g &mp-adj4 0 4 5 6 7 7 8 4.0 0.10)))
+                                                      (for [k 0 nsteps]
+                                                        (let [t  (- (- nsteps 1) k)
+                                                              pt (PdeTape.get-step-params &sched npar t)
+                                                              sg [0.0 0.0 0.0 0.0]]
+                                                          (do
+                                                            (pde-tape-restore! &tape4 t &mp-g s
+                                                              (let [ps (PdeTape.get-step-params &sched npar s)]
+                                                                (AdjointMppiCtrlPde.step-cpu! &mp-g &ps dt-mp 1)))
+                                                            (AdjointMppiCtrlPde.step-adjoint-cpu! &mp-g &mp-adj4 &pt dt-mp &sg)
+                                                            (PdeTape.accum-step-grad! &gsched4 npar t &sg))))
+                                                      (let [gsq 0.0]
+                                                        (do
+                                                          (for [t 0 nsteps]
+                                                            (let [gx (PdeTape.get-step-param &gsched4 npar t 0)
+                                                                  gy (PdeTape.get-step-param &gsched4 npar t 1)
+                                                                  gs (PdeTape.get-step-param &gsched4 npar t 3)]
+                                                              (set! gsq (+ gsq (+ (* gx gx) (+ (* gy gy) (* gs gs)))))))
+                                                          (let [rms-g (Double.sqrt (/ gsq (Double.from-int nsteps)))
+                                                                lr    (/ 0.35 (+ 0.08 rms-g))]
+                                                            (for [t 0 nsteps]
+                                                              (do
+                                                                (PdeTape.set-step-param! &sched npar t 0
+                                                                  (Double.clamp -2.2 2.2 (- (PdeTape.get-step-param &sched npar t 0) (* lr (PdeTape.get-step-param &gsched4 npar t 0)))))
+                                                                (PdeTape.set-step-param! &sched npar t 1
+                                                                  (Double.clamp -2.2 2.2 (- (PdeTape.get-step-param &sched npar t 1) (* lr (PdeTape.get-step-param &gsched4 npar t 1)))))
+                                                                (PdeTape.set-step-param! &sched npar t 3
+                                                                  (Double.clamp 0.0 3.0 (- (PdeTape.get-step-param &sched npar t 3) (* (* 0.7 lr) (PdeTape.get-step-param &gsched4 npar t 3))))))))))))
+                                                  (ignore j-cur)
+                                                  (PdeSnapshot.restore! &init-snap &mp-g)
+                                                  (for [t 0 nsteps]
+                                                    (let [pt (PdeTape.get-step-params &sched npar t)]
+                                                      (AdjointMppiCtrlPde.step-cpu! &mp-g &pt dt-mp 1)))
+                                                  (let [j-opt (+ (PdeObjective.l2-box-raw! &mp-g &tmp-a 0 8 9 6 7 7 8 1.1 1.0)
+                                                                 (PdeObjective.softmax-box! &mp-g &tmp-a 0 4 5 6 7 7 8 4.0 0.10))]
+                                                    (set! state (Test.assert-true &state
+                                                                  (< j-opt (* 0.65 j-base))
+                                                                  "8-iter Adjoint-MPPI time-varying control schedule optimization steers plume around SDF obstacle (> 35% cost drop)!")))))))))))))))))
+
+                      ;; 25D-2 & 25D-3: Material LUT Sensitivities (`grad-mat-lut` on `:solid-channels` `ConjugateBulkhead`)
+                      ;;                & Multi-Iteration 3D Spatial Conductivity Topology Optimization (`VarDiffusivityPde`)!
+                      (let [cb-0   (PdeGrid.new 4 16 128 1.0 1 0.00001 0.0)
+                            cb-p   (PdeGrid.new 4 16 128 1.0 1 0.00001 0.0)
+                            cb-m   (PdeGrid.new 4 16 128 1.0 1 0.00001 0.0)
+                            cb-adj (PdeAdjoint.create-like &cb-0)
+                            cb-par [1.5 0.4 0.8 0.5]
+                            gpar   [0.0 0.0 0.0 0.0]
+                            esdf   (the (Array Double) [])
+                            glut   (PdeAdjoint.new-mat-lut-grad)]
+                        (do
+                          (ConjugateBulkhead.bind-grid! &cb-0)
+                          (PdeGrid.set-material! &cb-0 0 0.2 0.3 1.0 false)
+                          (PdeGrid.set-material! &cb-0 2 1.4 0.9 1.0 false)
+                          (PdeGrid.fill-solid-box! &cb-0 6 8 5 10 5 10 2)
+                          (for [vz 4 12]
+                            (for [vy 4 12]
+                              (for [vx 4 12]
+                                (let [tm0 (+ 10.0 (* 4.0 (Double.from-int (- vx 4))))
+                                      v0  (* 8.0 (Double.from-int (- vx 4)))]
+                                  (do
+                                    (when (not (PdeCoupling.voxel-solid? &cb-0 vx vy vz))
+                                      (PdeGrid.set-val! &cb-0 0 vx vy vz 2.0))
+                                    (PdeGrid.set-val! &cb-0 2 vx vy vz tm0)
+                                    (PdeGrid.set-val! &cb-0 3 vx vy vz v0))))))
+                          (let [snap0 (PdeSnapshot.capture 0 &cb-0)]
+                            (do
+                              (ConjugateBulkhead.bind-grid! &cb-p)
+                              (ConjugateBulkhead.bind-grid! &cb-m)
+                              (PdeSnapshot.restore! &snap0 &cb-p)
+                              (PdeSnapshot.restore! &snap0 &cb-m)
+                              (PdeGrid.set-material! &cb-p 0 0.2 0.3 1.0 false)
+                              (PdeGrid.set-material! &cb-m 0 0.2 0.3 1.0 false)
+                              (PdeGrid.set-material! &cb-p 2 1.41 0.9 1.0 false)
+                              (PdeGrid.set-material! &cb-m 2 1.39 0.9 1.0 false)
+                              (ConjugateBulkhead.step-cpu! &cb-0 &cb-par 0.05 1)
+                              (ConjugateBulkhead.step-cpu! &cb-p &cb-par 0.05 1)
+                              (ConjugateBulkhead.step-cpu! &cb-m &cb-par 0.05 1)
+                              (let [tmp-a (PdeAdjoint.create-like &cb-0)
+                                    j0    (+ (PdeObjective.l2-box-raw! &cb-0 &cb-adj 2 4 11 4 11 4 11 25.0 1.0)
+                                             (PdeObjective.l2-box-raw! &cb-0 &cb-adj 3 4 11 4 11 4 11 15.0 1.0))
+                                    jp    (+ (PdeObjective.l2-box-raw! &cb-p &tmp-a  2 4 11 4 11 4 11 25.0 1.0)
+                                             (PdeObjective.l2-box-raw! &cb-p &tmp-a  3 4 11 4 11 4 11 15.0 1.0))
+                                    jm    (+ (PdeObjective.l2-box-raw! &cb-m &tmp-a  2 4 11 4 11 4 11 25.0 1.0)
+                                             (PdeObjective.l2-box-raw! &cb-m &tmp-a  3 4 11 4 11 4 11 15.0 1.0))
+                                    fd-s2 (/ (- jp jm) 0.02)]
+                                (do
+                                  (ignore j0)
+                                  (PdeSnapshot.restore! &snap0 &cb-0)
+                                  (ConjugateBulkhead.step-adjoint-topo-cpu! &cb-0 &cb-adj &cb-par 0.05 &gpar &esdf &glut)
+                                  (let [ad-s2  (PdeAdjoint.mat-prop-grad &glut 2 0)
+                                        rel-s2 (/ (Double.abs (- ad-s2 fd-s2)) (max 0.0001 (Double.abs fd-s2)))]
+                                    (set! state (Test.assert-true &state
+                                                  (and (> (Double.abs ad-s2) 0.01) (< rel-s2 0.0015))
+                                                  "ConjugateBulkhead (:solid-channels joule-heat + div-cond) material LUT dJ/d(sigma_2) matches central FD (< 1.5e-3)!")))))))))
+
+                      (let [vd-g    (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                            vd-adj  (PdeAdjoint.create-like &vd-g)
+                            vd-tape (PdeTape.new 1)
+                            epar    (the (Array Double) [])
+                            egpar   (the (Array Double) [])
+                            esdf    (the (Array Double) [])
+                            j-init  0.0
+                            j-last  0.0]
+                        (do
+                          (for [vz 4 12]
+                            (for [vy 4 12]
+                              (for [vx 4 12]
+                                (PdeGrid.set-val! &vd-g 1 vx vy vz 0.45))))
+                          (for [it 0 10]
+                            (do
+                              (PdeTape.clear! &vd-tape)
+                              (PdeAdjoint.zero! &vd-adj)
+                              (for [vz 4 12]
+                                (for [vy 4 12]
+                                  (for [vx 4 12]
+                                    (let [hot? (and (>= vx 4) (and (<= vx 6) (and (>= vy 6) (and (<= vy 9) (and (>= vz 6) (<= vz 9))))))]
+                                      (PdeGrid.set-val! &vd-g 0 vx vy vz (if hot? 10.0 0.0))))))
+                              (for [t 0 6]
+                                (do
+                                  (PdeTape.record! &vd-tape t &vd-g)
+                                  (VarDiffusivityPde.step-cpu! &vd-g &epar 0.12 1)))
+                              (let [j-real (+ (PdeObjective.l2-box-raw! &vd-g &vd-adj 0 8 10 5 6 6 8 0.0 4.0)
+                                              (PdeObjective.linear-box-topo! &vd-g &vd-adj 0 8 10 9 10 6 8 -1.5 -1 &esdf))]
+                                (do
+                                  (when (= it 0) (set! j-init j-real))
+                                  (set! j-last j-real)
+                                  (for [k 0 6]
+                                    (let [t (- 5 k)]
+                                      (do
+                                        (PdeTape.restore-cached! &vd-tape t &vd-g)
+                                        (VarDiffusivityPde.step-adjoint-cpu! &vd-g &vd-adj &epar 0.12 &egpar))))
+                                  (PdeTape.restore-cached! &vd-tape 0 &vd-g)
+                                  (for [vz 4 12]
+                                    (for [vy 4 12]
+                                      (for [vx 4 12]
+                                        (let [kc (PdeGrid.get-val &vd-g   1 vx vy vz)
+                                              gk (PdeGrid.get-val &vd-adj 1 vx vy vz)]
+                                          (PdeGrid.set-val! &vd-g 1 vx vy vz (Double.clamp 0.02 1.20 (- kc (* 0.30 gk))))))))))))
+                          (set! state (Test.assert-true &state
+                                        (< j-last (- j-init 0.35))
+                                        "10-iter 3D spatial diffusivity topology optimization (VarDiffusivityPde div-var) carves thermal cloak + guide channel!"))))
+
+                      ;; 25E. Zero-Checkpoint Implicit Function Theorem (IFT) Adjoints:
+                      ;;      1) `solve-poisson-adjoint-topo!` (`adj[rhs]` & `grad-mat-lut`)
+                      ;;      2) `diffuse-implicit-adjoint-topo!` (`adj[u_old]` & `grad-kappa` with `0` pre-solve checkpoint!)
+                      ;;      3) `project-incompressible-adjoint!` on curved smooth SDF spherical cavity!
+                      (let [ep-0   (PdeGrid.new 3 16 128 1.0 1 0.00001 0.0)
+                            ep-p   (PdeGrid.new 3 16 128 1.0 1 0.00001 0.0)
+                            ep-m   (PdeGrid.new 3 16 128 1.0 1 0.00001 0.0)
+                            ep-du  (PdeGrid.new 3 16 128 1.0 1 0.00001 0.0)
+                            ep-adj (PdeAdjoint.create-like &ep-0)
+                            glut   (PdeAdjoint.new-mat-lut-grad)
+                            esdf   (the (Array Double) [])]
+                        (do
+                          (PdeGrid.set-material! &ep-0 0 1.0 1.0 1.0 false)
+                          (PdeGrid.set-material! &ep-0 3 2.5 1.0 1.0 false)
+                          (PdeGrid.set-material! &ep-0 20 10.0 1.0 1.0 true)
+                          (PdeGrid.wake-box! &ep-0  3 12 3 12 3 12)
+                          (PdeGrid.wake-box! &ep-du 3 12 3 12 3 12)
+                          (for [vz 4 12]
+                            (for [vy 4 12]
+                              (for [vx 4 12]
+                                (let [pin? (= vx 4)
+                                      mid? (and (>= vx 7) (<= vx 8))
+                                      rhs0 (* 1.5 (Double.sin (* 0.5 (Double.from-int (+ vx vy)))))
+                                      drhs (* 0.4 (Double.cos (* 0.4 (Double.from-int (- vy vz)))))]
+                                  (do
+                                    (when pin?
+                                      (do
+                                        (PdeGrid.set-medium-tag! &ep-0 vx vy vz 20)
+                                        (PdeGrid.set-val! &ep-0 0 vx vy vz 3.0)))
+                                    (when mid?
+                                      (PdeGrid.set-medium-tag! &ep-0 vx vy vz 3))
+                                    (when (not pin?)
+                                      (do
+                                        (PdeGrid.set-val! &ep-0  1 vx vy vz rhs0)
+                                        (PdeGrid.set-val! &ep-du 1 vx vy vz drhs))))))))
+                          (let [snap0 (PdeSnapshot.capture 0 &ep-0)
+                                eps-e 0.005]
+                            (do
+                              (PdeSnapshot.restore! &snap0 &ep-p)
+                              (PdeSnapshot.restore! &snap0 &ep-m)
+                              (PdeGrid.set-material! &ep-p 0 1.0 1.0 1.0 false)
+                              (PdeGrid.set-material! &ep-p 3 2.5 1.0 1.0 false)
+                              (PdeGrid.set-material! &ep-p 20 10.0 1.0 1.0 true)
+                              (PdeGrid.set-material! &ep-m 0 1.0 1.0 1.0 false)
+                              (PdeGrid.set-material! &ep-m 3 2.5 1.0 1.0 false)
+                              (PdeGrid.set-material! &ep-m 20 10.0 1.0 1.0 true)
+                              (for [vz 4 12]
+                                (for [vy 4 12]
+                                  (for [vx 5 12]
+                                    (let [r0 (PdeGrid.get-val &ep-0  1 vx vy vz)
+                                          dr (PdeGrid.get-val &ep-du 1 vx vy vz)]
+                                      (do
+                                        (PdeGrid.set-val! &ep-p 1 vx vy vz (+ r0 (* eps-e dr)))
+                                        (PdeGrid.set-val! &ep-m 1 vx vy vz (- r0 (* eps-e dr))))))))
+                              (ignore (PdeGrid.solve-poisson-pcg! &ep-0 0 1 -1 true 80 0.00000001))
+                              (ignore (PdeGrid.solve-poisson-pcg! &ep-p 0 1 -1 true 80 0.00000001))
+                              (ignore (PdeGrid.solve-poisson-pcg! &ep-m 0 1 -1 true 80 0.00000001))
+                              (let [tmp-a (PdeAdjoint.create-like &ep-0)
+                                    j0    (PdeObjective.l2-box-raw! &ep-0 &ep-adj 0 5 11 4 11 4 11 1.0 1.0)
+                                    jp    (PdeObjective.l2-box-raw! &ep-p &tmp-a  0 5 11 4 11 4 11 1.0 1.0)
+                                    jm    (PdeObjective.l2-box-raw! &ep-m &tmp-a  0 5 11 4 11 4 11 1.0 1.0)
+                                    fd-r  (/ (- jp jm) (* 2.0 eps-e))]
+                                (do
+                                  (ignore j0)
+                                  (ignore (PdeAdjoint.solve-poisson-adjoint-topo! &ep-0 &ep-adj 0 1 -1 true &esdf &glut))
+                                  (let [ad-r  (PdeAdjoint.inner-product &ep-adj &ep-du)
+                                        rel-r (/ (Double.abs (- ad-r fd-r)) (max 0.0001 (Double.abs fd-r)))]
+                                    (do
+                                      (PdeSnapshot.restore! &snap0 &ep-p)
+                                      (PdeSnapshot.restore! &snap0 &ep-m)
+                                      (PdeGrid.set-material! &ep-p 3 2.52 1.0 1.0 false)
+                                      (PdeGrid.set-material! &ep-m 3 2.48 1.0 1.0 false)
+                                      (ignore (PdeGrid.solve-poisson-pcg! &ep-p 0 1 -1 true 80 0.00000001))
+                                      (ignore (PdeGrid.solve-poisson-pcg! &ep-m 0 1 -1 true 80 0.00000001))
+                                      (let [jps    (PdeObjective.l2-box-raw! &ep-p &tmp-a 0 5 11 4 11 4 11 1.0 1.0)
+                                            jms    (PdeObjective.l2-box-raw! &ep-m &tmp-a 0 5 11 4 11 4 11 1.0 1.0)
+                                            fd-s3  (/ (- jps jms) 0.04)
+                                            ad-s3  (PdeAdjoint.mat-prop-grad &glut 3 0)
+                                            rel-s3 (/ (Double.abs (- ad-s3 fd-s3)) (max 0.0001 (Double.abs fd-s3)))]
+                                        (set! state (Test.assert-true &state
+                                                      (and (< rel-r 0.001) (< rel-s3 0.002))
+                                                      "Zero-checkpoint IFT solve-poisson-adjoint-topo! matches central FD for both RHS co-state (< 1e-3) & mat-lut sigma_3 (< 2e-3)!")))))))))))
+
+                      (let [di-0   (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                            di-p   (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                            di-m   (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                            di-du  (PdeGrid.new 2 16 128 1.0 1 0.00001 0.0)
+                            di-adj (PdeAdjoint.create-like &di-0)
+                            gkap   [0.0]
+                            esdf   (the (Array Double) [])
+                            elut   (the (Array Double) [])]
+                        (do
+                          (for [vz 4 12]
+                            (for [vy 4 12]
+                              (for [vx 4 12]
+                                (let [dx (- (Double.from-int vx) 7.5)
+                                      dy (- (Double.from-int vy) 7.5)
+                                      dz (- (Double.from-int vz) 7.5)
+                                      u0 (* 4.0 (Double.exp (* -0.25 (+ (* dx dx) (+ (* dy dy) (* dz dz))))))
+                                      du (* 0.3 (Double.cos (* 0.6 dx)))]
+                                  (do
+                                    (PdeGrid.set-val! &di-0  0 vx vy vz u0)
+                                    (PdeGrid.set-val! &di-du 0 vx vy vz du)
+                                    (PdeGrid.set-val! &di-p  0 vx vy vz u0)
+                                    (PdeGrid.set-val! &di-m  0 vx vy vz u0))))))
+                          (let [snap0 (PdeSnapshot.capture 0 &di-0)]
+                            (do
+                              (ignore (PdeGrid.diffuse-implicit-pcg! &di-0 0 1 2.4  0 0.5 80 0.00000001))
+                              (ignore (PdeGrid.diffuse-implicit-pcg! &di-p 0 1 2.42 0 0.5 80 0.00000001))
+                              (ignore (PdeGrid.diffuse-implicit-pcg! &di-m 0 1 2.38 0 0.5 80 0.00000001))
+                              (let [tmp-a (PdeAdjoint.create-like &di-0)
+                                    j0    (PdeObjective.l2-box-raw! &di-0 &di-adj 0 4 11 4 11 4 11 0.5 1.0)
+                                    jpk   (PdeObjective.l2-box-raw! &di-p &tmp-a  0 4 11 4 11 4 11 0.5 1.0)
+                                    jmk   (PdeObjective.l2-box-raw! &di-m &tmp-a  0 4 11 4 11 4 11 0.5 1.0)
+                                    fd-kp (/ (- jpk jmk) 0.04)]
+                                (do
+                                  (ignore j0)
+                                  (ignore (PdeAdjoint.diffuse-implicit-adjoint-topo! &di-0 &di-adj 0 1 2.4 0.5 0 &gkap &esdf &elut))
+                                  (PdeSnapshot.restore! &snap0 &di-p)
+                                  (PdeSnapshot.restore! &snap0 &di-m)
+                                  (for [vz 4 12]
+                                    (for [vy 4 12]
+                                      (for [vx 4 12]
+                                        (let [u0 (PdeGrid.get-val &di-p  0 vx vy vz)
+                                              du (PdeGrid.get-val &di-du 0 vx vy vz)]
+                                          (do
+                                            (PdeGrid.set-val! &di-p 0 vx vy vz (+ u0 (* 0.004 du)))
+                                            (PdeGrid.set-val! &di-m 0 vx vy vz (- u0 (* 0.004 du))))))))
+                                  (ignore (PdeGrid.diffuse-implicit-pcg! &di-p 0 1 2.4 0 0.5 80 0.00000001))
+                                  (ignore (PdeGrid.diffuse-implicit-pcg! &di-m 0 1 2.4 0 0.5 80 0.00000001))
+                                  (let [jpu   (PdeObjective.l2-box-raw! &di-p &tmp-a 0 4 11 4 11 4 11 0.5 1.0)
+                                        jmu   (PdeObjective.l2-box-raw! &di-m &tmp-a 0 4 11 4 11 4 11 0.5 1.0)
+                                        fd-u  (/ (- jpu jmu) 0.008)
+                                        ad-u  (PdeAdjoint.inner-product &di-adj &di-du)
+                                        ad-kp @(Array.unsafe-nth &gkap 0)
+                                        rel-u (/ (Double.abs (- ad-u fd-u)) (max 0.0001 (Double.abs fd-u)))
+                                        rel-k (/ (Double.abs (- ad-kp fd-kp)) (max 0.0001 (Double.abs fd-kp)))]
+                                    (set! state (Test.assert-true &state
+                                                  (and (< rel-u 0.002) (< rel-k 0.002))
+                                                  "Zero-checkpoint IFT diffuse-implicit-adjoint-topo! matches central FD for u_old co-state & kappa sensitivity (< 2e-3)!")))))))))
+
+                      (let [pr-0   (PdeGrid.new 5 16 128 0.5 1 0.00001 0.0)
+                            pr-p   (PdeGrid.new 5 16 128 0.5 1 0.00001 0.0)
+                            pr-m   (PdeGrid.new 5 16 128 0.5 1 0.00001 0.0)
+                            pr-du  (PdeGrid.new 5 16 128 0.5 1 0.00001 0.0)
+                            pr-adj (PdeAdjoint.create-like &pr-0)
+                            ctr-c  (Vector3.init 4.0 4.0 4.0)]
+                        (do
+                          (PdeGrid.fill-sdf-sphere! &pr-0  &ctr-c 2.8 true 1)
+                          (PdeGrid.fill-sdf-sphere! &pr-du &ctr-c 2.8 true 1)
+                          (PdeGrid.wake-box! &pr-0  2 13 2 13 2 13)
+                          (PdeGrid.wake-box! &pr-du 2 13 2 13 2 13)
+                          (for [vz 2 14]
+                            (for [vy 2 14]
+                              (for [vx 2 14]
+                                (when (not (PdeCoupling.voxel-solid? &pr-0 vx vy vz))
+                                  (let [dx  (- (* (+ (Double.from-int vx) 0.5) 0.5) 4.0)
+                                        dy  (- (* (+ (Double.from-int vy) 0.5) 0.5) 4.0)
+                                        dz  (- (* (+ (Double.from-int vz) 0.5) 0.5) 4.0)
+                                        ux0 (+ (* 0.5 dx) (* -0.6 dy))
+                                        uy0 (+ (* 0.3 dy) (*  0.6 dx))
+                                        uz0 (* -0.4 dz)
+                                        dux (* 0.25 (Double.sin (+ dx (* 1.3 dy))))
+                                        duy (* 0.20 (Double.cos (- dy dz)))]
+                                    (do
+                                      (PdeGrid.set-val! &pr-0  0 vx vy vz ux0)
+                                      (PdeGrid.set-val! &pr-0  1 vx vy vz uy0)
+                                      (PdeGrid.set-val! &pr-0  2 vx vy vz uz0)
+                                      (PdeGrid.set-val! &pr-du 0 vx vy vz dux)
+                                      (PdeGrid.set-val! &pr-du 1 vx vy vz duy)))))))
+                          (let [snap0 (PdeSnapshot.capture 0 &pr-0)
+                                eps-c 0.004]
+                            (do
+                              (PdeSnapshot.restore! &snap0 &pr-p)
+                              (PdeSnapshot.restore! &snap0 &pr-m)
+                              (for [vz 2 14]
+                                (for [vy 2 14]
+                                  (for [vx 2 14]
+                                    (when (not (PdeCoupling.voxel-solid? &pr-0 vx vy vz))
+                                      (do
+                                        (PdeGrid.set-val! &pr-p 0 vx vy vz (+ (PdeGrid.get-val &pr-0 0 vx vy vz) (* eps-c (PdeGrid.get-val &pr-du 0 vx vy vz))))
+                                        (PdeGrid.set-val! &pr-p 1 vx vy vz (+ (PdeGrid.get-val &pr-0 1 vx vy vz) (* eps-c (PdeGrid.get-val &pr-du 1 vx vy vz))))
+                                        (PdeGrid.set-val! &pr-m 0 vx vy vz (- (PdeGrid.get-val &pr-0 0 vx vy vz) (* eps-c (PdeGrid.get-val &pr-du 0 vx vy vz))))
+                                        (PdeGrid.set-val! &pr-m 1 vx vy vz (- (PdeGrid.get-val &pr-0 1 vx vy vz) (* eps-c (PdeGrid.get-val &pr-du 1 vx vy vz)))))))))
+                              (ignore (PdeGrid.project-incompressible-pcg! &pr-0 0 1 2 3 4 0.08 80 0.00000001))
+                              (ignore (PdeGrid.project-incompressible-pcg! &pr-p 0 1 2 3 4 0.08 80 0.00000001))
+                              (ignore (PdeGrid.project-incompressible-pcg! &pr-m 0 1 2 3 4 0.08 80 0.00000001))
+                              (let [tmp-a (PdeAdjoint.create-like &pr-0)
+                                    j0    (+ (PdeObjective.l2-box-raw! &pr-0 &pr-adj 0 3 12 3 12 3 12 0.0 1.0)
+                                             (PdeObjective.l2-box-raw! &pr-0 &pr-adj 1 3 12 3 12 3 12 0.0 1.0))
+                                    jp    (+ (PdeObjective.l2-box-raw! &pr-p &tmp-a  0 3 12 3 12 3 12 0.0 1.0)
+                                             (PdeObjective.l2-box-raw! &pr-p &tmp-a  1 3 12 3 12 3 12 0.0 1.0))
+                                    jm    (+ (PdeObjective.l2-box-raw! &pr-m &tmp-a  0 3 12 3 12 3 12 0.0 1.0)
+                                             (PdeObjective.l2-box-raw! &pr-m &tmp-a  1 3 12 3 12 3 12 0.0 1.0))
+                                    fd-pr (/ (- jp jm) (* 2.0 eps-c))]
+                                (do
+                                  (ignore j0)
+                                  (ignore (PdeAdjoint.project-incompressible-adjoint! &pr-0 &pr-adj 0 1 2 3 4 0.08))
+                                  (let [ad-pr  (PdeAdjoint.inner-product &pr-adj &pr-du)
+                                        rel-pr (/ (Double.abs (- ad-pr fd-pr)) (max 0.0001 (Double.abs fd-pr)))]
+                                    (set! state (Test.assert-true &state
+                                                  (< rel-pr 0.002)
+                                                  "Zero-checkpoint 3-part cut-cell project-incompressible-adjoint! matches central FD inside smooth SDF sphere (< 2e-3)!")))))))))
 
                       (WGPU.free-context ctx3))))))))
 

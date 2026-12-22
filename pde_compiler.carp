@@ -2841,6 +2841,8 @@
 ;; 6. Public `(defpde Name [spec ...] stmts ...)` & `(defpipeline ...)` Macros!
 ;; -----------------------------------------------------------------------------
 
+(load-once "pde_adjoint_codegen.carp")
+
 (hidden cpde-mk-kern-call)
 (defndynamic cpde-mk-kern-call [c-fn-sym s-expr d-expr dt-expr blend-expr dil-expr pk-expr cfl-expr]
   (list c-fn-sym
@@ -2862,6 +2864,31 @@
     '(cinterop-f64-arr-ptr params-arr)
     dil-expr pk-expr cfl-expr))
 
+(hidden cpde-mk-adj-kern-call)
+(defndynamic cpde-mk-adj-kern-call [adj-fn-sym ps-expr lin-expr lout-expr lscale-expr lkeep-expr n-par]
+  (list adj-fn-sym
+    '(cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+    '(cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+    ps-expr
+    '(cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+    '(cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+    '(cinterop-f32-arr-ptr (PdeGrid.mat-lut g))
+    '(cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+    '(cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+    '(cinterop-f32-arr-ptr (PdeGrid.wall-kin g))
+    '@(PdeGrid.wall-kin-count g)
+    '(cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+    lin-expr lout-expr
+    'bd 'wm '(cinterop-i32-arr-ptr &adj-bricks) 'n-adj
+    'h 'dt lscale-expr lkeep-expr
+    '@(Vector3.x (PdeGrid.origin g))
+    '@(Vector3.y (PdeGrid.origin g))
+    '@(Vector3.z (PdeGrid.origin g))
+    '(cinterop-f64-arr-ptr params-arr)
+    (list 'cpde-opt-f64-ptr 'grad-params-out n-par)
+    '(cpde-opt-f64-ptr grad-sdf-out (* @(PdeGrid.pool-cap g) 64))
+    '(cpde-opt-f64-ptr grad-mat-lut-out 1024)))
+
 (hidden cpde-expand-defpde)
 (defndynamic cpde-expand-defpde [solver-name spec stmts]
   (let [spec-list    (cpde-to-list spec)
@@ -2882,71 +2909,138 @@
       (macro-error "defpde :integrator must be :euler, :rk2, or :rk3")
       (if (< n-ch 1)
         (macro-error "defpde requires at least 1 channel in :channels")
-        (let [solid-mask (cpde-build-solid-mask solid-chs chans)
-              c-body     (cpde-build-c-body chans params stmts-list is-f16 halo2? solid-chs solid-mask)
-              wgsl-src   (cpde-build-wgsl solver-name chans params stmts-list is-f16 halo2? solid-chs solid-mask)
-              c-fn-sym   (Symbol.concat ['cpde-kern- solver-name])
-              c-sig      (if is-f16
-                           '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
-                                 (Ptr Float) (Ptr Float) (Ptr Float) Int
-                                 Int Int (Ptr Int) Int Double Double Double Double Double
-                                 Double Double Double (Ptr Double)
-                                 (Ptr Int) (Ptr Double) (Ptr Double)] ())
-                           '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Byte) (Ptr Float)
-                                 (Ptr Float) (Ptr Float) (Ptr Float) Int
-                                 Int Int (Ptr Int) Int Double Double Double Double Double
-                                 Double Double Double (Ptr Double)
-                                 (Ptr Int) (Ptr Double) (Ptr Double)] ()))
-              c-decl     (if is-f16
-                           "void $NAME(uint32_t* dir, uint32_t* headers, uint32_t* src_h, uint32_t* dst_h, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double orig_x, double orig_y, double orig_z, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)"
-                           "void $NAME(uint32_t* dir, uint32_t* headers, float* src_f, float* dst_f, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double orig_x, double orig_y, double orig_z, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)")
-              src-expr   (if is-f16
-                           '(cinterop-u32-arr-ptr (PdeGrid.src-f16 g))
-                           '(cinterop-f32-arr-ptr (PdeGrid.src-buf g)))
-              dst-expr   (if is-f16
-                           '(cinterop-u32-arr-ptr (PdeGrid.dst-f16 g))
-                           '(cinterop-f32-arr-ptr (PdeGrid.dst-buf g)))
-              rk-expr    (if is-f16
-                           '(cinterop-u32-arr-ptr (PdeGrid.rk-f16 g))
-                           '(cinterop-f32-arr-ptr (PdeGrid.rk-buf g)))
-              rk-snap    (if is-f16 '(PdeGrid.snapshot-rk3-f16! g) '(PdeGrid.snapshot-rk3-f32! g))
-              pre-step   (if is-f16 '(PdeGrid.pack-to-f16! g) '())
-              pst-step   (if is-f16 '(PdeGrid.unpack-from-f16! g) '())
-              dil-ptr    '(cinterop-i32-arr-ptr &dil)
-              pk-ptr     '(cinterop-f64-arr-ptr &peaks)
-              cfl-ptr    '(cinterop-f64-ref-ptr &mcfl)
-              call-probe (cpde-mk-kern-call c-fn-sym src-expr dst-expr 0.0 -1.0
-                           '(cinterop-i32-arr-ptr &empty-i) '(cinterop-f64-arr-ptr &empty-d) cfl-ptr)
-              call-s0    (cpde-mk-kern-call c-fn-sym src-expr dst-expr 'dt 0.0  dil-ptr pk-ptr cfl-ptr)
-              call-s1    (cpde-mk-kern-call c-fn-sym src-expr dst-expr 'dt 0.5  dil-ptr pk-ptr cfl-ptr)
-              call-r3-1  (cpde-mk-kern-call c-fn-sym dst-expr rk-expr  'dt 0.25 dil-ptr pk-ptr cfl-ptr)
-              call-r3-2  (cpde-mk-kern-call c-fn-sym rk-expr  src-expr 'dt 0.6666666666666666 dil-ptr pk-ptr cfl-ptr)
-              sub-body   (if is-rk3
-                           (list 'do
-                             rk-snap
-                             call-s0
-                             '(when (> mcfl step-cfl) (set! step-cfl mcfl))
-                             call-r3-1
-                             '(when (> mcfl step-cfl) (set! step-cfl mcfl))
-                             call-r3-2
-                             '(when (> mcfl step-cfl) (set! step-cfl mcfl))
-                             '(PdeGrid.apply-lifecycle! g &act &dil &peaks))
-                           (if is-rk2
+        (let [solid-mask   (cpde-build-solid-mask solid-chs chans)
+              c-body       (cpde-build-c-body chans params stmts-list is-f16 halo2? solid-chs solid-mask)
+              wgsl-src     (cpde-build-wgsl solver-name chans params stmts-list is-f16 halo2? solid-chs solid-mask)
+              adj-c-body   (cpde-build-adj-c-body chans params stmts-list is-f16 halo2? solid-chs solid-mask)
+              adj-wgsl-src (cpde-build-adj-wgsl solver-name chans params stmts-list is-f16 halo2? solid-chs solid-mask)
+              c-fn-sym     (Symbol.concat ['cpde-kern- solver-name])
+              adj-fn-sym   (Symbol.concat ['cpde-adj-kern- solver-name])
+              c-sig        (if is-f16
+                             '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
+                                   (Ptr Float) (Ptr Float) (Ptr Float) Int
+                                   Int Int (Ptr Int) Int Double Double Double Double Double
+                                   Double Double Double (Ptr Double)
+                                   (Ptr Int) (Ptr Double) (Ptr Double)] ())
+                             '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Byte) (Ptr Byte) (Ptr Float)
+                                   (Ptr Float) (Ptr Float) (Ptr Float) Int
+                                   Int Int (Ptr Int) Int Double Double Double Double Double
+                                   Double Double Double (Ptr Double)
+                                   (Ptr Int) (Ptr Double) (Ptr Double)] ()))
+              c-decl       (if is-f16
+                             "void $NAME(uint32_t* dir, uint32_t* headers, uint32_t* src_h, uint32_t* dst_h, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double orig_x, double orig_y, double orig_z, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)"
+                             "void $NAME(uint32_t* dir, uint32_t* headers, float* src_f, float* dst_f, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, int bdim, int wall_mode, int* active_bricks, int n_active, double cell_h, double dt, double wake_eps, double fold_eps, double rk_blend, double orig_x, double orig_y, double orig_z, double* params, int* out_dil, double* out_peaks, double* out_max_cfl)")
+              adj-c-sig    (if is-f16
+                             '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32)
+                                   (Ptr Byte) (Ptr Byte) (Ptr Float) (Ptr Float) (Ptr Float) (Ptr Float) Int
+                                   (Ptr Uint32) (Ptr Float) (Ptr Float)
+                                   Int Int (Ptr Int) Int
+                                   Double Double Double Double Double Double Double
+                                   (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double)] ())
+                             '(Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+                                   (Ptr Byte) (Ptr Byte) (Ptr Float) (Ptr Float) (Ptr Float) (Ptr Float) Int
+                                   (Ptr Uint32) (Ptr Float) (Ptr Float)
+                                   Int Int (Ptr Int) Int
+                                   Double Double Double Double Double Double Double
+                                   (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double)] ()))
+              adj-c-decl   (if is-f16
+                             "void $NAME(uint32_t* p_dir, uint32_t* p_hdr, uint32_t* p_src_h, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, uint32_t* a_dir, float* lam_in_f, float* lam_out_f, int bdim, int wall_mode, int* adj_bricks, int n_adj, double cell_h, double dt, double lam_scale, double lam_keep, double orig_x, double orig_y, double orig_z, double* params, double* io_grad_params, double* io_grad_sdf_pool, double* io_grad_mat_lut)"
+                             "void $NAME(uint32_t* p_dir, uint32_t* p_hdr, float* p_src_f, uint8_t* mat_pool, uint8_t* sdf_pool, float* mat_lut, float* fold_pal, float* solid_amb, float* wall_kin, int n_wkin, uint32_t* a_dir, float* lam_in_f, float* lam_out_f, int bdim, int wall_mode, int* adj_bricks, int n_adj, double cell_h, double dt, double lam_scale, double lam_keep, double orig_x, double orig_y, double orig_z, double* params, double* io_grad_params, double* io_grad_sdf_pool, double* io_grad_mat_lut)")
+              src-expr     (if is-f16
+                             '(cinterop-u32-arr-ptr (PdeGrid.src-f16 g))
+                             '(cinterop-f32-arr-ptr (PdeGrid.src-buf g)))
+              dst-expr     (if is-f16
+                             '(cinterop-u32-arr-ptr (PdeGrid.dst-f16 g))
+                             '(cinterop-f32-arr-ptr (PdeGrid.dst-buf g)))
+              rk-expr      (if is-f16
+                             '(cinterop-u32-arr-ptr (PdeGrid.rk-f16 g))
+                             '(cinterop-f32-arr-ptr (PdeGrid.rk-buf g)))
+              adj-src-e    '(cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+              adj-dst-e    '(cinterop-f32-arr-ptr (PdeGrid.dst-buf adj-g))
+              adj-rk-e     '(cinterop-f32-arr-ptr (PdeGrid.rk-buf adj-g))
+              rk-snap      (if is-f16 '(PdeGrid.snapshot-rk3-f16! g) '(PdeGrid.snapshot-rk3-f32! g))
+              pre-step     (if is-f16 '(PdeGrid.pack-to-f16! g) '())
+              pst-step     (if is-f16 '(PdeGrid.unpack-from-f16! g) '())
+              dil-ptr      '(cinterop-i32-arr-ptr &dil)
+              pk-ptr       '(cinterop-f64-arr-ptr &peaks)
+              cfl-ptr      '(cinterop-f64-ref-ptr &mcfl)
+              call-probe   (cpde-mk-kern-call c-fn-sym src-expr dst-expr 0.0 -1.0
+                             '(cinterop-i32-arr-ptr &empty-i) '(cinterop-f64-arr-ptr &empty-d) cfl-ptr)
+              call-s0      (cpde-mk-kern-call c-fn-sym src-expr dst-expr 'dt 0.0  dil-ptr pk-ptr cfl-ptr)
+              call-s1      (cpde-mk-kern-call c-fn-sym src-expr dst-expr 'dt 0.5  dil-ptr pk-ptr cfl-ptr)
+              call-r3-1    (cpde-mk-kern-call c-fn-sym dst-expr rk-expr  'dt 0.25 dil-ptr pk-ptr cfl-ptr)
+              call-r3-2    (cpde-mk-kern-call c-fn-sym rk-expr  src-expr 'dt 0.6666666666666666 dil-ptr pk-ptr cfl-ptr)
+              adj-eul      (cpde-mk-adj-kern-call adj-fn-sym src-expr adj-src-e adj-dst-e 1.0 0.0 n-par)
+              adj-rk2-1    (cpde-mk-adj-kern-call adj-fn-sym dst-expr adj-src-e adj-dst-e 0.5 0.0 n-par)
+              adj-rk2-0    (cpde-mk-adj-kern-call adj-fn-sym src-expr adj-dst-e adj-src-e 1.0 0.5 n-par)
+              adj-rk3-2    (cpde-mk-adj-kern-call adj-fn-sym rk-expr  adj-rk-e  adj-dst-e 0.6666666666666666 0.0 n-par)
+              adj-rk3-1    (cpde-mk-adj-kern-call adj-fn-sym dst-expr adj-dst-e adj-src-e 0.25 0.0 n-par)
+              adj-rk3-0    (cpde-mk-adj-kern-call adj-fn-sym src-expr adj-src-e adj-dst-e 1.0  1.0 n-par)
+              adj-stg-call (cpde-mk-adj-kern-call adj-fn-sym src-expr adj-src-e adj-dst-e 'lam-scale 'lam-keep n-par)
+              adj-body     (if is-rk3
                              (list 'do
+                               rk-snap
+                               (list 'PdeGrid.copy-live-src-to-dst! 'g is-f16)
+                               (list 'let (array 'act '(PyramidBlas64.compact-active-bricks blas)
+                                                 'na  '(Array.length &act))
+                                 (list 'when '(> na 0)
+                                   (list 'let (array 'dil   '(Array.replicate na &0)
+                                                     'peaks '(Array.replicate na &0.0)
+                                                     'mcfl  0.0)
+                                     (list 'do call-s0 call-r3-1))))
+                               '(PdeGrid.snapshot-rk3-f32! adj-g)
+                               adj-rk3-2
+                               adj-rk3-1
+                               '(PdeGrid.axpby-dst-from-rk-dst! adj-g 0.3333333333333333 0.75)
+                               adj-rk3-0
+                               '(PdeGrid.flip-ping! adj-g)
+                               '(PdeGrid.copy-live-src-to-dst! adj-g false)
+                               (list 'PdeGrid.copy-live-src-to-dst! 'g is-f16))
+                             (if is-rk2
+                               (list 'do
+                                 (list 'PdeGrid.copy-live-src-to-dst! 'g is-f16)
+                                 (list 'let (array 'act '(PyramidBlas64.compact-active-bricks blas)
+                                                   'na  '(Array.length &act))
+                                   (list 'when '(> na 0)
+                                     (list 'let (array 'dil   '(Array.replicate na &0)
+                                                       'peaks '(Array.replicate na &0.0)
+                                                       'mcfl  0.0)
+                                       call-s0)))
+                                 adj-rk2-1
+                                 adj-rk2-0
+                                 '(PdeGrid.copy-live-src-to-dst! adj-g false)
+                                 (list 'PdeGrid.copy-live-src-to-dst! 'g is-f16))
+                               (list 'do
+                                 adj-eul
+                                 '(PdeGrid.flip-ping! adj-g)
+                                 '(PdeGrid.copy-live-src-to-dst! adj-g false))))
+              sub-body     (if is-rk3
+                             (list 'do
+                               rk-snap
                                call-s0
                                '(when (> mcfl step-cfl) (set! step-cfl mcfl))
-                               '(PdeGrid.flip-ping! g)
-                               call-s1
+                               call-r3-1
                                '(when (> mcfl step-cfl) (set! step-cfl mcfl))
-                               '(PdeGrid.flip-ping! g)
+                               call-r3-2
+                               '(when (> mcfl step-cfl) (set! step-cfl mcfl))
                                '(PdeGrid.apply-lifecycle! g &act &dil &peaks))
-                             (list 'do
-                               call-s0
-                               '(when (> mcfl step-cfl) (set! step-cfl mcfl))
-                               '(PdeGrid.flip-ping! g)
-                               '(PdeGrid.apply-lifecycle! g &act &dil &peaks))))]
+                             (if is-rk2
+                               (list 'do
+                                 call-s0
+                                 '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                                 '(PdeGrid.flip-ping! g)
+                                 call-s1
+                                 '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                                 '(PdeGrid.flip-ping! g)
+                                 '(PdeGrid.apply-lifecycle! g &act &dil &peaks))
+                               (list 'do
+                                 call-s0
+                                 '(when (> mcfl step-cfl) (set! step-cfl mcfl))
+                                 '(PdeGrid.flip-ping! g)
+                                 '(PdeGrid.apply-lifecycle! g &act &dil &peaks))))]
           (list 'do
             (list 'deftemplate c-fn-sym c-sig c-decl c-body)
+            (list 'deftemplate adj-fn-sym adj-c-sig adj-c-decl adj-c-body)
             (list 'defmodule solver-name
               (list 'defn 'channel-count      (array) n-ch)
               (list 'defn 'param-count        (array) n-par)
@@ -2959,6 +3053,8 @@
               (list 'defn 'apron-dim          (array) (if halo2? 8 6))
               (list 'defn 'c-source           (array) (list 'String.copy c-body))
               (list 'defn 'wgsl               (array) (list 'String.copy wgsl-src))
+              (list 'defn 'adjoint-c-source   (array) (list 'String.copy adj-c-body))
+              (list 'defn 'adjoint-wgsl       (array) (list 'String.copy adj-wgsl-src))
               '(defn cfl-substeps [g c-max total-dt]
                  (let [h   @(PdeGrid.cell-h g)
                        cfl (* 0.38 h)
@@ -3053,7 +3149,46 @@
                                 '(set! t-rem (- t-rem dt))
                                 '(set! taken (+ taken 1)))))))
                       pst-step
-                      'taken)))))))))))
+                      'taken))))
+              (list 'defn 'step-adjoint-stage-cpu! (array 'g 'adj-g 'lam-scale 'lam-keep 'params-arr 'dt 'grad-params-out 'grad-sdf-out 'grad-mat-lut-out)
+                (list 'when (list '>= (list 'Array.length 'params-arr) n-par)
+                  (list 'let (array 'blas  '(PdeGrid.blas g)
+                                    'a-blas '(PdeGrid.blas adj-g)
+                                    'bd    '@(PyramidBlas64.bdim blas)
+                                    'wm    '@(PdeGrid.wall-mode g)
+                                    'h     '@(PdeGrid.cell-h g))
+                    (list 'do
+                      (list 'PdeGrid.set-solid-channels-mask! 'g solid-mask)
+                      (list 'PdeGrid.set-solid-channels-mask! 'adj-g solid-mask)
+                      pre-step
+                      (list 'let (array 'adj-bricks '(PdeGrid.prepare-adjoint-bricks! g adj-g)
+                                        'n-adj      '(Array.length &adj-bricks))
+                        (list 'when '(> n-adj 0)
+                          (list 'do
+                            adj-stg-call
+                            '(PdeGrid.flip-ping! adj-g)
+                            '(PdeGrid.copy-live-src-to-dst! adj-g false))))))))
+              (list 'defn 'step-adjoint-topo-cpu! (array 'g 'adj-g 'params-arr 'dt 'grad-params-out 'grad-sdf-out 'grad-mat-lut-out)
+                (list 'when (list '>= (list 'Array.length 'params-arr) n-par)
+                  (list 'let (array 'blas   '(PdeGrid.blas g)
+                                    'a-blas '(PdeGrid.blas adj-g)
+                                    'bd     '@(PyramidBlas64.bdim blas)
+                                    'wm     '@(PdeGrid.wall-mode g)
+                                    'h      '@(PdeGrid.cell-h g)
+                                    'weps   '@(PdeGrid.wake-eps g)
+                                    'feps   '@(PdeGrid.fold-eps g))
+                    (list 'do
+                      (list 'PdeGrid.set-solid-channels-mask! 'g solid-mask)
+                      (list 'PdeGrid.set-solid-channels-mask! 'adj-g solid-mask)
+                      pre-step
+                      (list 'let (array 'adj-bricks '(PdeGrid.prepare-adjoint-bricks! g adj-g)
+                                        'n-adj      '(Array.length &adj-bricks))
+                        (list 'when '(> n-adj 0)
+                          adj-body))))))
+              (list 'defn 'step-adjoint-cpu! (array 'g 'adj-g 'params-arr 'dt 'grad-params-out)
+                '(let [empty-sdf (the (Array Double) [])
+                       empty-lut (the (Array Double) [])]
+                   (step-adjoint-topo-cpu! g adj-g params-arr dt grad-params-out &empty-sdf &empty-lut))))))))))
 
 (defmacro defpde [solver-name spec :rest stmts]
   (cpde-expand-defpde solver-name spec stmts))

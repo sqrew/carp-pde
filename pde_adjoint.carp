@@ -1,0 +1,954 @@
+;; =============================================================================
+;; carp-pde / pde_adjoint.carp
+;; First-Class Domain-Agnostic Discrete Adjoints, Differentiable Objectives,
+;; Zero-Checkpoint IFT Elliptic / Chorin Adjoints & Sparse `PdeTape` Checkpointing
+;;
+;; Serves two primary workflows simultaneously:
+;;   1. Topology & Cut-Cell Shape Optimization:
+;;      Exact sensitivities wrt sub-voxel `sdf_q8` cut-cell geometry (`grad-sdf`),
+;;      spatially varying material/permeability fields (`div-var` channels),
+;;      and programmable 256-entry `mat-lut` properties (`grad-mat-lut`).
+;;   2. Adjoint-MPPI / Pontryagin Optimal Control:
+;;      Reverse-mode co-state backpropagation (`lambda_T -> lambda_0`) and
+;;      per-timestep control parameter schedule gradients (`dJ / dp_t`) in a
+;;      single backward pass with sparse active-brick & keyframe checkpointing.
+;; =============================================================================
+
+(use Double)
+
+(deftemplate cpde-adj-zero-slots-c
+  (Fn [(Ptr Uint32) (Ptr Float) Int Int] ())
+  "void $NAME(uint32_t* dir, float* bf, int nb, int nch)"
+  "$DECL { cpde_adj_zero_slots_c(dir, bf, nb, nch); }")
+
+(deftemplate cpde-adj-inner-prod-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       Int Int Int] Double)
+  "double $NAME(uint32_t* da, uint32_t* ha, float* af, uint32_t* db, uint32_t* hb, float* bf, int smask, int nb, int nch)"
+  "$DECL { return cpde_adj_inner_prod_c(da, ha, af, db, hb, bf, smask, nb, nch); }")
+
+(deftemplate cpde-tape-count-unfolded-c
+  (Fn [(Ptr Uint32) Int] Int)
+  "int $NAME(uint32_t* dir, int nb)"
+  "$DECL { return cpde_tape_count_unfolded_c(dir, nb); }")
+
+(deftemplate cpde-tape-pack-unfolded-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte) (Ptr Byte)
+       Int Int
+       (Ptr Int) (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, float* sf, uint8_t* mp, uint8_t* sp, int nb, int nch, int* obis, uint32_t* ohdr, uint8_t* omat, uint8_t* osdf, float* ou)"
+  "$DECL { cpde_tape_pack_unfolded_c(dir, hdr, sf, mp, sp, nb, nch, obis, ohdr, omat, osdf, ou); }")
+
+(deftemplate cpde-tape-unpack-slot-c
+  (Fn [(Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float) (Ptr Float)
+       (Ptr Uint32) (Ptr Byte) (Ptr Byte) (Ptr Float)
+       Int Int Int] ())
+  "void $NAME(uint32_t* hdr, uint8_t* mp, uint8_t* sp, float* ba, float* bb, uint32_t* shdr, uint8_t* smat, uint8_t* ssdf, float* su, int pid, int k, int nch)"
+  "$DECL {
+    size_t st = (size_t)nch * 64u;
+    memcpy(&hdr[(size_t)pid * 8u],   &shdr[(size_t)k * 8u],   8u * sizeof(uint32_t));
+    memcpy(&mp[(size_t)pid * 64u],   &smat[(size_t)k * 64u],  64u);
+    memcpy(&sp[(size_t)pid * 64u],   &ssdf[(size_t)k * 64u],  64u);
+    memcpy(&ba[(size_t)pid * st],    &su[(size_t)k * st],     st * sizeof(float));
+    memcpy(&bb[(size_t)pid * st],    &su[(size_t)k * st],     st * sizeof(float));
+  }")
+
+(deftemplate cpde-opt-grid-src-ptr
+  (Fn [(Ptr Float) Bool] (Ptr Float))
+  "float* $NAME(float* p, bool use_it)"
+  "$DECL { return use_it ? p : NULL; }")
+
+(deftemplate cpde-helmholtz-adjoint-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       (Ptr Byte) (Ptr Byte) (Ptr Float) (Ptr Float) (Ptr Float) Int
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       Int Int Int (Ptr Int) Int
+       Int Int Int Int
+       Double Double Double
+       (Ptr Double) (Ptr Double) (Ptr Double)] Double)
+  "double $NAME(uint32_t* pdir, uint32_t* phdr, float* psrc, uint8_t* mp, uint8_t* sp, float* lut, float* fpal, float* samb, int smask, uint32_t* adir, uint32_t* ahdr, float* asrc, float* adst, int bd, int nch, int wm, int* act, int na, int pch, int rch, int tch, int lmode, double alpha, double csc, double h, double* g_csc, double* g_sdf, double* g_lut)"
+  "$DECL { return cpde_helmholtz_adjoint_c(pdir, phdr, psrc, mp, sp, lut, fpal, samb, smask, adir, ahdr, asrc, adst, bd, nch, wm, act, na, pch, rch, tch, lmode, alpha, csc, h, g_csc, g_sdf, g_lut); }")
+
+(deftemplate cpde-diffuse-implicit-adjoint-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       (Ptr Byte) (Ptr Byte) (Ptr Float) (Ptr Float) (Ptr Float) Int
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       Int Int Int (Ptr Int) Int
+       Int Int Double Double Int Double
+       (Ptr Double) (Ptr Double) (Ptr Double)] Double)
+  "double $NAME(uint32_t* pdir, uint32_t* phdr, float* ppost, uint8_t* mp, uint8_t* sp, float* lut, float* fpal, float* samb, int smask, uint32_t* adir, uint32_t* ahdr, float* asrc, float* adst, int bd, int nch, int wm, int* act, int na, int uch, int rch, double kap, double dt, int lmode, double h, double* g_kap, double* g_sdf, double* g_lut)"
+  "$DECL { return cpde_diffuse_implicit_adjoint_c(pdir, phdr, ppost, mp, sp, lut, fpal, samb, smask, adir, ahdr, asrc, adst, bd, nch, wm, act, na, uch, rch, kap, dt, lmode, h, g_kap, g_sdf, g_lut); }")
+
+(deftemplate cpde-project-incompressible-adjoint-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       (Ptr Byte) (Ptr Byte) (Ptr Float) (Ptr Float) (Ptr Float) (Ptr Float) Int
+       (Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float)
+       Int Int Int (Ptr Int) Int
+       Int Int Int Int Int
+       Double Double (Ptr Double)] Double)
+  "double $NAME(uint32_t* pdir, uint32_t* phdr, float* ppre, float* ppost, uint8_t* mp, uint8_t* sp, float* lut, float* fpal, float* samb, float* wk, int nwk, uint32_t* adir, uint32_t* ahdr, float* asrc, float* adst, int bd, int nch, int wm, int* act, int na, int vx, int vy, int vz, int pch, int dch, double h, double dt, double* g_sdf)"
+  "$DECL { return cpde_project_incompressible_adjoint_c(pdir, phdr, ppre, ppost, mp, sp, lut, fpal, samb, wk, nwk, adir, ahdr, asrc, adst, bd, nch, wm, act, na, vx, vy, vz, pch, dch, h, dt, g_sdf); }")
+
+(deftemplate cpde-obj-l2-box-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
+       (Ptr Uint32) (Ptr Float)
+       Int Int Int Int
+       Int Int Int Int Int Int
+       Double Double Double Int
+       (Ptr Double)] Double)
+  "double $NAME(uint32_t* pdir, uint32_t* phdr, float* psrc, uint8_t* sp, uint32_t* adir, float* asrc, int smask, int bd, int nch, int ch, int x0, int x1, int y0, int y1, int z0, int z1, double tgt, double w, double h, int vw, double* gsdf)"
+  "$DECL { return cpde_obj_l2_box_c(pdir, phdr, psrc, sp, adir, asrc, smask, bd, nch, ch, x0, x1, y0, y1, z0, z1, tgt, w, h, vw, gsdf); }")
+
+(deftemplate cpde-obj-l2-grid-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
+       (Ptr Uint32) (Ptr Float)
+       (Ptr Uint32) (Ptr Float)
+       Int Int Int Int
+       Double Double Int
+       (Ptr Double)] Double)
+  "double $NAME(uint32_t* pdir, uint32_t* phdr, float* psrc, uint8_t* sp, uint32_t* rdir, float* rsrc, uint32_t* adir, float* asrc, int smask, int nb, int nch, int ch, double w, double h, int vw, double* gsdf)"
+  "$DECL { return cpde_obj_l2_grid_c(pdir, phdr, psrc, sp, rdir, rsrc, adir, asrc, smask, nb, nch, ch, w, h, vw, gsdf); }")
+
+(deftemplate cpde-obj-linear-box-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
+       (Ptr Uint32) (Ptr Float)
+       Int Int Int Int
+       Int Int Int Int Int Int
+       Double Double Int
+       (Ptr Double)] Double)
+  "double $NAME(uint32_t* pdir, uint32_t* phdr, float* psrc, uint8_t* sp, uint32_t* adir, float* asrc, int smask, int bd, int nch, int ch, int x0, int x1, int y0, int y1, int z0, int z1, double w, double h, int vw, double* gsdf)"
+  "$DECL { return cpde_obj_linear_box_c(pdir, phdr, psrc, sp, adir, asrc, smask, bd, nch, ch, x0, x1, y0, y1, z0, z1, w, h, vw, gsdf); }")
+
+(deftemplate cpde-obj-softmax-box-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float)
+       (Ptr Uint32) (Ptr Float)
+       Int Int Int Int
+       Int Int Int Int Int Int
+       Double Double] Double)
+  "double $NAME(uint32_t* pdir, uint32_t* phdr, float* psrc, uint32_t* adir, float* asrc, int smask, int bd, int nch, int ch, int x0, int x1, int y0, int y1, int z0, int z1, double sh, double w)"
+  "$DECL { return cpde_obj_softmax_box_c(pdir, phdr, psrc, adir, asrc, smask, bd, nch, ch, x0, x1, y0, y1, z0, z1, sh, w); }")
+
+(deftemplate cpde-obj-wall-force-axis-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Byte)
+       (Ptr Uint32) (Ptr Float)
+       Int Int Int
+       Int Int Double Double
+       Int Int Int Int Int Int
+       Int Double
+       (Ptr Double)] Double)
+  "double $NAME(uint32_t* pdir, uint32_t* phdr, float* psrc, uint8_t* sp, uint32_t* adir, float* asrc, int bd, int nch, int wm, int pch, int tch, double rgas, double h, int x0, int x1, int y0, int y1, int z0, int z1, int axis, double w, double* gsdf)"
+  "$DECL { return cpde_obj_wall_force_axis_c(pdir, phdr, psrc, sp, adir, asrc, bd, nch, wm, pch, tch, rgas, h, x0, x1, y0, y1, z0, z1, axis, w, gsdf); }")
+
+;; =============================================================================
+;; 1. `PdeAdjoint`: Co-State Algebra, Topology Buffers & Zero-Checkpoint IFT Solvers
+;; =============================================================================
+
+(defmodule PdeAdjoint
+  ;; Create a zero-initialized co-state `PdeGrid` matching `primal-g`'s dimensions, pool capacity & boundary config!
+  (defn create-like [primal-g]
+    (let [ag (PdeGrid.new
+               @(PdeGrid.n-ch primal-g)
+               (PdeGrid.dim primal-g)
+               @(PdeGrid.pool-cap primal-g)
+               @(PdeGrid.cell-h primal-g)
+               @(PdeGrid.wall-mode primal-g)
+               @(PdeGrid.wake-eps primal-g)
+               @(PdeGrid.sleep-eps primal-g))]
+      (do
+        (PdeGrid.set-origin!          &ag @(PdeGrid.origin primal-g))
+        (PdeGrid.set-solid-ch-mask!   &ag @(PdeGrid.solid-ch-mask primal-g))
+        ag)))
+
+  ;; Zero all live unfolded co-state buffers (`buf-a`, `buf-b`, and `buf-c` if allocated) in `adj-g`!
+  (defn zero! [adj-g]
+    (let [dir  (PyramidBlas64.dir (PdeGrid.blas adj-g))
+          dp   (cinterop-u32-arr-ptr dir)
+          nb   (Array.length dir)
+          nch  @(PdeGrid.n-ch adj-g)]
+      (do
+        (cpde-adj-zero-slots-c dp (cinterop-f32-arr-ptr (PdeGrid.buf-a adj-g)) nb nch)
+        (cpde-adj-zero-slots-c dp (cinterop-f32-arr-ptr (PdeGrid.buf-b adj-g)) nb nch)
+        (when (>= (Array.length (PdeGrid.buf-c adj-g)) (Array.length (PdeGrid.buf-a adj-g)))
+          (cpde-adj-zero-slots-c dp (cinterop-f32-arr-ptr (PdeGrid.buf-c adj-g)) nb nch)))))
+
+  ;; Discrete inner product `<a, b> = sum_{v} a[c, v] * b[c, v]` skipping solid cells on non-solid channels!
+  (defn inner-product [a-g b-g]
+    (let [ba  (PdeGrid.blas a-g)
+          bb  (PdeGrid.blas b-g)
+          da  (PyramidBlas64.dir ba)
+          db  (PyramidBlas64.dir bb)
+          nb  (min (Array.length da) (Array.length db))
+          nch (min @(PdeGrid.n-ch a-g) @(PdeGrid.n-ch b-g))]
+      (cpde-adj-inner-prod-c
+        (cinterop-u32-arr-ptr da)
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers ba))
+        (cinterop-f32-arr-ptr (PdeGrid.src-buf a-g))
+        (cinterop-u32-arr-ptr db)
+        (cinterop-u32-arr-ptr (PyramidBlas64.headers bb))
+        (cinterop-f32-arr-ptr (PdeGrid.src-buf b-g))
+        @(PdeGrid.solid-ch-mask a-g)
+        nb nch)))
+
+  ;; Compute `dst = alpha * a + beta * b` across the union of unfolded bricks in `a-g` and `b-g`!
+  (defn axpby! [dst-g a-g alpha b-g beta]
+    (let [bdst (PdeGrid.blas dst-g)
+          ba   (PdeGrid.blas a-g)
+          bb   (PdeGrid.blas b-g)
+          ddst (PyramidBlas64.dir bdst)
+          da   (PyramidBlas64.dir ba)
+          db   (PyramidBlas64.dir bb)
+          bd   @(PyramidBlas64.bdim bdst)
+          bd2  (* bd bd)
+          nb   (min (Array.length ddst) (min (Array.length da) (Array.length db)))
+          uz   (Uint32.from-long 0l)
+          nch  @(PdeGrid.n-ch dst-g)]
+      (do
+        (for [bi 0 nb]
+          (let [sa @(Array.unsafe-nth da bi)
+                sb @(Array.unsafe-nth db bi)
+                ua (and (not (Uint32.= sa uz)) (not (cblas-fold? sa)))
+                ub (and (not (Uint32.= sb uz)) (not (cblas-fold? sb)))]
+            (when (or ua ub)
+              (let [sd @(Array.unsafe-nth ddst bi)]
+                (when (or (Uint32.= sd uz) (cblas-fold? sd))
+                  (let [bz  (/ bi bd2)
+                        rem (- bi (* bz bd2))
+                        by  (/ rem bd)
+                        bx  (- rem (* by bd))
+                        pid (PyramidBlas64.ensure-unfolded-brick! bdst (PdeGrid.pool dst-g) bx by bz false)]
+                    (when (> pid 0)
+                      (PdeGrid.zero-slot! dst-g pid))))))))
+        (cpde-adj-axpby-bricks-c
+          (cinterop-u32-arr-ptr ddst) (cinterop-f32-arr-ptr (PdeGrid.src-buf dst-g))
+          (cinterop-u32-arr-ptr da)   (cinterop-f32-arr-ptr (PdeGrid.src-buf a-g)) alpha
+          (cinterop-u32-arr-ptr db)   (cinterop-f32-arr-ptr (PdeGrid.src-buf b-g)) beta
+          nb nch)
+        (PdeGrid.copy-live-src-to-dst! dst-g false))))
+
+  ;; Allocate a zeroed `pool_cap * 64` per-voxel `sdf_q8` sensitivity buffer (`dJ / d(d_vox)`)!
+  (defn new-sdf-grad [primal-g]
+    (Array.replicate (* @(PdeGrid.pool-cap primal-g) 64) &0.0))
+
+  ;; Allocate a zeroed `1028`-entry material LUT sensitivity buffer (`dJ / d(mat_lut[m*4 + prop])`)!
+  (defn new-mat-lut-grad []
+    (Array.replicate 1028 &0.0))
+
+  (defn zero-grad! [grad-arr]
+    (for [i 0 (Array.length grad-arr)]
+      (Array.aset! grad-arr i 0.0)))
+
+  ;; Query accumulated `dJ / d(d_vox)` (`d_vox = signed_dist / cell_h`) at voxel `(vx, vy, vz)`!
+  (defn voxel-sdf-grad [primal-g grad-sdf vx vy vz]
+    (let [blas (PdeGrid.blas primal-g)
+          dm   @(PyramidBlas64.dim blas)]
+      (if (not (and (>= vx 0) (and (< vx dm) (and (>= vy 0) (and (< vy dm) (and (>= vz 0) (< vz dm)))))))
+        0.0
+        (let [bi (PyramidBlas64.brick-index blas (/ vx 4) (/ vy 4) (/ vz 4))
+              sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+              uz (Uint32.from-long 0l)]
+          (if (or (Uint32.= sl uz) (cblas-fold? sl))
+            0.0
+            (let [pid (cblas-payload-int sl)
+                  bit (PyramidBlas64.local-bit (Int.bit-and vx 3) (Int.bit-and vy 3) (Int.bit-and vz 3))
+                  idx (+ (* pid 64) bit)]
+              (if (< idx (Array.length grad-sdf))
+                @(Array.unsafe-nth grad-sdf idx)
+                0.0)))))))
+
+  ;; Query physical signed-distance sensitivity `dJ / d(signed_dist) = (1 / cell_h) * dJ / d(d_vox)`!
+  (defn voxel-physical-sdf-grad [primal-g grad-sdf vx vy vz]
+    (/ (voxel-sdf-grad primal-g grad-sdf vx vy vz)
+       (max 0.000000000001 @(PdeGrid.cell-h primal-g))))
+
+  ;; Query accumulated `dJ / d(mat_lut[mat_id * 4 + prop_idx])` (`prop_idx`: `0 = sigma`, `1 = kappa`, `2 = prop2`)!
+  (defn mat-prop-grad [grad-mat-lut mat-id prop-idx]
+    (let [idx (+ (* (Int.bit-and mat-id 255) 4) (Int.bit-and prop-idx 3))]
+      (if (< idx (Array.length grad-mat-lut))
+        @(Array.unsafe-nth grad-mat-lut idx)
+        0.0)))
+
+  ;; Accumulate `step-sdf-grad` (`ppid * 64 + bit`) into spatial channel `ch` of `dst-g` (`0` bytes in empty vacuum,
+  ;; invariant to dynamic `RingPool` `pid` reallocations, and directly filterable via `diffuse-implicit-mg!`!)
+  (defn accum-sdf-grad-to-channel! [primal-g step-sdf-grad dst-g ch]
+    (when (and (>= ch 0) (< ch @(PdeGrid.n-ch dst-g)))
+      (let [p-blas (PdeGrid.blas primal-g)
+            d-blas (PdeGrid.blas dst-g)
+            p-dir  (PyramidBlas64.dir p-blas)
+            bd     @(PyramidBlas64.bdim p-blas)
+            bd2    (* bd bd)
+            nb     (Array.length p-dir)
+            nch-d  @(PdeGrid.n-ch dst-g)
+            uz     (Uint32.from-long 0l)]
+        (do
+          (for [bi 0 nb]
+            (let [psl @(Array.unsafe-nth p-dir bi)]
+              (when (and (not (Uint32.= psl uz)) (not (cblas-fold? psl)))
+                (let [ppid  (cblas-payload-int psl)
+                      any-g (let [nz false]
+                              (do
+                                (for [bit 0 64]
+                                  (when (not (= @(Array.unsafe-nth step-sdf-grad (+ (* ppid 64) bit)) 0.0))
+                                    (set! nz true)))
+                                nz))]
+                  (when any-g
+                    (let [bz   (/ bi bd2)
+                          rem  (- bi (* bz bd2))
+                          by   (/ rem bd)
+                          bx   (- rem (* by bd))
+                          dpid (PyramidBlas64.ensure-unfolded-brick! d-blas (PdeGrid.pool dst-g) bx by bz false)]
+                      (when (> dpid 0)
+                        (let [ds  (PdeGrid.src-buf dst-g)
+                              dd  (PdeGrid.dst-buf dst-g)
+                              off (+ (* (* dpid nch-d) 64) (* ch 64))]
+                          (for [bit 0 64]
+                            (let [gv @(Array.unsafe-nth step-sdf-grad (+ (* ppid 64) bit))]
+                              (when (not (= gv 0.0))
+                                (let [nv (cinterop-d2f (+ (cinterop-f2d @(Array.unsafe-nth ds (+ off bit))) gv))]
+                                  (do
+                                    (Array.aset! ds (+ off bit) nv)
+                                    (Array.aset! dd (+ off bit) nv))))))))))))))
+          (PdeGrid.copy-live-src-to-dst! dst-g false)))))
+
+  ;; Zero-Checkpoint IFT Adjoint of `solve-helmholtz-mg!` / `solve-helmholtz-pcg!`:
+  ;;   Propagates `adj[phi_ch]` backward into `adj[rhs_ch]`, Dirichlet pin potentials in `adj[phi_ch]`,
+  ;;   field-dependent `adj[temp_ch]` (when `lut-mode == 1`), `grad-coeff-out` (`len >= 1`), `grad-sdf-out`, and `grad-mat-lut-out`!
+  (defn solve-helmholtz-adjoint-topo! [primal-g adj-g phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale grad-coeff-out grad-sdf-out grad-mat-lut-out]
+    (let [p-blas (PdeGrid.blas primal-g)
+          a-blas (PdeGrid.blas adj-g)
+          _      (PdeGrid.prepare-adjoint-bricks! primal-g adj-g)
+          act    (PyramidBlas64.compact-active-bricks p-blas)
+          n-act  (Array.length &act)]
+      (if (<= n-act 0)
+        0.0
+        (cpde-helmholtz-adjoint-c
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir p-blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-g))
+          (cinterop-u8-arr-ptr  (PdeGrid.mat-pool primal-g))
+          (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool primal-g))
+          (cinterop-f32-arr-ptr (PdeGrid.mat-lut primal-g))
+          (cinterop-f32-arr-ptr (PdeGrid.fold-pal primal-g))
+          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient primal-g))
+          @(PdeGrid.solid-ch-mask primal-g)
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers a-blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf adj-g))
+          @(PyramidBlas64.bdim p-blas)
+          @(PdeGrid.n-ch primal-g)
+          @(PdeGrid.wall-mode primal-g)
+          (cinterop-i32-arr-ptr &act)
+          n-act
+          phi-ch rhs-ch temp-ch lut-mode
+          helm-alpha coeff-scale @(PdeGrid.cell-h primal-g)
+          (cpde-opt-f64-ptr grad-coeff-out 1)
+          (cpde-opt-f64-ptr grad-sdf-out (* @(PdeGrid.pool-cap primal-g) 64))
+          (cpde-opt-f64-ptr grad-mat-lut-out 1024)))))
+
+  (defn solve-helmholtz-adjoint! [primal-g adj-g phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale]
+    (let [ec (the (Array Double) [])
+          es (the (Array Double) [])
+          el (the (Array Double) [])]
+      (solve-helmholtz-adjoint-topo! primal-g adj-g phi-ch rhs-ch temp-ch lut-mode helm-alpha coeff-scale &ec &es &el)))
+
+  (defn solve-poisson-adjoint-topo! [primal-g adj-g phi-ch rhs-ch temp-ch use-mat-sigma? grad-sdf-out grad-mat-lut-out]
+    (let [ec (the (Array Double) [])]
+      (solve-helmholtz-adjoint-topo!
+        primal-g adj-g phi-ch rhs-ch temp-ch (if use-mat-sigma? 1 0) 0.0 1.0 &ec grad-sdf-out grad-mat-lut-out)))
+
+  (defn solve-poisson-adjoint! [primal-g adj-g phi-ch rhs-ch temp-ch use-mat-sigma?]
+    (let [es (the (Array Double) [])
+          el (the (Array Double) [])]
+      (solve-poisson-adjoint-topo! primal-g adj-g phi-ch rhs-ch temp-ch use-mat-sigma? &es &el)))
+
+  ;; Zero-Checkpoint IFT Adjoint of `diffuse-implicit-pcg!` / `diffuse-implicit-mg!` (`primal-post-g` holds `u_new`)!
+  (defn diffuse-implicit-adjoint-topo! [primal-post-g adj-g u-ch rhs-ch kappa dt lut-mode grad-kappa-out grad-sdf-out grad-mat-lut-out]
+    (let [p-blas (PdeGrid.blas primal-post-g)
+          a-blas (PdeGrid.blas adj-g)
+          _      (PdeGrid.prepare-adjoint-bricks! primal-post-g adj-g)
+          act    (PyramidBlas64.compact-active-bricks p-blas)
+          n-act  (Array.length &act)]
+      (if (<= n-act 0)
+        0.0
+        (cpde-diffuse-implicit-adjoint-c
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir p-blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-post-g))
+          (cinterop-u8-arr-ptr  (PdeGrid.mat-pool primal-post-g))
+          (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool primal-post-g))
+          (cinterop-f32-arr-ptr (PdeGrid.mat-lut primal-post-g))
+          (cinterop-f32-arr-ptr (PdeGrid.fold-pal primal-post-g))
+          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient primal-post-g))
+          @(PdeGrid.solid-ch-mask primal-post-g)
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers a-blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf adj-g))
+          @(PyramidBlas64.bdim p-blas)
+          @(PdeGrid.n-ch primal-post-g)
+          @(PdeGrid.wall-mode primal-post-g)
+          (cinterop-i32-arr-ptr &act)
+          n-act
+          u-ch rhs-ch kappa dt lut-mode @(PdeGrid.cell-h primal-post-g)
+          (cpde-opt-f64-ptr grad-kappa-out 1)
+          (cpde-opt-f64-ptr grad-sdf-out (* @(PdeGrid.pool-cap primal-post-g) 64))
+          (cpde-opt-f64-ptr grad-mat-lut-out 1024)))))
+
+  (defn diffuse-implicit-adjoint! [primal-post-g adj-g u-ch rhs-ch kappa dt lut-mode]
+    (let [ek (the (Array Double) [])
+          es (the (Array Double) [])
+          el (the (Array Double) [])]
+      (diffuse-implicit-adjoint-topo! primal-post-g adj-g u-ch rhs-ch kappa dt lut-mode &ek &es &el)))
+
+  ;; Single-Pass 3-Part Cut-Cell Discrete Transpose of `project-incompressible-pass-pcg!`:
+  (defn project-incompressible-pass-adjoint-topo! [primal-pre-g primal-post-g adj-g vx-ch vy-ch vz-ch p-ch div-ch dt grad-sdf-out]
+    (let [p-blas (PdeGrid.blas primal-post-g)
+          a-blas (PdeGrid.blas adj-g)
+          _      (PdeGrid.prepare-adjoint-bricks! primal-post-g adj-g)
+          act    (PyramidBlas64.compact-active-bricks p-blas)
+          n-act  (Array.length &act)]
+      (if (<= n-act 0)
+        0.0
+        (cpde-project-incompressible-adjoint-c
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir p-blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-pre-g))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-post-g))
+          (cinterop-u8-arr-ptr  (PdeGrid.mat-pool primal-post-g))
+          (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool primal-post-g))
+          (cinterop-f32-arr-ptr (PdeGrid.mat-lut primal-post-g))
+          (cinterop-f32-arr-ptr (PdeGrid.fold-pal primal-post-g))
+          (cinterop-f32-arr-ptr (PdeGrid.solid-ambient primal-post-g))
+          (cinterop-f32-arr-ptr (PdeGrid.wall-kin primal-post-g))
+          @(PdeGrid.wall-kin-count primal-post-g)
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers a-blas))
+          (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+          (cinterop-f32-arr-ptr (PdeGrid.dst-buf adj-g))
+          @(PyramidBlas64.bdim p-blas)
+          @(PdeGrid.n-ch primal-post-g)
+          @(PdeGrid.wall-mode primal-post-g)
+          (cinterop-i32-arr-ptr &act)
+          n-act
+          vx-ch vy-ch vz-ch p-ch div-ch
+          @(PdeGrid.cell-h primal-post-g) dt
+          (cpde-opt-f64-ptr grad-sdf-out (* @(PdeGrid.pool-cap primal-post-g) 64))))))
+
+  ;; Exact 2-Pass Cut-Cell Discrete Transpose of Chorin-Temam `project-incompressible-pcg!` / `project-incompressible-mg!`:
+  ;;   - `project-incompressible-adjoint!` needs ZERO pre-projection checkpoint (`0` extra memory)!
+  ;;   - `project-incompressible-adjoint-topo!` additionally reconstructs the intermediate pass from `primal-pre-g` for exact 2-pass `grad-sdf-out`!
+  (defn project-incompressible-adjoint! [primal-post-g adj-g vx-ch vy-ch vz-ch p-ch div-ch dt]
+    (let [p-blas (PdeGrid.blas primal-post-g)
+          a-blas (PdeGrid.blas adj-g)
+          _      (PdeGrid.prepare-adjoint-bricks! primal-post-g adj-g)
+          act    (PyramidBlas64.compact-active-bricks p-blas)
+          n-act  (Array.length &act)
+          es     (the (Array Double) [])]
+      (if (<= n-act 0)
+        0.0
+        (let [res 0.0]
+          (do
+            (for [ps 0 2]
+              (set! res
+                (cpde-project-incompressible-adjoint-c
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir p-blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+                  (cpde-opt-grid-src-ptr (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-post-g)) false)
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-post-g))
+                  (cinterop-u8-arr-ptr  (PdeGrid.mat-pool primal-post-g))
+                  (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool primal-post-g))
+                  (cinterop-f32-arr-ptr (PdeGrid.mat-lut primal-post-g))
+                  (cinterop-f32-arr-ptr (PdeGrid.fold-pal primal-post-g))
+                  (cinterop-f32-arr-ptr (PdeGrid.solid-ambient primal-post-g))
+                  (cinterop-f32-arr-ptr (PdeGrid.wall-kin primal-post-g))
+                  @(PdeGrid.wall-kin-count primal-post-g)
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers a-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+                  (cinterop-f32-arr-ptr (PdeGrid.dst-buf adj-g))
+                  @(PyramidBlas64.bdim p-blas)
+                  @(PdeGrid.n-ch primal-post-g)
+                  @(PdeGrid.wall-mode primal-post-g)
+                  (cinterop-i32-arr-ptr &act)
+                  n-act
+                  vx-ch vy-ch vz-ch p-ch div-ch
+                  @(PdeGrid.cell-h primal-post-g) dt
+                  (cpde-opt-f64-ptr &es 1))))
+            res)))))
+
+  (defn project-incompressible-adjoint-topo! [primal-pre-g primal-post-g adj-g vx-ch vy-ch vz-ch p-ch div-ch dt grad-sdf-out]
+    (let [sdf-req (* @(PdeGrid.pool-cap primal-post-g) 64)]
+      (if (< (Array.length grad-sdf-out) sdf-req)
+        (project-incompressible-adjoint! primal-post-g adj-g vx-ch vy-ch vz-ch p-ch div-ch dt)
+        (let [mid-g @primal-pre-g]
+          (do
+            (ignore (PdeGrid.project-incompressible-pass-pcg! &mid-g vx-ch vy-ch vz-ch p-ch div-ch dt 40 0.00000001))
+            (ignore (project-incompressible-pass-adjoint-topo! &mid-g primal-post-g adj-g vx-ch vy-ch vz-ch p-ch div-ch dt grad-sdf-out))
+            (project-incompressible-pass-adjoint-topo! primal-pre-g &mid-g adj-g vx-ch vy-ch vz-ch p-ch div-ch dt grad-sdf-out))))))
+)
+
+;; =============================================================================
+;; 2. `PdeObjective`: Differentiable Continuum & Cut-Cell Force Objectives
+;;    Each call returns `J` (`Double`) and accumulates `dJ / du` into `adj-g`!
+;; =============================================================================
+
+(defmodule PdeObjective
+  ;; Region L2 Tracking Objective:
+  ;;   `vol-weight`: `1` = `cell_h^3 * beta_cut(sdf)`, `0` = `cell_h^3`, `-1` = raw discrete `1.0`!
+  (defn l2-box-topo! [primal-g adj-g ch x0 x1 y0 y1 z0 z1 target-val weight vol-weight grad-sdf-out]
+    (let [p-blas (PdeGrid.blas primal-g)
+          a-blas (PdeGrid.blas adj-g)]
+      (do
+        (ignore (PdeGrid.prepare-adjoint-bricks! primal-g adj-g))
+        (let [j (cpde-obj-l2-box-c
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir p-blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-g))
+                  (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool primal-g))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+                  @(PdeGrid.solid-ch-mask primal-g)
+                  @(PyramidBlas64.bdim p-blas)
+                  @(PdeGrid.n-ch primal-g)
+                  ch x0 x1 y0 y1 z0 z1
+                  target-val weight @(PdeGrid.cell-h primal-g) vol-weight
+                  (cpde-opt-f64-ptr grad-sdf-out (* @(PdeGrid.pool-cap primal-g) 64)))]
+          (do
+            (PdeGrid.copy-live-src-to-dst! adj-g false)
+            j)))))
+
+  (defn l2-box! [primal-g adj-g ch x0 x1 y0 y1 z0 z1 target-val weight]
+    (let [es (the (Array Double) [])]
+      (l2-box-topo! primal-g adj-g ch x0 x1 y0 y1 z0 z1 target-val weight 1 &es)))
+
+  (defn l2-box-raw! [primal-g adj-g ch x0 x1 y0 y1 z0 z1 target-val weight]
+    (let [es (the (Array Double) [])]
+      (l2-box-topo! primal-g adj-g ch x0 x1 y0 y1 z0 z1 target-val weight -1 &es)))
+
+  ;; Full-Grid Reference Field L2 Tracking Objective `0.5 * weight * sum (u - u_ref)^2 * dV`!
+  (defn l2-grid-topo! [primal-g ref-g adj-g ch weight vol-weight grad-sdf-out]
+    (let [p-blas (PdeGrid.blas primal-g)
+          r-blas (PdeGrid.blas ref-g)
+          a-blas (PdeGrid.blas adj-g)
+          p-dir  (PyramidBlas64.dir p-blas)]
+      (do
+        (ignore (PdeGrid.prepare-adjoint-bricks! primal-g adj-g))
+        (let [j (cpde-obj-l2-grid-c
+                  (cinterop-u32-arr-ptr p-dir)
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-g))
+                  (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool primal-g))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir r-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf ref-g))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+                  @(PdeGrid.solid-ch-mask primal-g)
+                  (Array.length p-dir)
+                  @(PdeGrid.n-ch primal-g)
+                  ch weight @(PdeGrid.cell-h primal-g) vol-weight
+                  (cpde-opt-f64-ptr grad-sdf-out (* @(PdeGrid.pool-cap primal-g) 64)))]
+          (do
+            (PdeGrid.copy-live-src-to-dst! adj-g false)
+            j)))))
+
+  (defn l2-grid! [primal-g ref-g adj-g ch weight]
+    (let [es (the (Array Double) [])]
+      (l2-grid-topo! primal-g ref-g adj-g ch weight 1 &es)))
+
+  ;; Linear Box Integral / Flux Objective `weight * sum_{v in box} u[ch, v] * dV`!
+  (defn linear-box-topo! [primal-g adj-g ch x0 x1 y0 y1 z0 z1 weight vol-weight grad-sdf-out]
+    (let [p-blas (PdeGrid.blas primal-g)
+          a-blas (PdeGrid.blas adj-g)]
+      (do
+        (ignore (PdeGrid.prepare-adjoint-bricks! primal-g adj-g))
+        (let [j (cpde-obj-linear-box-c
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir p-blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-g))
+                  (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool primal-g))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+                  @(PdeGrid.solid-ch-mask primal-g)
+                  @(PyramidBlas64.bdim p-blas)
+                  @(PdeGrid.n-ch primal-g)
+                  ch x0 x1 y0 y1 z0 z1
+                  weight @(PdeGrid.cell-h primal-g) vol-weight
+                  (cpde-opt-f64-ptr grad-sdf-out (* @(PdeGrid.pool-cap primal-g) 64)))]
+          (do
+            (PdeGrid.copy-live-src-to-dst! adj-g false)
+            j)))))
+
+  (defn linear-box! [primal-g adj-g ch x0 x1 y0 y1 z0 z1 weight]
+    (let [es (the (Array Double) [])]
+      (linear-box-topo! primal-g adj-g ch x0 x1 y0 y1 z0 z1 weight 1 &es)))
+
+  ;; Smooth Kreisselmeier-Steinhauser (`KS` / Log-Sum-Exp) Peak Objective (`sharpness > 0` => smooth max, `< 0` => smooth min)!
+  (defn softmax-box! [primal-g adj-g ch x0 x1 y0 y1 z0 z1 sharpness weight]
+    (let [p-blas (PdeGrid.blas primal-g)
+          a-blas (PdeGrid.blas adj-g)]
+      (do
+        (ignore (PdeGrid.prepare-adjoint-bricks! primal-g adj-g))
+        (let [j (cpde-obj-softmax-box-c
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir p-blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-g))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+                  @(PdeGrid.solid-ch-mask primal-g)
+                  @(PyramidBlas64.bdim p-blas)
+                  @(PdeGrid.n-ch primal-g)
+                  ch x0 x1 y0 y1 z0 z1
+                  sharpness weight)]
+          (do
+            (PdeGrid.copy-live-src-to-dst! adj-g false)
+            j)))))
+
+  ;; Differentiable Cut-Cell Rigid-Body Wall Pressure Force Functional (`axis in {0, 1, 2}`):
+  ;;   - When `temp-ch < 0` or `r-gas <= 0.0`, `p-or-rho-ch` is direct gauge pressure `p`.
+  ;;   - When `temp-ch >= 0` and `r-gas > 0.0`, `p = rho * r_gas * T` (`dJ/drho` and `dJ/dT` both seeded!).
+  ;;   - Also accumulates direct nozzle/airfoil shape force sensitivity `dJ / d(d_vox)` into `grad-sdf-out`!
+  (defn wall-force-axis-topo! [primal-g adj-g p-or-rho-ch temp-ch r-gas x0 x1 y0 y1 z0 z1 axis weight grad-sdf-out]
+    (let [p-blas (PdeGrid.blas primal-g)
+          a-blas (PdeGrid.blas adj-g)]
+      (do
+        (ignore (PdeGrid.prepare-adjoint-bricks! primal-g adj-g))
+        (let [j (cpde-obj-wall-force-axis-c
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir p-blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers p-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf primal-g))
+                  (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool primal-g))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir a-blas))
+                  (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+                  @(PyramidBlas64.bdim p-blas)
+                  @(PdeGrid.n-ch primal-g)
+                  @(PdeGrid.wall-mode primal-g)
+                  p-or-rho-ch temp-ch r-gas @(PdeGrid.cell-h primal-g)
+                  x0 x1 y0 y1 z0 z1
+                  axis weight
+                  (cpde-opt-f64-ptr grad-sdf-out (* @(PdeGrid.pool-cap primal-g) 64)))]
+          (do
+            (PdeGrid.copy-live-src-to-dst! adj-g false)
+            j)))))
+
+  (defn wall-force-axis! [primal-g adj-g p-or-rho-ch temp-ch r-gas x0 x1 y0 y1 z0 z1 axis weight]
+    (let [es (the (Array Double) [])]
+      (wall-force-axis-topo! primal-g adj-g p-or-rho-ch temp-ch r-gas x0 x1 y0 y1 z0 z1 axis weight &es)))
+)
+
+;; =============================================================================
+;; 3. `PdeSnapshot` & `PdeTape`: Sparse Unfolded-Brick & Keyframe Checkpointing
+;;    (`0` bytes in vacuum, in-place `RingPool` `pid`-preserving restore,
+;;     `stride >= 1` Revolve keyframe replay, & MPPI control schedule helpers!)
+;; =============================================================================
+
+(deftype PdeSnapshot [
+  step-idx  Int
+  step-gen  Int
+  fold-used Int
+  fold-pal  (Array Float)
+  fold-bis  (Array Int)
+  fold-sls  (Array Uint32)
+  unf-bis   (Array Int)
+  unf-wms   (Array Int)
+  unf-hdr8  (Array Uint32)
+  unf-mat64 (Array Byte)
+  unf-sdf64 (Array Byte)
+  unf-u     (Array Float)
+])
+
+(defmodule PdeSnapshot
+  (defn capture [step-idx g]
+    (let [blas   (PdeGrid.blas g)
+          dir    (PyramidBlas64.dir blas)
+          hdr    (PyramidBlas64.headers blas)
+          nb     (Array.length dir)
+          nch    @(PdeGrid.n-ch g)
+          fused  @(PdeGrid.fold-used g)
+          npal   (* fused nch)
+          fpal   (Array.replicate npal &0.0f)
+          fbis   (the (Array Int) [])
+          fsls   (the (Array Uint32) [])
+          uz     (Uint32.from-long 0l)
+          bz     (Byte.from-int 0)
+          nunf   (cpde-tape-count-unfolded-c (cinterop-u32-arr-ptr dir) nb)
+          ubis   (Array.replicate nunf &0)
+          uwms   (Array.replicate nunf &0)
+          uhdr8  (Array.replicate (* nunf 8) &uz)
+          umat64 (Array.replicate (* nunf 64) &bz)
+          usdf64 (Array.replicate (* nunf 64) &bz)
+          uu     (Array.replicate (* (* nunf nch) 64) &0.0f)]
+      (do
+        (for [i 0 npal]
+          (Array.aset! &fpal i @(Array.unsafe-nth (PdeGrid.fold-pal g) i)))
+        (for [bi 0 nb]
+          (let [sl @(Array.unsafe-nth dir bi)]
+            (when (and (not (Uint32.= sl uz)) (cblas-fold? sl))
+              (do
+                (Array.push-back! &fbis bi)
+                (Array.push-back! &fsls sl)))))
+        (when (> nunf 0)
+          (do
+            (cpde-tape-pack-unfolded-c
+              (cinterop-u32-arr-ptr dir)
+              (cinterop-u32-arr-ptr hdr)
+              (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
+              (cinterop-u8-arr-ptr  (PdeGrid.mat-pool g))
+              (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool g))
+              nb nch
+              (cinterop-i32-arr-ptr &ubis)
+              (cinterop-u32-arr-ptr &uhdr8)
+              (cinterop-u8-arr-ptr  &umat64)
+              (cinterop-u8-arr-ptr  &usdf64)
+              (cinterop-f32-arr-ptr &uu))
+            (for [k 0 nunf]
+              (let [bi @(Array.unsafe-nth &ubis k)]
+                (Array.aset! &uwms k @(Array.unsafe-nth (PdeGrid.woken-mark g) bi))))))
+        (PdeSnapshot.init step-idx @(PdeGrid.step-gen g) fused fpal fbis fsls ubis uwms uhdr8 umat64 usdf64 uu))))
+
+  ;; Restore `snap` into `g` in-place, preserving `RingPool` `pid`s of all persistent unfolded bricks!
+  (defn restore! [snap g]
+    (let [blas   (PdeGrid.blas g)
+          dir    (PyramidBlas64.dir blas)
+          hdr    (PyramidBlas64.headers blas)
+          bd     @(PyramidBlas64.bdim blas)
+          bd2    (* bd bd)
+          nb     (Array.length dir)
+          nch    @(PdeGrid.n-ch g)
+          uz     (Uint32.from-long 0l)
+          fbis   (PdeSnapshot.fold-bis snap)
+          fsls   (PdeSnapshot.fold-sls snap)
+          ubis   (PdeSnapshot.unf-bis snap)
+          uwms   (PdeSnapshot.unf-wms snap)
+          nfold  (Array.length fbis)
+          nunf   (Array.length ubis)
+          kmode  (Array.replicate nb &0)]
+      (do
+        (for [k 0 nfold]
+          (Array.aset! &kmode @(Array.unsafe-nth fbis k) 1))
+        (for [k 0 nunf]
+          (Array.aset! &kmode @(Array.unsafe-nth ubis k) 2))
+        (for [bi 0 nb]
+          (let [sl @(Array.unsafe-nth dir bi)
+                km @(Array.unsafe-nth &kmode bi)
+                bz (/ bi bd2)
+                rm (- bi (* bz bd2))
+                by (/ rm bd)
+                bx (- rm (* by bd))]
+            (do
+              (Array.aset! (PdeGrid.woken-mark g) bi 0)
+              (when (not (Uint32.= sl uz))
+                (if (cblas-fold? sl)
+                  (when (= km 0)
+                    (let [pid (PyramidBlas64.ensure-unfolded-brick! blas (PdeGrid.pool g) bx by bz false)]
+                      (when (> pid 0)
+                        (let [hb (* pid 8)]
+                          (do
+                            (PdeGrid.zero-slot! g pid)
+                            (Array.aset! hdr (+ hb 0) uz)
+                            (Array.aset! hdr (+ hb 1) uz)
+                            (Array.aset! hdr (+ hb 2) uz)
+                            (Array.aset! hdr (+ hb 3) uz)
+                            (Array.aset! hdr (+ hb 4) uz)
+                            (Array.aset! hdr (+ hb 5) uz)
+                            (ignore (PyramidBlas64.try-fold-or-free-brick! blas (PdeGrid.pool g) bx by bz)))))))
+                  (when (< km 2)
+                    (let [pid (cblas-payload-int sl)
+                          hb  (* pid 8)]
+                      (do
+                        (PdeGrid.zero-slot! g pid)
+                        (Array.aset! hdr (+ hb 0) uz)
+                        (Array.aset! hdr (+ hb 1) uz)
+                        (Array.aset! hdr (+ hb 2) uz)
+                        (Array.aset! hdr (+ hb 3) uz)
+                        (Array.aset! hdr (+ hb 4) uz)
+                        (Array.aset! hdr (+ hb 5) uz)
+                        (ignore (PyramidBlas64.try-fold-or-free-brick! blas (PdeGrid.pool g) bx by bz))))))))))
+        (PdeGrid.set-step-gen!  g @(PdeSnapshot.step-gen snap))
+        (PdeGrid.set-fold-used! g @(PdeSnapshot.fold-used snap))
+        (let [spal (PdeSnapshot.fold-pal snap)
+              gpal (PdeGrid.fold-pal g)
+              npal (min (Array.length spal) (Array.length gpal))]
+          (do
+            (for [i 0 (Array.length gpal)] (Array.aset! gpal i 0.0f))
+            (for [i 0 npal] (Array.aset! gpal i @(Array.unsafe-nth spal i)))))
+        (for [k 0 nfold]
+          (let [bi  @(Array.unsafe-nth fbis k)
+                sl  @(Array.unsafe-nth fsls k)
+                bz  (/ bi bd2)
+                rm  (- bi (* bz bd2))
+                by  (/ rm bd)
+                bx  (- rm (* by bd))]
+            (PyramidBlas64.set-folded-brick! blas (PdeGrid.pool g) bx by bz (cblas-payload30 sl))))
+        (for [k 0 nunf]
+          (let [bi  @(Array.unsafe-nth ubis k)
+                bz  (/ bi bd2)
+                rm  (- bi (* bz bd2))
+                by  (/ rm bd)
+                bx  (- rm (* by bd))
+                pid (PyramidBlas64.ensure-unfolded-brick! blas (PdeGrid.pool g) bx by bz false)]
+            (when (> pid 0)
+              (do
+                (Array.aset! (PdeGrid.woken-mark g) bi @(Array.unsafe-nth uwms k))
+                (cpde-tape-unpack-slot-c
+                  (cinterop-u32-arr-ptr hdr)
+                  (cinterop-u8-arr-ptr  (PdeGrid.mat-pool g))
+                  (cinterop-u8-arr-ptr  (PdeGrid.sdf-pool g))
+                  (cinterop-f32-arr-ptr (PdeGrid.buf-a g))
+                  (cinterop-f32-arr-ptr (PdeGrid.buf-b g))
+                  (cinterop-u32-arr-ptr (PdeSnapshot.unf-hdr8 snap))
+                  (cinterop-u8-arr-ptr  (PdeSnapshot.unf-mat64 snap))
+                  (cinterop-u8-arr-ptr  (PdeSnapshot.unf-sdf64 snap))
+                  (cinterop-f32-arr-ptr (PdeSnapshot.unf-u snap))
+                  pid k nch)
+                (PdeGrid.sync-slot-f16-both! g pid)
+                (PdeGrid.queue-unfolded-slot! g pid))))))))
+
+  ;; Exact payload bytes stored in this sparse snapshot!
+  (defn payload-bytes [snap]
+    (+ (* (Array.length (PdeSnapshot.fold-bis snap)) 8)
+       (+ (* (Array.length (PdeSnapshot.unf-bis snap)) 40)
+          (+ (Array.length (PdeSnapshot.unf-mat64 snap))
+             (+ (Array.length (PdeSnapshot.unf-sdf64 snap))
+                (* (Array.length (PdeSnapshot.unf-u snap)) 4))))))
+)
+
+(deftype PdeTape [
+  stride      Int
+  total-steps Int
+  keyframes   (Array PdeSnapshot)
+  segment     (Array PdeSnapshot)
+  seg-base    Int
+])
+
+(defmodule PdeTape
+  (defn new [stride]
+    (PdeTape.init
+      (if (> stride 1) stride 1)
+      0
+      (the (Array PdeSnapshot) [])
+      (the (Array PdeSnapshot) [])
+      -1))
+
+  (defn clear! [tape]
+    (do
+      (PdeTape.set-total-steps! tape 0)
+      (PdeTape.set-seg-base!    tape -1)
+      (while (> (Array.length (PdeTape.keyframes tape)) 0)
+        (ignore (Array.pop-back! (PdeTape.keyframes tape))))
+      (while (> (Array.length (PdeTape.segment tape)) 0)
+        (ignore (Array.pop-back! (PdeTape.segment tape))))))
+
+  ;; Record primal state `g` BEFORE forward step `step-idx` (`0 .. N-1`)!
+  ;; When `stride > 1`, non-keyframe steps take `O(1)` time and `0` bytes!
+  (defn record! [tape step-idx g]
+    (let [st @(PdeTape.stride tape)]
+      (do
+        (when (>= step-idx @(PdeTape.total-steps tape))
+          (PdeTape.set-total-steps! tape (+ step-idx 1)))
+        (when (= (Int.mod step-idx st) 0)
+          (Array.push-back! (PdeTape.keyframes tape) (PdeSnapshot.capture step-idx g))))))
+
+  (defn keyframe-count [tape]
+    (Array.length (PdeTape.keyframes tape)))
+
+  (defn payload-bytes [tape]
+    (let [kfs (PdeTape.keyframes tape)
+          seg (PdeTape.segment tape)
+          acc 0]
+      (do
+        (for [i 0 (Array.length kfs)]
+          (set! acc (+ acc (PdeSnapshot.payload-bytes (Array.unsafe-nth kfs i)))))
+        (for [i 0 (Array.length seg)]
+          (set! acc (+ acc (PdeSnapshot.payload-bytes (Array.unsafe-nth seg i)))))
+        acc)))
+
+  ;; True if `step-idx` is already directly available in `keyframes` or the active `segment` cache!
+  (defn has-cached-step? [tape step-idx]
+    (let [st   @(PdeTape.stride tape)
+          base (* (/ step-idx st) st)]
+      (or (= st 1)
+          (or (= step-idx base)
+              (and (= @(PdeTape.seg-base tape) base)
+                   (< (- step-idx (+ base 1)) (Array.length (PdeTape.segment tape))))))))
+
+  ;; Begin a Revolve keyframe segment replay for `step-idx`: clears `segment`, restores the nearest keyframe
+  ;; `base = (step-idx / stride) * stride` into `g`, and returns `base`!
+  (defn begin-segment-replay! [tape step-idx g]
+    (let [st   @(PdeTape.stride tape)
+          kidx (/ step-idx st)
+          base (* kidx st)]
+      (do
+        (while (> (Array.length (PdeTape.segment tape)) 0)
+          (ignore (Array.pop-back! (PdeTape.segment tape))))
+        (PdeTape.set-seg-base! tape base)
+        (when (and (>= kidx 0) (< kidx (Array.length (PdeTape.keyframes tape))))
+          (PdeSnapshot.restore! (Array.unsafe-nth (PdeTape.keyframes tape) kidx) g))
+        base)))
+
+  ;; Cache an intra-segment replayed state `s` (`base + 1 .. base + stride - 1`) into `segment`!
+  (defn cache-segment-step! [tape step-idx g]
+    (Array.push-back! (PdeTape.segment tape) (PdeSnapshot.capture step-idx g)))
+
+  ;; Restore `step-idx` into `g` from `keyframes` (when `stride == 1` or `step-idx % stride == 0`) or `segment`!
+  (defn restore-cached! [tape step-idx g]
+    (let [st   @(PdeTape.stride tape)
+          kidx (/ step-idx st)
+          base (* kidx st)]
+      (if (or (= st 1) (= step-idx base))
+        (when (and (>= kidx 0) (< kidx (Array.length (PdeTape.keyframes tape))))
+          (PdeSnapshot.restore! (Array.unsafe-nth (PdeTape.keyframes tape) kidx) g))
+        (let [sidx (- step-idx (+ base 1))
+              seg  (PdeTape.segment tape)]
+          (when (and (= @(PdeTape.seg-base tape) base)
+                     (and (>= sidx 0) (< sidx (Array.length seg))))
+            (PdeSnapshot.restore! (Array.unsafe-nth seg sidx) g))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Adjoint-MPPI Time-Varying Control Parameter Schedule Helpers (`N * n_params`)
+  ;; ---------------------------------------------------------------------------
+
+  (defn new-schedule [n-steps n-params]
+    (Array.replicate (* (max 0 n-steps) (max 0 n-params)) &0.0))
+
+  (defn set-step-param! [sched n-params step-idx param-idx val]
+    (let [idx (+ (* step-idx n-params) param-idx)]
+      (when (and (>= idx 0) (< idx (Array.length sched)))
+        (Array.aset! sched idx val))))
+
+  (defn get-step-param [sched n-params step-idx param-idx]
+    (let [idx (+ (* step-idx n-params) param-idx)]
+      (if (and (>= idx 0) (< idx (Array.length sched)))
+        @(Array.unsafe-nth sched idx)
+        0.0)))
+
+  (defn get-step-params [sched n-params step-idx]
+    (PdeGrid.slice-params sched (* step-idx n-params) n-params))
+
+  (defn accum-step-grad! [grad-sched n-params step-idx step-grad]
+    (let [base (* step-idx n-params)
+          cnt  (min n-params (Array.length step-grad))]
+      (for [p 0 cnt]
+        (let [idx (+ base p)]
+          (when (and (>= idx 0) (< idx (Array.length grad-sched)))
+            (Array.aset! grad-sched idx
+              (+ @(Array.unsafe-nth grad-sched idx) @(Array.unsafe-nth step-grad p))))))))
+)
+
+;; Zero-closure Revolve keyframe restore macro:
+;;   `(pde-tape-restore! &tape t &g s (MySolver.step-cpu! &g &(PdeTape.get-step-params &sched npar s) dt 1))`
+;;   - When `stride == 1`, restores `t` directly in `O(1)` (`0` replay steps).
+;;   - When `stride > 1`, replays the `[base .. base + stride - 1)` segment at most ONCE per segment!
+(defmacro pde-tape-restore! [tape-expr step-expr g-expr replay-var replay-step-form]
+  (list 'let (array '_cpde_tp tape-expr
+                    '_cpde_t  step-expr
+                    '_cpde_g  g-expr)
+    (list 'do
+      (list 'when '(not (PdeTape.has-cached-step? _cpde_tp _cpde_t))
+        (list 'let (array '_cpde_base '(PdeTape.begin-segment-replay! _cpde_tp _cpde_t _cpde_g)
+                          '_cpde_end  '(min @(PdeTape.total-steps _cpde_tp) (+ _cpde_base @(PdeTape.stride _cpde_tp))))
+          (list 'for (array replay-var '_cpde_base '(- _cpde_end 1))
+            (list 'do
+              replay-step-form
+              (list 'PdeTape.cache-segment-step! '_cpde_tp (list '+ replay-var 1) '_cpde_g)))))
+      '(PdeTape.restore-cached! _cpde_tp _cpde_t _cpde_g))))

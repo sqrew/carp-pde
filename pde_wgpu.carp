@@ -4959,3 +4959,311 @@
                 (+ (- tot-c @(Array.unsafe-nth &core-c ch))
                    (- tot-f @(Array.unsafe-nth &col-f  ch))))))))))
 )
+
+;; =============================================================================
+;; Persistent VRAM-Resident Discrete Adjoint Compute Engine (`PdeGpuAdjoint`)
+;;   - Executes auto-generated `(SolverName.adjoint-wgsl)` shaders (`:f32` & `:f16`,
+;;     `:euler`, `SSP-RK2`, and 3-stage Shu-Osher `SSP-RK3`) on WebGPU!
+;;   - Zero global atomics, `< 16 KB` workgroup shared memory, `<= 6` storage buffers!
+;;   - Simultaneously computes co-state `lambda_{t+1} -> lambda_t`, reduced control
+;;     parameter sensitivities `dJ / dp`, and sub-voxel cut-cell `dJ / d(d_vox)`!
+;; =============================================================================
+
+(deftemplate cpde-wgpu-pack-lam-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) Int Int Int] ())
+  "void $NAME(uint32_t* pdir, uint32_t* adir, float* asrc, float* hlam, int nb, int pcap, int nch)"
+  "$DECL {
+    size_t st = (size_t)nch * 64u;
+    memset(hlam, 0, (size_t)pcap * st * sizeof(float));
+    for (int bi = 0; bi < nb; bi++) {
+      uint32_t psl = pdir[bi], asl = adir[bi];
+      if (psl == 0u || (psl & CPDE_FOLD_BIT) != 0u || asl == 0u || (asl & CPDE_FOLD_BIT) != 0u) continue;
+      uint32_t ppid = psl & CPDE_PAYLOAD30, apid = asl & CPDE_PAYLOAD30;
+      memcpy(&hlam[(size_t)ppid * st], &asrc[(size_t)apid * st], st * sizeof(float));
+    }
+  }")
+
+(deftemplate cpde-wgpu-unpack-lam-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Float) (Ptr Float) (Ptr Float) Int Int] ())
+  "void $NAME(uint32_t* pdir, uint32_t* adir, float* hlam, float* aba, float* abb, int nb, int nch)"
+  "$DECL {
+    size_t st = (size_t)nch * 64u;
+    for (int bi = 0; bi < nb; bi++) {
+      uint32_t psl = pdir[bi], asl = adir[bi];
+      if (psl == 0u || (psl & CPDE_FOLD_BIT) != 0u || asl == 0u || (asl & CPDE_FOLD_BIT) != 0u) continue;
+      uint32_t ppid = psl & CPDE_PAYLOAD30, apid = asl & CPDE_PAYLOAD30;
+      memcpy(&aba[(size_t)apid * st], &hlam[(size_t)ppid * st], st * sizeof(float));
+      memcpy(&abb[(size_t)apid * st], &hlam[(size_t)ppid * st], st * sizeof(float));
+    }
+  }")
+
+(deftype PdeGpuAdjoint [
+  adj-pipe    WGPUComputePipeline
+  axpby-pipe  WGPUComputePipeline
+  b-lam-a     WGPUBuffer
+  b-lam-b     WGPUBuffer
+  b-lam-c     WGPUBuffer
+  b-adj-aux   WGPUBuffer
+  b-ax-cfg    WGPUBuffer
+  n-ch        Int
+  n-par       Int
+  np-safe     Int
+  rk-stages   Int
+  solid-mask  Int
+  lam-words   Int
+  aux-words   Int
+  host-lam    (Array Float)
+  host-aux    (Array Float)
+])
+
+(defmodule PdeGpuAdjoint
+  (defn- adj-wbytes [n-words]
+    (Uint64.from-long (Long.from-int (* n-words 4))))
+
+  (defn- lam-axpby-wgsl []
+    (String.concat &[
+      @"@group(0) @binding(0) var<storage, read>       ax_cfg: array<f32>;\n"
+      @"@group(0) @binding(1) var<storage, read>       ax_src: array<f32>;\n"
+      @"@group(0) @binding(2) var<storage, read_write> ax_dst: array<f32>;\n\n"
+      @"@compute @workgroup_size(64)\n"
+      @"fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+      @"    let n     = u32(max(0.0, ax_cfg[0]) + 0.5);\n"
+      @"    let alpha = ax_cfg[1];\n"
+      @"    let beta  = ax_cfg[2];\n"
+      @"    let step  = u32(max(64.0, ax_cfg[3]) + 0.5);\n"
+      @"    var i: u32 = gid.x;\n"
+      @"    while (i < n) {\n"
+      @"        let prev = select(0.0, beta * ax_dst[i], beta != 0.0);\n"
+      @"        ax_dst[i] = alpha * ax_src[i] + prev;\n"
+      @"        i = i + step;\n"
+      @"    }\n"
+      @"}\n"
+    ]))
+
+  ;; Compile `adj-wgsl-src` (`SolverName.adjoint-wgsl`) & allocate persistent VRAM co-state + gradient buffers!
+  (defn create [ctx adj-wgsl-src g param-count rk-stages solid-mask]
+    (let [nch     @(PdeGrid.n-ch g)
+          pcap    @(PdeGrid.pool-cap g)
+          np      (if (> param-count 0) param-count 0)
+          nps     (if (> np 0) np 1)
+          rks     (Int.clamp 1 3 rk-stages)
+          lwords  (* (* pcap nch) 64)
+          cwords  (if (= rks 3) lwords 4)
+          awords  (* pcap (+ nps 64))
+          ax-src  (lam-axpby-wgsl)]
+      (match (WGPU.create-pipeline ctx adj-wgsl-src "cs_main")
+        (Result.Error e) (Result.Error e)
+        (Result.Success p-adj)
+          (match (WGPU.create-pipeline ctx &ax-src "cs_main")
+            (Result.Error e) (do (WGPU.free-pipeline p-adj) (Result.Error e))
+            (Result.Success p-ax)
+              (match (WGPU.create-buffer ctx lwords)
+                (Result.Error e)
+                  (do (WGPU.free-pipeline p-ax) (WGPU.free-pipeline p-adj) (Result.Error e))
+                (Result.Success b-la)
+                  (match (WGPU.create-buffer ctx lwords)
+                    (Result.Error e)
+                      (do (WGPU.free-buffer b-la) (WGPU.free-pipeline p-ax) (WGPU.free-pipeline p-adj) (Result.Error e))
+                    (Result.Success b-lb)
+                      (match (WGPU.create-buffer ctx cwords)
+                        (Result.Error e)
+                          (do (WGPU.free-buffer b-lb) (WGPU.free-buffer b-la)
+                              (WGPU.free-pipeline p-ax) (WGPU.free-pipeline p-adj) (Result.Error e))
+                        (Result.Success b-lc)
+                          (match (WGPU.create-buffer ctx awords)
+                            (Result.Error e)
+                              (do (WGPU.free-buffer b-lc) (WGPU.free-buffer b-lb) (WGPU.free-buffer b-la)
+                                  (WGPU.free-pipeline p-ax) (WGPU.free-pipeline p-adj) (Result.Error e))
+                            (Result.Success b-aux)
+                              (match (WGPU.create-buffer ctx 4)
+                                (Result.Error e)
+                                  (do (WGPU.free-buffer b-aux) (WGPU.free-buffer b-lc) (WGPU.free-buffer b-lb)
+                                      (WGPU.free-buffer b-la) (WGPU.free-pipeline p-ax) (WGPU.free-pipeline p-adj) (Result.Error e))
+                                (Result.Success b-axc)
+                                  (Result.Success
+                                    (PdeGpuAdjoint.init
+                                      p-adj p-ax b-la b-lb b-lc b-aux b-axc
+                                      nch np nps rks solid-mask lwords awords
+                                      (Array.replicate lwords &0.0f)
+                                      (Array.replicate awords &0.0f))))))))))))
+
+  (defn destroy! [agpu]
+    (do
+      (WGPU.free-buffer   @(PdeGpuAdjoint.b-ax-cfg agpu))
+      (WGPU.free-buffer   @(PdeGpuAdjoint.b-adj-aux agpu))
+      (WGPU.free-buffer   @(PdeGpuAdjoint.b-lam-c agpu))
+      (WGPU.free-buffer   @(PdeGpuAdjoint.b-lam-b agpu))
+      (WGPU.free-buffer   @(PdeGpuAdjoint.b-lam-a agpu))
+      (WGPU.free-pipeline @(PdeGpuAdjoint.axpby-pipe agpu))
+      (WGPU.free-pipeline @(PdeGpuAdjoint.adj-pipe agpu))))
+
+  (defn- dispatch-stage! [ctx agpu sess b-src b-lin b-lout n-adj]
+    (let [p-adj @(PdeGpuAdjoint.adj-pipe agpu)
+          bufs  [@(PdeGpuSession.b-cfg sess)
+                 @(PdeGpuSession.b-nav sess)
+                 b-src b-lin b-lout
+                 @(PdeGpuAdjoint.b-adj-aux agpu)]]
+      (match (WGPU.create-bind-group ctx p-adj &bufs)
+        (Result.Error _) ()
+        (Result.Success bg)
+          (do
+            (WGPU.dispatch ctx p-adj bg n-adj)
+            (WGPU.free-bind-group bg)))))
+
+  (defn- dispatch-axpby! [ctx agpu b-src b-dst alpha beta]
+    (let [lw     @(PdeGpuAdjoint.lam-words agpu)
+          raw-wg (/ (+ lw 63) 64)
+          nwg    (if (> raw-wg 32768) 32768 (if (> raw-wg 1) raw-wg 1))
+          step-f (cinterop-d2f (Double.from-int (* nwg 64)))
+          cfg4   [(cinterop-d2f (Double.from-int lw))
+                  (cinterop-d2f alpha)
+                  (cinterop-d2f beta)
+                  step-f]
+          b-axc  @(PdeGpuAdjoint.b-ax-cfg agpu)
+          p-ax   @(PdeGpuAdjoint.axpby-pipe agpu)
+          bufs   [b-axc b-src b-dst]]
+      (do
+        (WGPU.write-floats ctx b-axc &cfg4)
+        (match (WGPU.create-bind-group ctx p-ax &bufs)
+          (Result.Error _) ()
+          (Result.Success bg)
+            (do
+              (WGPU.dispatch ctx p-ax bg nwg)
+              (WGPU.free-bind-group bg))))))
+
+  ;; Execute a full reverse-mode step (`:euler`, `:rk2`, or `:rk3`; `:f32` or `:storage :f16`) on WebGPU!
+  ;; Uploads `primal-g` + `adj-g`, dispatches all RK reverse stages in VRAM, and writes back `adj-g`,
+  ;; `grad-params-out` (`Double`), and optional `grad-sdf-out` (`Double`, `len >= pool_cap * 64`)!
+  (defn step-topo! [ctx sess agpu primal-g adj-g params-arr dt grad-params-out grad-sdf-out]
+    (let [np     @(PdeGpuAdjoint.n-par agpu)
+          nps    @(PdeGpuAdjoint.np-safe agpu)
+          rks    @(PdeGpuAdjoint.rk-stages agpu)
+          smask  @(PdeGpuAdjoint.solid-mask agpu)
+          pcap   @(PdeGrid.pool-cap primal-g)
+          nch    @(PdeGpuAdjoint.n-ch agpu)
+          lwords @(PdeGpuAdjoint.lam-words agpu)]
+      (when (>= (Array.length params-arr) np)
+        (do
+          (PdeGrid.set-solid-channels-mask! primal-g smask)
+          (PdeGrid.set-solid-channels-mask! adj-g    smask)
+          (let [adj-bricks (PdeGrid.prepare-adjoint-bricks! primal-g adj-g)
+                n-adj      (Array.length &adj-bricks)]
+            (when (> n-adj 0)
+              (let [p-blas     (PdeGrid.blas primal-g)
+                    a-blas     (PdeGrid.blas adj-g)
+                    p-dir      (PyramidBlas64.dir p-blas)
+                    a-dir      (PyramidBlas64.dir a-blas)
+                    nb         (Array.length p-dir)
+                    pars       (PdeGrid.slice-params params-arr 0 np)
+                    accum-sdf? (>= (Array.length grad-sdf-out) (* pcap 64))
+                    aux-need   (+ (* n-adj nps) (if accum-sdf? (* pcap 64) 0))
+                    hlam       (PdeGpuAdjoint.host-lam agpu)
+                    haux       (PdeGpuAdjoint.host-aux agpu)
+                    b-cfg      @(PdeGpuSession.b-cfg sess)
+                    b-nav      @(PdeGpuSession.b-nav sess)
+                    b-pa       @(PdeGpuSession.b-ping-a sess)
+                    b-pb       @(PdeGpuSession.b-ping-b sess)
+                    b-pc       @(PdeGpuSession.b-ping-c sess)
+                    b-la       @(PdeGpuAdjoint.b-lam-a agpu)
+                    b-lb       @(PdeGpuAdjoint.b-lam-b agpu)
+                    b-lc       @(PdeGpuAdjoint.b-lam-c agpu)
+                    b-aux      @(PdeGpuAdjoint.b-adj-aux agpu)]
+                (do
+                  ;; 1. Upload primal `u_0` into `b-pa` (and `b-pb`, `b-pc` on all unfolded slots)!
+                  (PdeGpuSession.upload-fields! ctx sess primal-g)
+                  ;; 2. For `:rk2` / `:rk3`, recompute `u_1` (`b-pb`) and `u_2` (`b-pc`) in VRAM via forward pipeline!
+                  (when (>= rks 2)
+                    (let [act (PyramidBlas64.compact-active-bricks p-blas)
+                          na  (Array.length &act)]
+                      (when (> na 0)
+                        (let [cfg-fwd (PdeWGPU.pack-cfg-floats-rk primal-g &pars dt na 0.0)
+                              nav-fwd (PdeWGPU.pack-nav-u32 primal-g &act)
+                              f-qtr   [0.25f]]
+                          (do
+                            (WGPU.write-floats ctx b-cfg &cfg-fwd)
+                            (WGPU.write-buffer- ctx b-nav (cinterop-u32-arr-as-f32-ptr &nav-fwd)
+                                                (adj-wbytes (Array.length &nav-fwd)))
+                            (WGPU.dispatch ctx @(PdeGpuSession.pipeline sess) @(PdeGpuSession.bg-ab sess) na)
+                            (when (= rks 3)
+                              (do
+                                (WGPU.write-floats-offset ctx b-cfg 28l &f-qtr)
+                                (WGPU.dispatch ctx @(PdeGpuSession.pipeline sess) @(PdeGpuSession.bg-bc sess) na))))))))
+                  ;; 3. Pack `adj-g` -> `b-lam-a` (`ppid`-indexed) and zero `b-adj-aux` prefix!
+                  (cpde-wgpu-pack-lam-c
+                    (cinterop-u32-arr-ptr p-dir)
+                    (cinterop-u32-arr-ptr a-dir)
+                    (cinterop-f32-arr-ptr (PdeGrid.src-buf adj-g))
+                    (cinterop-f32-arr-ptr hlam)
+                    nb pcap nch)
+                  (WGPU.write-buffer- ctx b-la (cinterop-f32-arr-ptr hlam) (adj-wbytes lwords))
+                  (for [i 0 aux-need] (Array.aset! haux i 0.0f))
+                  (when (> aux-need 0)
+                    (WGPU.write-buffer- ctx b-aux (cinterop-f32-arr-ptr haux) (adj-wbytes aux-need)))
+                  ;; 4. Upload `adj-bricks` navigation & adjoint config, then dispatch RK reverse stages!
+                  (let [nav-adj (PdeWGPU.pack-nav-u32 primal-g &adj-bricks)
+                        lsc0    (if (= rks 3) (/ 2.0 3.0) (if (= rks 2) 0.5 1.0))
+                        cfg-adj (PdeWGPU.pack-cfg-floats-rk primal-g &pars dt n-adj lsc0)
+                        ext-off (+ (+ 8 np) 1024)]
+                    (do
+                      (Array.aset! &cfg-adj 4 0.0f)
+                      (Array.aset! &cfg-adj (+ ext-off 7) (if accum-sdf? 1.0f 0.0f))
+                      (WGPU.write-floats ctx b-cfg &cfg-adj)
+                      (WGPU.write-buffer- ctx b-nav (cinterop-u32-arr-as-f32-ptr &nav-adj)
+                                          (adj-wbytes (Array.length &nav-adj)))
+                      (let [b-res (if (= rks 3)
+                                    (let [f-qtr [0.25f]
+                                          f-one [1.0f]]
+                                      (do
+                                        (dispatch-axpby! ctx agpu b-la b-lc 1.0 0.0)
+                                        (dispatch-stage! ctx agpu sess b-pc b-lc b-lb n-adj)
+                                        (WGPU.write-floats-offset ctx b-cfg 28l &f-qtr)
+                                        (dispatch-stage! ctx agpu sess b-pb b-lb b-la n-adj)
+                                        (dispatch-axpby! ctx agpu b-lc b-lb (/ 1.0 3.0) 0.75)
+                                        (WGPU.write-floats-offset ctx b-cfg 16l &f-one)
+                                        (WGPU.write-floats-offset ctx b-cfg 28l &f-one)
+                                        (dispatch-stage! ctx agpu sess b-pa b-la b-lb n-adj)
+                                        b-lb))
+                                    (if (= rks 2)
+                                      (let [f-hlf [0.5f]
+                                            f-one [1.0f]]
+                                        (do
+                                          (dispatch-stage! ctx agpu sess b-pb b-la b-lb n-adj)
+                                          (WGPU.write-floats-offset ctx b-cfg 16l &f-hlf)
+                                          (WGPU.write-floats-offset ctx b-cfg 28l &f-one)
+                                          (dispatch-stage! ctx agpu sess b-pa b-lb b-la n-adj)
+                                          b-la))
+                                      (do
+                                        (dispatch-stage! ctx agpu sess b-pa b-la b-lb n-adj)
+                                        b-lb)))]
+                        (do
+                          ;; 5. Read back co-state `b-res` -> `adj-g`, plus reduced `grad_params` & `grad_sdf`!
+                          (WGPU.read-buffer- ctx b-res (cinterop-f32-arr-ptr hlam) (adj-wbytes lwords))
+                          (cpde-wgpu-unpack-lam-c
+                            (cinterop-u32-arr-ptr p-dir)
+                            (cinterop-u32-arr-ptr a-dir)
+                            (cinterop-f32-arr-ptr hlam)
+                            (cinterop-f32-arr-ptr (PdeGrid.buf-a adj-g))
+                            (cinterop-f32-arr-ptr (PdeGrid.buf-b adj-g))
+                            nb nch)
+                          (when (> aux-need 0)
+                            (do
+                              (WGPU.read-buffer- ctx b-aux (cinterop-f32-arr-ptr haux) (adj-wbytes aux-need))
+                              (when (and (> np 0) (>= (Array.length grad-params-out) np))
+                                (for [p 0 np]
+                                  (let [gsum 0.0]
+                                    (do
+                                      (for [w 0 n-adj]
+                                        (set! gsum (+ gsum (cinterop-f2d @(Array.unsafe-nth haux (+ (* w np) p))))))
+                                      (Array.aset! grad-params-out p (+ @(Array.unsafe-nth grad-params-out p) gsum))))))
+                              (when accum-sdf?
+                                (let [soff (* n-adj nps)
+                                      nsdf (* pcap 64)]
+                                  (for [k 0 nsdf]
+                                    (let [dv (cinterop-f2d @(Array.unsafe-nth haux (+ soff k)))]
+                                      (when (not (= dv 0.0))
+                                        (Array.aset! grad-sdf-out k (+ @(Array.unsafe-nth grad-sdf-out k) dv)))))))))))))))))))))
+
+  (defn step! [ctx sess agpu primal-g adj-g params-arr dt grad-params-out]
+    (let [es (the (Array Double) [])]
+      (step-topo! ctx sess agpu primal-g adj-g params-arr dt grad-params-out &es)))
+)
