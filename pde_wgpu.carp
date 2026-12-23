@@ -4165,6 +4165,86 @@
           na))))
 )
 
+(register-type CpdeAsyncSeamRedKit)
+
+(deftemplate cpde-async-kit-create-c
+  (Fn [(Ptr WGPUContext) Int Int Int
+       (Ptr CChar) (Ptr CChar) (Ptr CChar) (Ptr CChar)
+       (Ptr CChar) (Ptr CChar) (Ptr CChar)] (Ptr CpdeAsyncSeamRedKit))
+  "CpdeAsyncSeamRedKit* $NAME(WGPUContext* ctx, int mrvol, int mnch, int mpcap,
+                              char* npro, char* nres, char* nprb, char* nref,
+                              char* rb32, char* rb16, char* rfin)"
+  "$DECL {
+      CpdeAsyncSeamRedKit* kt = (CpdeAsyncSeamRedKit*)calloc(1, sizeof(CpdeAsyncSeamRedKit));
+      if (!kt) return NULL;
+      if (!cpde_async_seam_red_kit_init(kt, ctx, (uint32_t)mrvol, (uint32_t)mnch, (uint32_t)mpcap,
+                                        npro, nres, nprb, nref, rb32, rb16, rfin)) {
+          free(kt);
+          return NULL;
+      }
+      return kt;
+  }")
+
+(deftemplate cpde-async-kit-free-c (Fn [(Ptr WGPUContext) (Ptr CpdeAsyncSeamRedKit)] ())
+  "void $NAME(WGPUContext* ctx, CpdeAsyncSeamRedKit* kt)"
+  "$DECL { if (kt) { cpde_async_seam_red_kit_destroy(ctx, kt); free(kt); } }")
+
+(deftemplate cpde-async-kit-reduce-c
+  (Fn [(Ptr CpdeAsyncSeamRedKit) (Ptr WGPUContext) (Ptr CpdeCarpAsyncSess) Int
+       (Ptr Uint32) (Ptr Uint32) (Ptr Byte) (Ptr Byte)
+       (Ptr Uint32) (Ptr Float) (Ptr Int) Int
+       (Ptr Float) (Ptr Float) Int (Ptr Double)] Int)
+  "int $NAME(CpdeAsyncSeamRedKit* kt, WGPUContext* ctx, CpdeCarpAsyncSess* cs, int ch,
+             uint32_t* dir, uint32_t* hdr, uint8_t* mp, uint8_t* sp,
+             uint32_t* wf16, float* wf32, int* unf, int nunf,
+             float* fpal, float* samb, int smask, double* out5)"
+  "$DECL {
+      if (!kt || !cs) return 0;
+      const void* words = cs->sess.is_f16 ? (const void*)wf16 : (const void*)wf32;
+      return cpde_async_reduce_channel_sync(kt, ctx, &cs->sess, ch, dir, hdr, mp, sp,
+                                            words, unf, nunf, fpal, samb, smask, out5);
+  }")
+
+(defmodule PdeAsyncSeamRedKit
+  (defn create [ctx max-rvol max-nch max-pcap is-f16-nested?]
+    (let [npro (PdeWGPU.nested-prolong-wgsl-ex is-f16-nested?)
+          nres (PdeWGPU.nested-restrict-wgsl-ex is-f16-nested?)
+          nprb (PdeWGPU.nested-ring-probe-wgsl-ex is-f16-nested?)
+          nref (PdeWGPU.nested-reflux-wgsl-ex is-f16-nested?)
+          rb32 (PdeWGPU.reduce-brick-wgsl-ex false)
+          rb16 (PdeWGPU.reduce-brick-wgsl-ex true)
+          rfin (PdeWGPU.reduce-final-wgsl)]
+      (cpde-async-kit-create-c
+        ctx max-rvol max-nch max-pcap
+        (String.cstr &npro) (String.cstr &nres) (String.cstr &nprb) (String.cstr &nref)
+        (String.cstr &rb32) (String.cstr &rb16) (String.cstr &rfin))))
+
+  (defn free [ctx kt]
+    (cpde-async-kit-free-c ctx kt))
+
+  (defn reduce-channel-sync [kt ctx cs g ch]
+    (let [out5 [0.0 0.0 0.0 0.0 0.0]
+          blas (PdeGrid.blas g)
+          us   (PdeGrid.unfolded-slots g)
+          ok   (cpde-async-kit-reduce-c
+                 kt ctx cs ch
+                 (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                 (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                 (cinterop-u8-arr-ptr (PdeGrid.mat-pool g))
+                 (cinterop-u8-arr-ptr (PdeGrid.sdf-pool g))
+                 (cinterop-u32-arr-ptr (PdeGrid.src-f16 g))
+                 (cinterop-f32-arr-ptr (PdeGrid.src-buf g))
+                 (cinterop-i32-arr-ptr us)
+                 (Array.length us)
+                 (cinterop-f32-arr-ptr (PdeGrid.fold-pal g))
+                 (cinterop-f32-arr-ptr (PdeGrid.solid-ambient g))
+                 @(PdeGrid.solid-ch-mask g)
+                 (cinterop-f64-arr-ptr &out5))]
+      (if (<= ok 0)
+        [0.0 0.0 0.0 0.0 0.0]
+        out5)))
+)
+
 ;; Optional WebGPU 32-Bit `BlasVoxel` (`temp_q7 | sdf_q8 | damage_q5` + Stefan Melt) Writeback for `PdeCoupling`!
 (defmodule PdeCoupling
   (defn- vw-wbytes [words]

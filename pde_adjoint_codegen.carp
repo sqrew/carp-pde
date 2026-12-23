@@ -1255,37 +1255,38 @@
                     ]))
                   (caddr r2) target))
 
-            ;; Short-circuited `if/else` in BOTH forward and reverse passes (`0` untaken-branch NaN!)
+            ;; Short-circuited `if/else` in BOTH forward and reverse passes (`0` untaken-branch NaN, arbitrary nesting!)
             (= hd 'if)
               (let [rc   (cpde-ssa-bool (car args) off chans params locals state target)
                     cstr (car rc)
                     st-c (cadr rc)
                     nid0 (car st-c)
+                    nid1 (+ nid0 1)
                     fwd0 (cadr st-c)
                     rev0 (caddr st-c)
                     vv   (Dynamic.String.concat ["_v" (str nid0)])
                     av   (Dynamic.String.concat ["_a" (str nid0)])
-                    cb   (Dynamic.String.concat ["_cb" (str nid0)])
-                    rt   (cpde-ssa-expr (cadr args)  off chans params locals (list (+ nid0 1) "" "") target)
+                    cbv  (Dynamic.String.concat ["_v" (str nid1)])
+                    rt   (cpde-ssa-expr (cadr args)  off chans params locals (list (+ nid0 2) "" "") target)
                     st-t (caddr rt)
                     rf   (cpde-ssa-expr (caddr args) off chans params locals (list (car st-t) "" "") target)
                     st-f (caddr rf)
-                    cdecl (if (= target 'c)
-                            (Dynamic.String.concat ["    bool " cb " = " cstr ";\n"])
-                            (Dynamic.String.concat ["    let " cb ": bool = " cstr ";\n"]))
-                    fblk  (Dynamic.String.concat [
-                            fwd0 cdecl
-                            "    if (" cb ") {\n" (cadr st-t) "    " vv " = " (car rt) ";\n"
-                            "    } else {\n" (cadr st-f) "    " vv " = " (car rf) ";\n    }\n"])
-                    rblk  (Dynamic.String.concat [
-                            "    if (" cb ") {\n"
-                            (cpde-adj-add-a (cadr rt) av target)
-                            (caddr st-t)
-                            "    } else {\n"
-                            (cpde-adj-add-a (cadr rf) av target)
-                            (caddr st-f)
-                            "    }\n"
-                            rev0])]
+                    cset (if (= target 'c)
+                           (Dynamic.String.concat ["    " cbv " = (" cstr ") ? 1.0f : 0.0f;\n"])
+                           (Dynamic.String.concat ["    " cbv " = select(0.0, 1.0, " cstr ");\n"]))
+                    fblk (Dynamic.String.concat [
+                           fwd0 cset
+                           "    if (" cbv " > " half ") {\n" (cadr st-t) "    " vv " = " (car rt) ";\n"
+                           "    } else {\n" (cadr st-f) "    " vv " = " (car rf) ";\n    }\n"])
+                    rblk (Dynamic.String.concat [
+                           "    if (" cbv " > " half ") {\n"
+                           (cpde-adj-add-a (cadr rt) av target)
+                           (caddr st-t)
+                           "    } else {\n"
+                           (cpde-adj-add-a (cadr rf) av target)
+                           (caddr st-f)
+                           "    }\n"
+                           rev0])]
                 (list vv av (list (car st-f) fblk rblk)))
 
             (= hd 'abs)

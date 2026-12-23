@@ -2201,4 +2201,1139 @@ static inline int cpde_carp_async_harvest(
                                       out_act, out_dil, out_peaks, max_n);
 }
 
+/* ============================================================================
+ * Single-Encoder Async 2-Way Berger-Colella Nested Seam Kit, 24-Byte VRAM
+ * Channel Observable Monitors/Reducers, & `PdeParcelGrid -> RingPool` Synthesizer
+ * ============================================================================ */
+
+#ifndef CPDE_FOLD_TAG_MASK
+#define CPDE_FOLD_TAG_MASK  0x3FFF0000u
+#endif
+#ifndef CPDE_SOLID_FOLD_TAG
+#define CPDE_SOLID_FOLD_TAG 0x3FFF0000u
+#endif
+#ifndef CPDE_STATE_FOLD_TAG
+#define CPDE_STATE_FOLD_TAG 0x3FFE0000u
+#endif
+
+static const char* k_cpde_nested_accum_rdf_wgsl =
+"struct AccumCfg { n_words: u32, clear_first: u32, pad0: u32, pad1: u32 };\n"
+"@group(0) @binding(0) var<uniform> acfg: AccumCfg;\n"
+"@group(0) @binding(1) var<storage, read> rbase: array<f32>;\n"
+"@group(0) @binding(2) var<storage, read> rcur: array<f32>;\n"
+"@group(0) @binding(3) var<storage, read_write> rdf: array<f32>;\n"
+"@compute @workgroup_size(64, 1, 1)\n"
+"fn cs_nested_accum_rdf(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+"    let i = gid.x;\n"
+"    if (i < acfg.n_words) {\n"
+"        let prev = select(rdf[i], 0.0, acfg.clear_first != 0u);\n"
+"        rdf[i] = prev + (rcur[i] - rbase[i]);\n"
+"    }\n"
+"}\n";
+
+static const char* k_cpde_nested_prep_reflux_wgsl =
+CBLAS_WGSL_FOLD_CONSTS
+"@group(0) @binding(0) var<storage, read> ncfg: array<f32>;\n"
+"@group(0) @binding(1) var<storage, read> nav_c: array<u32>;\n"
+"@group(0) @binding(2) var<storage, read> mc0: array<f32>;\n"
+"@group(0) @binding(3) var<storage, read> mc1: array<f32>;\n"
+"@group(0) @binding(4) var<storage, read> rdf: array<f32>;\n"
+"@group(0) @binding(5) var<storage, read_write> seam_du: array<f32>;\n"
+"var<workgroup> sm_a: array<f32, 64>;\n"
+"var<workgroup> sm_b: array<f32, 64>;\n"
+"fn prep_beta_ring(r: u32, rx_dim: i32, ry_dim: i32, rxy: u32, cx0: i32, cx1: i32, cy0: i32, cy1: i32, cz0: i32, cz1: i32, bdim_c: u32, pcap_c: u32) -> f32 {\n"
+"    let riz = i32(r / rxy);\n"
+"    let rem = r - u32(riz) * rxy;\n"
+"    let riy = i32(rem / u32(rx_dim));\n"
+"    let rix = i32(rem - u32(riy) * u32(rx_dim));\n"
+"    let cx  = (cx0 - 1) + rix;\n"
+"    let cy  = (cy0 - 1) + riy;\n"
+"    let cz  = (cz0 - 1) + riz;\n"
+"    if (cx >= cx0 && cx < cx1 && cy >= cy0 && cy < cy1 && cz >= cz0 && cz < cz1) { return -1.0; }\n"
+"    let cdim = i32(bdim_c * 4u);\n"
+"    if (cx < 0 || cx >= cdim || cy < 0 || cy >= cdim || cz < 0 || cz >= cdim) { return -1.0; }\n"
+"    let csl = nav_c[(u32(cz >> 2) * bdim_c + u32(cy >> 2)) * bdim_c + u32(cx >> 2)];\n"
+"    if (csl == 0u || (csl & CBLAS_FOLD_BIT) != 0u) { return -1.0; }\n"
+"    let cpid = csl & CBLAS_PAYLOAD30;\n"
+"    if (cpid >= pcap_c) { return -1.0; }\n"
+"    let cbit = (u32(cz & 3) << 4u) | (u32(cy & 3) << 2u) | u32(cx & 3);\n"
+"    let chdr_off = bdim_c * bdim_c * bdim_c;\n"
+"    let csw = nav_c[chdr_off + cpid * 8u + 2u + (cbit >> 5u)];\n"
+"    if (((csw >> (cbit & 31u)) & 1u) != 0u) { return -1.0; }\n"
+"    let csdf_off = chdr_off + pcap_c * 24u;\n"
+"    let csqw = nav_c[csdf_off + cpid * 16u + (cbit >> 2u)];\n"
+"    let csq  = (csqw >> ((cbit & 3u) * 8u)) & 0xFFu;\n"
+"    let dv   = select(f32(i32(csq) - 128) * (1.0 / 64.0), 1.0, csq == 0u);\n"
+"    return clamp(0.5 + dv, 0.15, 1.0);\n"
+"}\n"
+"@compute @workgroup_size(64, 1, 1)\n"
+"fn cs_nested_prep_reflux(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {\n"
+"    let bdim_c = u32(ncfg[0] + 0.5);\n"
+"    let n_ch   = u32(ncfg[2] + 0.5);\n"
+"    let pcap_c = u32(ncfg[3] + 0.5);\n"
+"    let rmask  = u32(ncfg[5] + 0.5);\n"
+"    let cx0    = i32(ncfg[7]);\n"
+"    let cx1    = i32(ncfg[8]);\n"
+"    let cy0    = i32(ncfg[9]);\n"
+"    let cy1    = i32(ncfg[10]);\n"
+"    let cz0    = i32(ncfg[11]);\n"
+"    let cz1    = i32(ncfg[12]);\n"
+"    let h_c    = ncfg[16];\n"
+"    let rx_dim = cx1 - cx0 + 2;\n"
+"    let ry_dim = cy1 - cy0 + 2;\n"
+"    let rz_dim = cz1 - cz0 + 2;\n"
+"    let rxy    = u32(rx_dim * ry_dim);\n"
+"    let r_vol  = u32(rx_dim * ry_dim * rz_dim);\n"
+"    let stride = n_ch + 1u;\n"
+"    let c      = wid.x;\n"
+"    let tid    = lid.x;\n"
+"    let has_ch = (c < n_ch) && (((rmask >> c) & 1u) != 0u);\n"
+"    var my_dphi: f32 = 0.0;\n"
+"    for (var r: u32 = tid; r < r_vol; r = r + 64u) {\n"
+"        if (c < n_ch) {\n"
+"            let k = r * n_ch + c;\n"
+"            my_dphi = my_dphi + (rdf[k] - (mc0[k] - mc1[k]));\n"
+"            seam_du[r * stride + 1u + c] = 0.0;\n"
+"        }\n"
+"        if (c == 0u) {\n"
+"            let bc = prep_beta_ring(r, rx_dim, ry_dim, rxy, cx0, cx1, cy0, cy1, cz0, cz1, bdim_c, pcap_c);\n"
+"            seam_du[r * stride + 0u] = select(0.0, 1.0, bc > 0.0);\n"
+"        }\n"
+"    }\n"
+"    sm_a[tid] = my_dphi;\n"
+"    workgroupBarrier();\n"
+"    if (tid < 32u) { sm_a[tid] = sm_a[tid] + sm_a[tid + 32u]; }\n"
+"    workgroupBarrier();\n"
+"    if (tid < 16u) { sm_a[tid] = sm_a[tid] + sm_a[tid + 16u]; }\n"
+"    workgroupBarrier();\n"
+"    if (tid < 8u)  { sm_a[tid] = sm_a[tid] + sm_a[tid + 8u];  }\n"
+"    workgroupBarrier();\n"
+"    if (tid < 4u)  { sm_a[tid] = sm_a[tid] + sm_a[tid + 4u];  }\n"
+"    workgroupBarrier();\n"
+"    if (tid < 2u)  { sm_a[tid] = sm_a[tid] + sm_a[tid + 2u];  }\n"
+"    workgroupBarrier();\n"
+"    let dphi   = select(0.0, sm_a[0] + sm_a[1], has_ch);\n"
+"    let act_ch = abs(dphi) > 1.0e-11;\n"
+"    let sgn    = select(-1.0, 1.0, dphi >= 0.0);\n"
+"    var my_beta: f32 = 0.0;\n"
+"    var my_act:  f32 = 0.0;\n"
+"    if (act_ch) {\n"
+"        for (var r: u32 = tid; r < r_vol; r = r + 64u) {\n"
+"            let bc = prep_beta_ring(r, rx_dim, ry_dim, rxy, cx0, cx1, cy0, cy1, cz0, cz1, bdim_c, pcap_c);\n"
+"            if (bc > 0.0) {\n"
+"                my_beta = my_beta + bc;\n"
+"                let df = sgn * rdf[r * n_ch + c];\n"
+"                if (df > 0.0) { my_act = my_act + df; }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    sm_a[tid] = my_beta;\n"
+"    sm_b[tid] = my_act;\n"
+"    workgroupBarrier();\n"
+"    if (tid < 32u) { sm_a[tid] = sm_a[tid] + sm_a[tid + 32u]; sm_b[tid] = sm_b[tid] + sm_b[tid + 32u]; }\n"
+"    workgroupBarrier();\n"
+"    if (tid < 16u) { sm_a[tid] = sm_a[tid] + sm_a[tid + 16u]; sm_b[tid] = sm_b[tid] + sm_b[tid + 16u]; }\n"
+"    workgroupBarrier();\n"
+"    if (tid < 8u)  { sm_a[tid] = sm_a[tid] + sm_a[tid + 8u];  sm_b[tid] = sm_b[tid] + sm_b[tid + 8u];  }\n"
+"    workgroupBarrier();\n"
+"    if (tid < 4u)  { sm_a[tid] = sm_a[tid] + sm_a[tid + 4u];  sm_b[tid] = sm_b[tid] + sm_b[tid + 4u];  }\n"
+"    workgroupBarrier();\n"
+"    if (tid < 2u)  { sm_a[tid] = sm_a[tid] + sm_a[tid + 2u];  sm_b[tid] = sm_b[tid] + sm_b[tid + 2u];  }\n"
+"    workgroupBarrier();\n"
+"    let beta_sum = sm_a[0] + sm_a[1];\n"
+"    let act_sum  = sm_b[0] + sm_b[1];\n"
+"    if (act_ch && beta_sum > 1.0e-9) {\n"
+"        let use_act  = act_sum > 1.0e-11;\n"
+"        let norm_inv = 1.0 / select(beta_sum, act_sum, use_act);\n"
+"        let vol_c    = max(1.0e-18, h_c * h_c * h_c);\n"
+"        for (var r: u32 = tid; r < r_vol; r = r + 64u) {\n"
+"            let bc = prep_beta_ring(r, rx_dim, ry_dim, rxy, cx0, cx1, cy0, cy1, cz0, cz1, bdim_c, pcap_c);\n"
+"            if (bc > 0.0) {\n"
+"                let w = select(bc, max(0.0, sgn * rdf[r * n_ch + c]), use_act);\n"
+"                if (w > 0.0) {\n"
+"                    seam_du[r * stride + 1u + c] = (dphi * (w * norm_inv)) / (vol_c * max(1.0e-7, bc));\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"}\n";
+
+typedef struct CpdeAsyncSeamRedKit {
+    int                 ready;
+    uint32_t            max_rvol;
+    uint32_t            max_nch;
+    uint32_t            max_pcap;
+
+    WGPUBindGroupLayout bgl_nested5;
+    WGPUPipelineLayout  pl_nested5;
+    WGPUComputePipeline p_nested_prolong;
+    WGPUComputePipeline p_nested_restrict;
+
+    WGPUBindGroupLayout bgl_nested6;
+    WGPUPipelineLayout  pl_nested6;
+    WGPUComputePipeline p_nested_probe;
+    WGPUComputePipeline p_nested_prep;
+
+    WGPUBindGroupLayout bgl_nested_accum;
+    WGPUPipelineLayout  pl_nested_accum;
+    WGPUComputePipeline p_nested_accum;
+
+    WGPUBindGroupLayout bgl_nested4;
+    WGPUPipelineLayout  pl_nested4;
+    WGPUComputePipeline p_nested_reflux;
+    WGPUComputePipeline p_red_brick_f32;
+    WGPUComputePipeline p_red_brick_f16;
+
+    WGPUBindGroupLayout bgl_red_final;
+    WGPUPipelineLayout  pl_red_final;
+    WGPUComputePipeline p_red_final;
+
+    WGPUBuffer          b_seam_mc1;
+    WGPUBuffer          b_seam_rbase;
+    WGPUBuffer          b_seam_rcur;
+    WGPUBuffer          b_seam_du;
+
+    WGPUBuffer          b_red_cfg;
+    WGPUBuffer          b_red_meta;
+    WGPUBuffer          b_red_stg;
+    WGPUBindGroup       bg_red_fin;
+} CpdeAsyncSeamRedKit;
+
+typedef struct CpdeAsyncNestedPair {
+    CpdeAsyncSession* bound_c;
+    CpdeAsyncSession* bound_f;
+    int               queued;
+    int               c_tag;
+    int               f_tag;
+    int               k_macro;
+    uint32_t          r_vol;
+    WGPUBuffer        b_ncfg_prolong;
+    WGPUBuffer        b_ncfg_probe0;
+    WGPUBuffer        b_ncfg_probe1;
+    WGPUBuffer        b_ncfg_restrict;
+    WGPUBuffer        b_ncfg_prep;
+    WGPUBuffer        b_ncfg_reflux;
+    WGPUBuffer        b_accum_clr;
+    WGPUBuffer        b_accum_add;
+    WGPUBuffer        b_mc0;
+    WGPUBuffer        b_rdf;
+    WGPUBindGroup     bg_prolong[2][2];
+    WGPUBindGroup     bg_probe0_mc0[2][2];
+    WGPUBindGroup     bg_probe0_mc1[2][2];
+    WGPUBindGroup     bg_probe1_base[2][2];
+    WGPUBindGroup     bg_probe1_cur[2][2];
+    WGPUBindGroup     bg_restrict[2][2];
+    WGPUBindGroup     bg_prep_reflux;
+    WGPUBindGroup     bg_reflux[2];
+    WGPUBindGroup     bg_accum_clr;
+    WGPUBindGroup     bg_accum_add;
+} CpdeAsyncNestedPair;
+
+typedef struct CpdeAsyncChannelMonitor {
+    WGPUBuffer     b_cfg;
+    WGPUBuffer     b_meta;
+    WGPUBindGroup  bg_a;
+    WGPUBindGroup  bg_b;
+    WGPUBindGroup  bg_fin;
+    CpdeAsyncStage stg;
+    double         last_obs[6];
+} CpdeAsyncChannelMonitor;
+
+static inline WGPUBindGroup cpde_async_mk_bg_bufs(
+    WGPUDevice dev, WGPUBindGroupLayout bgl, WGPUBuffer* bufs, uint64_t* sizes, uint32_t n
+) {
+    WGPUBindGroupEntry e[8];
+    memset(e, 0, sizeof(e));
+    for (uint32_t i = 0u; i < n; i++) {
+        e[i] = (WGPUBindGroupEntry){
+            .binding = i,
+            .buffer  = bufs[i],
+            .offset  = 0ull,
+            .size    = sizes ? sizes[i] : WGPU_WHOLE_SIZE,
+        };
+    }
+    WGPUBindGroupDescriptor bgd = { .layout = bgl, .entryCount = n, .entries = e };
+    return wgpuDeviceCreateBindGroup(dev, &bgd);
+}
+
+static inline void cpde_async_seam_red_kit_destroy(WGPUContext* ctx, CpdeAsyncSeamRedKit* kt) {
+    (void)ctx;
+    if (!kt) return;
+    if (kt->bg_red_fin)        wgpuBindGroupRelease(kt->bg_red_fin);
+    if (kt->b_red_stg)         wgpuBufferRelease(kt->b_red_stg);
+    if (kt->b_red_meta)        wgpuBufferRelease(kt->b_red_meta);
+    if (kt->b_red_cfg)         wgpuBufferRelease(kt->b_red_cfg);
+    if (kt->b_seam_du)         wgpuBufferRelease(kt->b_seam_du);
+    if (kt->b_seam_rcur)       wgpuBufferRelease(kt->b_seam_rcur);
+    if (kt->b_seam_rbase)      wgpuBufferRelease(kt->b_seam_rbase);
+    if (kt->b_seam_mc1)        wgpuBufferRelease(kt->b_seam_mc1);
+    if (kt->p_red_final)       wgpuComputePipelineRelease(kt->p_red_final);
+    if (kt->pl_red_final)      wgpuPipelineLayoutRelease(kt->pl_red_final);
+    if (kt->bgl_red_final)     wgpuBindGroupLayoutRelease(kt->bgl_red_final);
+    if (kt->p_red_brick_f16)   wgpuComputePipelineRelease(kt->p_red_brick_f16);
+    if (kt->p_red_brick_f32)   wgpuComputePipelineRelease(kt->p_red_brick_f32);
+    if (kt->p_nested_reflux)   wgpuComputePipelineRelease(kt->p_nested_reflux);
+    if (kt->pl_nested4)        wgpuPipelineLayoutRelease(kt->pl_nested4);
+    if (kt->bgl_nested4)       wgpuBindGroupLayoutRelease(kt->bgl_nested4);
+    if (kt->p_nested_accum)    wgpuComputePipelineRelease(kt->p_nested_accum);
+    if (kt->pl_nested_accum)   wgpuPipelineLayoutRelease(kt->pl_nested_accum);
+    if (kt->bgl_nested_accum)  wgpuBindGroupLayoutRelease(kt->bgl_nested_accum);
+    if (kt->p_nested_prep)     wgpuComputePipelineRelease(kt->p_nested_prep);
+    if (kt->p_nested_probe)    wgpuComputePipelineRelease(kt->p_nested_probe);
+    if (kt->pl_nested6)        wgpuPipelineLayoutRelease(kt->pl_nested6);
+    if (kt->bgl_nested6)       wgpuBindGroupLayoutRelease(kt->bgl_nested6);
+    if (kt->p_nested_restrict) wgpuComputePipelineRelease(kt->p_nested_restrict);
+    if (kt->p_nested_prolong)  wgpuComputePipelineRelease(kt->p_nested_prolong);
+    if (kt->pl_nested5)        wgpuPipelineLayoutRelease(kt->pl_nested5);
+    if (kt->bgl_nested5)       wgpuBindGroupLayoutRelease(kt->bgl_nested5);
+    memset(kt, 0, sizeof(*kt));
+}
+
+static inline int cpde_async_seam_red_kit_init(
+    CpdeAsyncSeamRedKit* kt,
+    WGPUContext* ctx,
+    uint32_t max_rvol,
+    uint32_t max_nch,
+    uint32_t max_pcap,
+    const char* nested_prolong_wgsl,
+    const char* nested_restrict_wgsl,
+    const char* nested_probe_wgsl,
+    const char* nested_reflux_wgsl,
+    const char* red_brick_f32_wgsl,
+    const char* red_brick_f16_wgsl,
+    const char* red_final_wgsl
+) {
+    if (!kt || !ctx || !ctx->device || !nested_prolong_wgsl || !nested_restrict_wgsl ||
+        !nested_probe_wgsl || !nested_reflux_wgsl || !red_brick_f32_wgsl ||
+        !red_brick_f16_wgsl || !red_final_wgsl) return 0;
+    memset(kt, 0, sizeof(*kt));
+    kt->max_rvol = (max_rvol > 0u) ? max_rvol : 16384u;
+    kt->max_nch  = (max_nch  > 0u) ? max_nch  : 12u;
+    kt->max_pcap = (max_pcap > 0u) ? max_pcap : 1024u;
+    WGPUDevice dev = ctx->device;
+
+    {
+        WGPUBindGroupLayoutEntry e5[5];
+        memset(e5, 0, sizeof(e5));
+        for (uint32_t k = 0u; k < 4u; k++) e5[k] = (WGPUBindGroupLayoutEntry){ .binding = k, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        e5[4] = (WGPUBindGroupLayoutEntry){ .binding = 4u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        WGPUBindGroupLayoutDescriptor d5 = { .entryCount = 5u, .entries = e5 };
+        kt->bgl_nested5 = wgpuDeviceCreateBindGroupLayout(dev, &d5);
+        WGPUPipelineLayoutDescriptor pl5 = { .bindGroupLayoutCount = 1u, .bindGroupLayouts = &kt->bgl_nested5 };
+        kt->pl_nested5 = wgpuDeviceCreatePipelineLayout(dev, &pl5);
+        kt->p_nested_prolong  = cpde_compile_pipe(dev, kt->pl_nested5, nested_prolong_wgsl,  "cs_main");
+        kt->p_nested_restrict = cpde_compile_pipe(dev, kt->pl_nested5, nested_restrict_wgsl, "cs_main");
+        if (!kt->p_nested_prolong || !kt->p_nested_restrict) { cpde_async_seam_red_kit_destroy(ctx, kt); return 0; }
+    }
+    {
+        WGPUBindGroupLayoutEntry e6[6];
+        memset(e6, 0, sizeof(e6));
+        for (uint32_t k = 0u; k < 5u; k++) e6[k] = (WGPUBindGroupLayoutEntry){ .binding = k, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        e6[5] = (WGPUBindGroupLayoutEntry){ .binding = 5u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        WGPUBindGroupLayoutDescriptor d6 = { .entryCount = 6u, .entries = e6 };
+        kt->bgl_nested6 = wgpuDeviceCreateBindGroupLayout(dev, &d6);
+        WGPUPipelineLayoutDescriptor pl6 = { .bindGroupLayoutCount = 1u, .bindGroupLayouts = &kt->bgl_nested6 };
+        kt->pl_nested6 = wgpuDeviceCreatePipelineLayout(dev, &pl6);
+        kt->p_nested_probe = cpde_compile_pipe(dev, kt->pl_nested6, nested_probe_wgsl,             "cs_main");
+        kt->p_nested_prep  = cpde_compile_pipe(dev, kt->pl_nested6, k_cpde_nested_prep_reflux_wgsl, "cs_nested_prep_reflux");
+        if (!kt->p_nested_probe || !kt->p_nested_prep) { cpde_async_seam_red_kit_destroy(ctx, kt); return 0; }
+    }
+    {
+        WGPUBindGroupLayoutEntry ea[4];
+        memset(ea, 0, sizeof(ea));
+        ea[0] = (WGPUBindGroupLayoutEntry){ .binding = 0u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Uniform, .minBindingSize = 16 } };
+        ea[1] = (WGPUBindGroupLayoutEntry){ .binding = 1u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        ea[2] = (WGPUBindGroupLayoutEntry){ .binding = 2u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        ea[3] = (WGPUBindGroupLayoutEntry){ .binding = 3u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        WGPUBindGroupLayoutDescriptor da = { .entryCount = 4u, .entries = ea };
+        kt->bgl_nested_accum = wgpuDeviceCreateBindGroupLayout(dev, &da);
+        WGPUPipelineLayoutDescriptor pla = { .bindGroupLayoutCount = 1u, .bindGroupLayouts = &kt->bgl_nested_accum };
+        kt->pl_nested_accum = wgpuDeviceCreatePipelineLayout(dev, &pla);
+        kt->p_nested_accum  = cpde_compile_pipe(dev, kt->pl_nested_accum, k_cpde_nested_accum_rdf_wgsl, "cs_nested_accum_rdf");
+        if (!kt->p_nested_accum) { cpde_async_seam_red_kit_destroy(ctx, kt); return 0; }
+    }
+    {
+        WGPUBindGroupLayoutEntry e4[4];
+        memset(e4, 0, sizeof(e4));
+        for (uint32_t k = 0u; k < 3u; k++) e4[k] = (WGPUBindGroupLayoutEntry){ .binding = k, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        e4[3] = (WGPUBindGroupLayoutEntry){ .binding = 3u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        WGPUBindGroupLayoutDescriptor d4 = { .entryCount = 4u, .entries = e4 };
+        kt->bgl_nested4 = wgpuDeviceCreateBindGroupLayout(dev, &d4);
+        WGPUPipelineLayoutDescriptor pl4 = { .bindGroupLayoutCount = 1u, .bindGroupLayouts = &kt->bgl_nested4 };
+        kt->pl_nested4 = wgpuDeviceCreatePipelineLayout(dev, &pl4);
+        kt->p_nested_reflux = cpde_compile_pipe(dev, kt->pl_nested4, nested_reflux_wgsl, "cs_main");
+        kt->p_red_brick_f32 = cpde_compile_pipe(dev, kt->pl_nested4, red_brick_f32_wgsl, "cs_main");
+        kt->p_red_brick_f16 = cpde_compile_pipe(dev, kt->pl_nested4, red_brick_f16_wgsl, "cs_main");
+        if (!kt->p_nested_reflux || !kt->p_red_brick_f32 || !kt->p_red_brick_f16) { cpde_async_seam_red_kit_destroy(ctx, kt); return 0; }
+    }
+    {
+        WGPUBindGroupLayoutEntry e2[2];
+        memset(e2, 0, sizeof(e2));
+        e2[0] = (WGPUBindGroupLayoutEntry){ .binding = 0u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+        e2[1] = (WGPUBindGroupLayoutEntry){ .binding = 1u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+        WGPUBindGroupLayoutDescriptor d2 = { .entryCount = 2u, .entries = e2 };
+        kt->bgl_red_final = wgpuDeviceCreateBindGroupLayout(dev, &d2);
+        WGPUPipelineLayoutDescriptor pl2 = { .bindGroupLayoutCount = 1u, .bindGroupLayouts = &kt->bgl_red_final };
+        kt->pl_red_final = wgpuDeviceCreatePipelineLayout(dev, &pl2);
+        kt->p_red_final  = cpde_compile_pipe(dev, kt->pl_red_final, red_final_wgsl, "cs_main");
+        if (!kt->p_red_final) { cpde_async_seam_red_kit_destroy(ctx, kt); return 0; }
+    }
+
+    WGPUBufferUsage su = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
+    uint64_t rbytes      = (uint64_t)kt->max_rvol * (uint64_t)kt->max_nch * 4ull;
+    uint64_t dbytes      = (uint64_t)kt->max_rvol * (uint64_t)(kt->max_nch + 1u) * 4ull;
+    uint64_t rmeta_bytes = (uint64_t)(6u + kt->max_pcap * 6u) * 4ull;
+
+    kt->b_seam_mc1   = cpde_make_buf(dev, rbytes,      su);
+    kt->b_seam_rbase = cpde_make_buf(dev, rbytes,      su);
+    kt->b_seam_rcur  = cpde_make_buf(dev, rbytes,      su);
+    kt->b_seam_du    = cpde_make_buf(dev, dbytes,      su);
+    kt->b_red_cfg    = cpde_make_buf(dev, 32ull * 4ull, su);
+    kt->b_red_meta   = cpde_make_buf(dev, rmeta_bytes,  su);
+    kt->b_red_stg    = cpde_make_buf(dev, 24ull, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
+    if (!kt->b_seam_mc1 || !kt->b_seam_rbase || !kt->b_seam_rcur || !kt->b_seam_du ||
+        !kt->b_red_cfg  || !kt->b_red_meta   || !kt->b_red_stg) {
+        cpde_async_seam_red_kit_destroy(ctx, kt);
+        return 0;
+    }
+    WGPUBuffer qf[2] = { kt->b_red_cfg, kt->b_red_meta };
+    kt->bg_red_fin = cpde_async_mk_bg_bufs(dev, kt->bgl_red_final, qf, NULL, 2u);
+    if (!kt->bg_red_fin) { cpde_async_seam_red_kit_destroy(ctx, kt); return 0; }
+
+    kt->ready = 1;
+    return 1;
+}
+
+static inline void cpde_async_nested_pair_release_bgs(CpdeAsyncNestedPair* np) {
+    if (!np) return;
+    for (int a = 0; a < 2; a++) {
+        for (int b = 0; b < 2; b++) {
+            if (np->bg_prolong[a][b])     { wgpuBindGroupRelease(np->bg_prolong[a][b]);     np->bg_prolong[a][b] = NULL; }
+            if (np->bg_probe0_mc0[a][b])  { wgpuBindGroupRelease(np->bg_probe0_mc0[a][b]);  np->bg_probe0_mc0[a][b] = NULL; }
+            if (np->bg_probe0_mc1[a][b])  { wgpuBindGroupRelease(np->bg_probe0_mc1[a][b]);  np->bg_probe0_mc1[a][b] = NULL; }
+            if (np->bg_probe1_base[a][b]) { wgpuBindGroupRelease(np->bg_probe1_base[a][b]); np->bg_probe1_base[a][b] = NULL; }
+            if (np->bg_probe1_cur[a][b])  { wgpuBindGroupRelease(np->bg_probe1_cur[a][b]);  np->bg_probe1_cur[a][b] = NULL; }
+            if (np->bg_restrict[a][b])    { wgpuBindGroupRelease(np->bg_restrict[a][b]);    np->bg_restrict[a][b] = NULL; }
+        }
+        if (np->bg_reflux[a]) { wgpuBindGroupRelease(np->bg_reflux[a]); np->bg_reflux[a] = NULL; }
+    }
+    if (np->bg_prep_reflux) { wgpuBindGroupRelease(np->bg_prep_reflux); np->bg_prep_reflux = NULL; }
+    if (np->bg_accum_clr)   { wgpuBindGroupRelease(np->bg_accum_clr);   np->bg_accum_clr = NULL; }
+    if (np->bg_accum_add)   { wgpuBindGroupRelease(np->bg_accum_add);   np->bg_accum_add = NULL; }
+    np->bound_c = NULL;
+    np->bound_f = NULL;
+}
+
+static inline void cpde_async_nested_pair_destroy(CpdeAsyncNestedPair* np) {
+    if (!np) return;
+    cpde_async_nested_pair_release_bgs(np);
+    if (np->b_ncfg_prolong)  wgpuBufferRelease(np->b_ncfg_prolong);
+    if (np->b_ncfg_probe0)   wgpuBufferRelease(np->b_ncfg_probe0);
+    if (np->b_ncfg_probe1)   wgpuBufferRelease(np->b_ncfg_probe1);
+    if (np->b_ncfg_restrict) wgpuBufferRelease(np->b_ncfg_restrict);
+    if (np->b_ncfg_prep)     wgpuBufferRelease(np->b_ncfg_prep);
+    if (np->b_ncfg_reflux)   wgpuBufferRelease(np->b_ncfg_reflux);
+    if (np->b_accum_clr)     wgpuBufferRelease(np->b_accum_clr);
+    if (np->b_accum_add)     wgpuBufferRelease(np->b_accum_add);
+    if (np->b_mc0)           wgpuBufferRelease(np->b_mc0);
+    if (np->b_rdf)           wgpuBufferRelease(np->b_rdf);
+    memset(np, 0, sizeof(*np));
+}
+
+static inline int cpde_async_nested_pair_init(
+    CpdeAsyncNestedPair* np, WGPUDevice dev, const CpdeAsyncSeamRedKit* kt
+) {
+    if (!np || !dev || !kt || !kt->ready) return 0;
+    memset(np, 0, sizeof(*np));
+    WGPUBufferUsage su = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
+    WGPUBufferUsage uu = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    uint64_t rbytes = (uint64_t)kt->max_rvol * (uint64_t)kt->max_nch * 4ull;
+    uint64_t cbytes = (uint64_t)(32u + 64u * kt->max_nch) * 4ull;
+
+    np->b_ncfg_prolong  = cpde_make_buf(dev, cbytes,       su);
+    np->b_ncfg_probe0   = cpde_make_buf(dev, cbytes,       su);
+    np->b_ncfg_probe1   = cpde_make_buf(dev, cbytes,       su);
+    np->b_ncfg_restrict = cpde_make_buf(dev, cbytes,       su);
+    np->b_ncfg_prep     = cpde_make_buf(dev, 32ull * 4ull, su);
+    np->b_ncfg_reflux   = cpde_make_buf(dev, 32ull * 4ull, su);
+    np->b_accum_clr     = cpde_make_buf(dev, 16ull,        uu);
+    np->b_accum_add     = cpde_make_buf(dev, 16ull,        uu);
+    np->b_mc0           = cpde_make_buf(dev, rbytes,       su);
+    np->b_rdf           = cpde_make_buf(dev, rbytes,       su);
+    if (!np->b_ncfg_prolong || !np->b_ncfg_probe0 || !np->b_ncfg_probe1 || !np->b_ncfg_restrict ||
+        !np->b_ncfg_prep || !np->b_ncfg_reflux || !np->b_accum_clr || !np->b_accum_add ||
+        !np->b_mc0 || !np->b_rdf) {
+        cpde_async_nested_pair_destroy(np);
+        return 0;
+    }
+    return 1;
+}
+
+static inline int cpde_async_nested_pair_ensure_bgs(
+    WGPUDevice dev, const CpdeAsyncSeamRedKit* kt, CpdeAsyncNestedPair* np,
+    CpdeAsyncSession* sc, CpdeAsyncSession* sf
+) {
+    if (!dev || !kt || !kt->ready || !np || !sc || !sf || sc == sf) return 0;
+    if (np->bound_c == sc && np->bound_f == sf && np->bg_prolong[0][0]) return 1;
+
+    cpde_async_nested_pair_release_bgs(np);
+    WGPUBuffer cbufs[2] = { sc->b_pa, sc->b_pb };
+    WGPUBuffer fbufs[2] = { sf->b_pa, sf->b_pb };
+
+    for (int pc = 0; pc < 2; pc++) {
+        for (int pf = 0; pf < 2; pf++) {
+            WGPUBuffer b_pro[5] = { np->b_ncfg_prolong, sc->b_nav, cbufs[pc], sf->b_nav, fbufs[pf] };
+            np->bg_prolong[pc][pf] = cpde_async_mk_bg_bufs(dev, kt->bgl_nested5, b_pro, NULL, 5u);
+
+            WGPUBuffer b_res[5] = { np->b_ncfg_restrict, sf->b_nav, fbufs[pf], sc->b_nav, cbufs[pc] };
+            np->bg_restrict[pf][pc] = cpde_async_mk_bg_bufs(dev, kt->bgl_nested5, b_res, NULL, 5u);
+
+            WGPUBuffer b_mc0[6] = { np->b_ncfg_probe0, sc->b_nav, cbufs[pc], sf->b_nav, fbufs[pf], np->b_mc0 };
+            np->bg_probe0_mc0[pc][pf] = cpde_async_mk_bg_bufs(dev, kt->bgl_nested6, b_mc0, NULL, 6u);
+
+            WGPUBuffer b_mc1[6] = { np->b_ncfg_probe0, sc->b_nav, cbufs[pc], sf->b_nav, fbufs[pf], kt->b_seam_mc1 };
+            np->bg_probe0_mc1[pc][pf] = cpde_async_mk_bg_bufs(dev, kt->bgl_nested6, b_mc1, NULL, 6u);
+
+            WGPUBuffer b_rb[6] = { np->b_ncfg_probe1, sc->b_nav, cbufs[pc], sf->b_nav, fbufs[pf], kt->b_seam_rbase };
+            np->bg_probe1_base[pc][pf] = cpde_async_mk_bg_bufs(dev, kt->bgl_nested6, b_rb, NULL, 6u);
+
+            WGPUBuffer b_rc[6] = { np->b_ncfg_probe1, sc->b_nav, cbufs[pc], sf->b_nav, fbufs[pf], kt->b_seam_rcur };
+            np->bg_probe1_cur[pc][pf] = cpde_async_mk_bg_bufs(dev, kt->bgl_nested6, b_rc, NULL, 6u);
+
+            if (!np->bg_prolong[pc][pf] || !np->bg_restrict[pf][pc] ||
+                !np->bg_probe0_mc0[pc][pf] || !np->bg_probe0_mc1[pc][pf] ||
+                !np->bg_probe1_base[pc][pf] || !np->bg_probe1_cur[pc][pf]) {
+                cpde_async_nested_pair_release_bgs(np);
+                return 0;
+            }
+        }
+        WGPUBuffer b_ref[4] = { np->b_ncfg_reflux, sc->b_nav, kt->b_seam_du, cbufs[pc] };
+        np->bg_reflux[pc] = cpde_async_mk_bg_bufs(dev, kt->bgl_nested4, b_ref, NULL, 4u);
+        if (!np->bg_reflux[pc]) { cpde_async_nested_pair_release_bgs(np); return 0; }
+    }
+
+    WGPUBuffer b_prp[6] = { np->b_ncfg_prep, sc->b_nav, np->b_mc0, kt->b_seam_mc1, np->b_rdf, kt->b_seam_du };
+    np->bg_prep_reflux = cpde_async_mk_bg_bufs(dev, kt->bgl_nested6, b_prp, NULL, 6u);
+
+    uint64_t acc_sz[4]  = { 16ull, WGPU_WHOLE_SIZE, WGPU_WHOLE_SIZE, WGPU_WHOLE_SIZE };
+    WGPUBuffer b_ac0[4] = { np->b_accum_clr, kt->b_seam_rbase, kt->b_seam_rcur, np->b_rdf };
+    WGPUBuffer b_ac1[4] = { np->b_accum_add, kt->b_seam_rbase, kt->b_seam_rcur, np->b_rdf };
+    np->bg_accum_clr = cpde_async_mk_bg_bufs(dev, kt->bgl_nested_accum, b_ac0, acc_sz, 4u);
+    np->bg_accum_add = cpde_async_mk_bg_bufs(dev, kt->bgl_nested_accum, b_ac1, acc_sz, 4u);
+    if (!np->bg_prep_reflux || !np->bg_accum_clr || !np->bg_accum_add) {
+        cpde_async_nested_pair_release_bgs(np);
+        return 0;
+    }
+    np->bound_c = sc;
+    np->bound_f = sf;
+    return 1;
+}
+
+static inline int cpde_async_nested_pair_queue(
+    WGPUContext* ctx,
+    const CpdeAsyncSeamRedKit* kt,
+    CpdeAsyncNestedPair* np,
+    CpdeAsyncSession* sc, int c_tag,
+    CpdeAsyncSession* sf, int f_tag,
+    int k_macro,
+    int collar_vox,
+    int conserve_mask,
+    int reflux_mask,
+    int wall_mode_c,
+    const int* box6,
+    double ox_c, double oy_c, double oz_c, double h_c,
+    double ox_f, double oy_f, double oz_f, double h_f,
+    const float* fold_pal_c, const float* fold_pal_f
+) {
+    if (!ctx || !ctx->device || !ctx->queue || !kt || !kt->ready || !np || !sc || !sf || !box6 || sc == sf) return 0;
+    if (sc->n_ch != sf->n_ch || sc->n_ch == 0u || sc->n_ch > kt->max_nch || sc->n_ch > 32u) return 0;
+    if (sc->queued_na <= 0 || sf->queued_na <= 0 || sf->queued_steps <= 0) return 0;
+
+    int cx0 = box6[0], cx1 = box6[1], cy0 = box6[2], cy1 = box6[3], cz0 = box6[4], cz1 = box6[5];
+    int rx = cx1 - cx0 + 2, ry = cy1 - cy0 + 2, rz = cz1 - cz0 + 2;
+    if (rx <= 2 || ry <= 2 || rz <= 2) return 0;
+    uint32_t r_vol = (uint32_t)(rx * ry * rz);
+    if (r_vol == 0u || r_vol > kt->max_rvol) return 0;
+
+    if (!cpde_async_nested_pair_ensure_bgs(ctx->device, kt, np, sc, sf)) return 0;
+
+    WGPUQueue q     = ctx->queue;
+    uint32_t nch    = sc->n_ch;
+    float ncfg[32 + 64 * 32];
+    const uint64_t full_bytes = (uint64_t)(32u + 64u * nch) * sizeof(float);
+    const float dox_fc = (float)(ox_f - ox_c), doy_fc = (float)(oy_f - oy_c), doz_fc = (float)(oz_f - oz_c);
+    const float dox_cf = (float)(ox_c - ox_f), doy_cf = (float)(oy_c - oy_f), doz_cf = (float)(oz_c - oz_f);
+    const float hc_f   = (float)h_c, hf_f = (float)h_f;
+    const float inv_hc = 1.0f / fmaxf(1.0e-18f, hc_f);
+    const float inv_hf = 1.0f / fmaxf(1.0e-18f, hf_f);
+    const float col_f  = (float)((collar_vox > 0) ? collar_vox : 2);
+
+    memset(ncfg, 0, full_bytes);
+    ncfg[0]  = (float)sc->bdim;
+    ncfg[1]  = (float)sf->bdim;
+    ncfg[2]  = (float)nch;
+    ncfg[3]  = (float)wall_mode_c;
+    ncfg[6]  = col_f;
+    ncfg[7]  = -1.0f;
+    ncfg[8]  = 0.0f;
+    ncfg[10] = dox_fc; ncfg[11] = doy_fc; ncfg[12] = doz_fc;
+    ncfg[13] = inv_hc; ncfg[14] = hf_f;
+    ncfg[20] = -1.0f;  ncfg[21] = 0.0f;
+    ncfg[22] = (float)nch;
+    ncfg[23] = (float)nch;
+    if (fold_pal_c) memcpy(&ncfg[32], fold_pal_c, (size_t)(64u * nch) * sizeof(float));
+    wgpuQueueWriteBuffer(q, np->b_ncfg_prolong, 0ull, ncfg, full_bytes);
+
+    memset(ncfg, 0, full_bytes);
+    ncfg[0]  = (float)sc->bdim;
+    ncfg[1]  = (float)sf->bdim;
+    ncfg[2]  = (float)nch;
+    ncfg[3]  = (float)sc->pcap;
+    ncfg[4]  = (float)sf->pcap;
+    ncfg[5]  = 0.0f;
+    ncfg[6]  = col_f;
+    ncfg[7]  = (float)cx0; ncfg[8]  = (float)cx1;
+    ncfg[9]  = (float)cy0; ncfg[10] = (float)cy1;
+    ncfg[11] = (float)cz0; ncfg[12] = (float)cz1;
+    ncfg[13] = dox_fc; ncfg[14] = doy_fc; ncfg[15] = doz_fc;
+    ncfg[16] = hc_f;   ncfg[17] = hf_f;
+    ncfg[18] = inv_hc; ncfg[19] = inv_hf;
+    ncfg[22] = (float)nch;
+    ncfg[23] = (float)nch;
+    if (fold_pal_c) memcpy(&ncfg[32], fold_pal_c, (size_t)(64u * nch) * sizeof(float));
+    wgpuQueueWriteBuffer(q, np->b_ncfg_probe0, 0ull, ncfg, full_bytes);
+
+    ncfg[5] = 1.0f;
+    if (fold_pal_f) memcpy(&ncfg[32], fold_pal_f, (size_t)(64u * nch) * sizeof(float));
+    else            memset(&ncfg[32], 0,          (size_t)(64u * nch) * sizeof(float));
+    wgpuQueueWriteBuffer(q, np->b_ncfg_probe1, 0ull, ncfg, full_bytes);
+
+    memset(ncfg, 0, full_bytes);
+    ncfg[0]  = (float)sc->bdim;
+    ncfg[1]  = (float)sf->bdim;
+    ncfg[2]  = (float)nch;
+    ncfg[3]  = (float)sc->pcap;
+    ncfg[4]  = (float)sf->pcap;
+    ncfg[5]  = -1.0f;
+    ncfg[6]  = (float)conserve_mask;
+    ncfg[7]  = (float)cx0; ncfg[8]  = (float)cx1;
+    ncfg[9]  = (float)cy0; ncfg[10] = (float)cy1;
+    ncfg[11] = (float)cz0; ncfg[12] = (float)cz1;
+    ncfg[13] = dox_cf; ncfg[14] = doy_cf; ncfg[15] = doz_cf;
+    ncfg[16] = hc_f;   ncfg[17] = hf_f;
+    ncfg[18] = inv_hf; ncfg[19] = inv_hc * inv_hc * inv_hc;
+    ncfg[20] = -1.0f;  ncfg[21] = 0.0f;
+    ncfg[22] = (float)nch;
+    ncfg[23] = (float)nch;
+    if (fold_pal_f) memcpy(&ncfg[32], fold_pal_f, (size_t)(64u * nch) * sizeof(float));
+    wgpuQueueWriteBuffer(q, np->b_ncfg_restrict, 0ull, ncfg, full_bytes);
+
+    float rcfg[32];
+    memset(rcfg, 0, sizeof(rcfg));
+    rcfg[0]  = (float)sc->bdim;
+    rcfg[2]  = (float)nch;
+    rcfg[3]  = (float)sc->pcap;
+    rcfg[5]  = (float)reflux_mask;
+    rcfg[6]  = col_f;
+    rcfg[7]  = (float)cx0; rcfg[8]  = (float)cx1;
+    rcfg[9]  = (float)cy0; rcfg[10] = (float)cy1;
+    rcfg[11] = (float)cz0; rcfg[12] = (float)cz1;
+    rcfg[16] = hc_f;
+    rcfg[22] = (float)nch;
+    wgpuQueueWriteBuffer(q, np->b_ncfg_prep,   0ull, rcfg, sizeof(rcfg));
+    wgpuQueueWriteBuffer(q, np->b_ncfg_reflux, 0ull, rcfg, sizeof(rcfg));
+
+    uint32_t ac_clr[4] = { r_vol * nch, 1u, 0u, 0u };
+    uint32_t ac_add[4] = { r_vol * nch, 0u, 0u, 0u };
+    wgpuQueueWriteBuffer(q, np->b_accum_clr, 0ull, ac_clr, 16ull);
+    wgpuQueueWriteBuffer(q, np->b_accum_add, 0ull, ac_add, 16ull);
+
+    np->queued  = 1;
+    np->c_tag   = c_tag;
+    np->f_tag   = f_tag;
+    np->k_macro = (k_macro < 1) ? 1 : ((k_macro > 8) ? 8 : k_macro);
+    np->r_vol   = r_vol;
+    return 1;
+}
+
+static inline int cpde_async_nested_pair_encode_pre_coarse(
+    const CpdeAsyncSeamRedKit* kt, CpdeAsyncNestedPair* np, WGPUComputePassEncoder cpass
+) {
+    if (!kt || !kt->ready || !np || !np->queued || !np->bound_c || !np->bound_f || !cpass) return 0;
+    CpdeAsyncSession* sc = np->bound_c;
+    CpdeAsyncSession* sf = np->bound_f;
+    uint32_t na_f   = (uint32_t)sf->queued_na;
+    uint32_t wg_prb = (np->r_vol + 63u) / 64u;
+    uint32_t wg_acc = (np->r_vol * sc->n_ch + 63u) / 64u;
+    int dispatches  = 0;
+
+    wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_probe);
+    wgpuComputePassEncoderSetBindGroup(cpass, 0, np->bg_probe0_mc0[sc->gpu_ping][sf->gpu_ping], 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(cpass, wg_prb, 1u, 1u);
+    dispatches++;
+
+    for (int ks = 0; ks < np->k_macro; ks++) {
+        wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_prolong);
+        wgpuComputePassEncoderSetBindGroup(cpass, 0, np->bg_prolong[sc->gpu_ping][sf->gpu_ping], 0, NULL);
+        wgpuComputePassEncoderDispatchWorkgroups(cpass, sf->ndir, 1u, 1u);
+
+        wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_probe);
+        wgpuComputePassEncoderSetBindGroup(cpass, 0, np->bg_probe1_base[sc->gpu_ping][sf->gpu_ping], 0, NULL);
+        wgpuComputePassEncoderDispatchWorkgroups(cpass, wg_prb, 1u, 1u);
+
+        dispatches += 2 + cpde_async_encode_pde_steps(sf, cpass, na_f, sf->queued_steps);
+
+        wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_probe);
+        wgpuComputePassEncoderSetBindGroup(cpass, 0, np->bg_probe1_cur[sc->gpu_ping][sf->gpu_ping], 0, NULL);
+        wgpuComputePassEncoderDispatchWorkgroups(cpass, wg_prb, 1u, 1u);
+
+        wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_accum);
+        wgpuComputePassEncoderSetBindGroup(cpass, 0, (ks == 0) ? np->bg_accum_clr : np->bg_accum_add, 0, NULL);
+        wgpuComputePassEncoderDispatchWorkgroups(cpass, wg_acc, 1u, 1u);
+        dispatches += 2;
+    }
+    return dispatches;
+}
+
+static inline int cpde_async_nested_pair_encode_post_coarse(
+    const CpdeAsyncSeamRedKit* kt, CpdeAsyncNestedPair* np, WGPUComputePassEncoder cpass
+) {
+    if (!kt || !kt->ready || !np || !np->queued || !np->bound_c || !np->bound_f || !cpass) return 0;
+    CpdeAsyncSession* sc = np->bound_c;
+    CpdeAsyncSession* sf = np->bound_f;
+    uint32_t wg_prb = (np->r_vol + 63u) / 64u;
+
+    wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_probe);
+    wgpuComputePassEncoderSetBindGroup(cpass, 0, np->bg_probe0_mc1[sc->gpu_ping][sf->gpu_ping], 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(cpass, wg_prb, 1u, 1u);
+
+    wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_restrict);
+    wgpuComputePassEncoderSetBindGroup(cpass, 0, np->bg_restrict[sf->gpu_ping][sc->gpu_ping], 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(cpass, sc->ndir, 1u, 1u);
+
+    wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_prep);
+    wgpuComputePassEncoderSetBindGroup(cpass, 0, np->bg_prep_reflux, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(cpass, sc->n_ch, 1u, 1u);
+
+    wgpuComputePassEncoderSetPipeline(cpass, kt->p_nested_reflux);
+    wgpuComputePassEncoderSetBindGroup(cpass, 0, np->bg_reflux[sc->gpu_ping], 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(cpass, wg_prb, 1u, 1u);
+
+    np->queued = 0;
+    return 4;
+}
+
+static inline void cpde_async_monitor_destroy(WGPUContext* ctx, CpdeAsyncChannelMonitor* m) {
+    if (!m) return;
+    cpde_async_stage_destroy(ctx, &m->stg);
+    if (m->bg_fin) wgpuBindGroupRelease(m->bg_fin);
+    if (m->bg_b)   wgpuBindGroupRelease(m->bg_b);
+    if (m->bg_a)   wgpuBindGroupRelease(m->bg_a);
+    if (m->b_meta) wgpuBufferRelease(m->b_meta);
+    if (m->b_cfg)  wgpuBufferRelease(m->b_cfg);
+    memset(m, 0, sizeof(*m));
+}
+
+static inline int cpde_async_monitor_init(
+    CpdeAsyncChannelMonitor* m, WGPUContext* ctx, const CpdeAsyncSeamRedKit* kt, const CpdeAsyncSession* sess
+) {
+    if (!m || !ctx || !ctx->device || !kt || !kt->ready || !sess) return 0;
+    memset(m, 0, sizeof(*m));
+    WGPUDevice dev = ctx->device;
+    WGPUBufferUsage su = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
+    uint64_t rmeta_bytes = (uint64_t)(6u + sess->pcap * 6u) * 4ull;
+    m->b_cfg  = cpde_make_buf(dev, 32ull * 4ull, su);
+    m->b_meta = cpde_make_buf(dev, rmeta_bytes,  su);
+    if (!m->b_cfg || !m->b_meta || !cpde_async_stage_init(&m->stg, dev, 24ull, 1u)) {
+        cpde_async_monitor_destroy(ctx, m);
+        return 0;
+    }
+    WGPUBuffer ba[4] = { m->b_cfg, sess->b_nav, sess->b_pa, m->b_meta };
+    WGPUBuffer bb[4] = { m->b_cfg, sess->b_nav, sess->b_pb, m->b_meta };
+    WGPUBuffer bf[2] = { m->b_cfg, m->b_meta };
+    m->bg_a   = cpde_async_mk_bg_bufs(dev, kt->bgl_nested4,   ba, NULL, 4u);
+    m->bg_b   = cpde_async_mk_bg_bufs(dev, kt->bgl_nested4,   bb, NULL, 4u);
+    m->bg_fin = cpde_async_mk_bg_bufs(dev, kt->bgl_red_final, bf, NULL, 2u);
+    if (!m->bg_a || !m->bg_b || !m->bg_fin) {
+        cpde_async_monitor_destroy(ctx, m);
+        return 0;
+    }
+    return 1;
+}
+
+static inline void cpde_async_monitor_queue(
+    CpdeAsyncChannelMonitor* m, WGPUQueue queue, const CpdeAsyncSession* sess, int na, int ch, int is_solid_ch
+) {
+    if (!m || !queue || !sess || na <= 0) return;
+    float rcfg[8] = {
+        (float)sess->bdim, (float)na, (float)sess->pcap, (float)sess->n_ch,
+        (float)ch, is_solid_ch ? 1.0f : 0.0f, 0.0f, 0.0f
+    };
+    wgpuQueueWriteBuffer(queue, m->b_cfg, 0ull, rcfg, sizeof(rcfg));
+}
+
+static inline int cpde_async_monitor_encode_pass(
+    const CpdeAsyncSeamRedKit* kt, const CpdeAsyncChannelMonitor* m,
+    const CpdeAsyncSession* sess, uint32_t na, WGPUComputePassEncoder cpass
+) {
+    if (!kt || !kt->ready || !m || !sess || !cpass || na == 0u) return 0;
+    WGPUBindGroup rbg = (sess->gpu_ping == 0) ? m->bg_a : m->bg_b;
+    WGPUComputePipeline p_brk = sess->is_f16 ? kt->p_red_brick_f16 : kt->p_red_brick_f32;
+    wgpuComputePassEncoderSetPipeline(cpass, p_brk);
+    wgpuComputePassEncoderSetBindGroup(cpass, 0, rbg, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(cpass, na, 1u, 1u);
+    wgpuComputePassEncoderSetPipeline(cpass, kt->p_red_final);
+    wgpuComputePassEncoderSetBindGroup(cpass, 0, m->bg_fin, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(cpass, 1u, 1u, 1u);
+    return 2;
+}
+
+static inline void cpde_async_monitor_encode_copy(
+    CpdeAsyncChannelMonitor* m, const CpdeAsyncSession* sess, WGPUCommandEncoder enc
+) {
+    if (!m || !sess || !enc || m->stg.in_flight) return;
+    wgpuCommandEncoderCopyBufferToBuffer(enc, m->b_meta, 0ull, m->stg.buf, 0ull, 24ull);
+    m->stg.copy_bytes   = 24ull;
+    m->stg.na           = 1;
+    m->stg.epoch        = sess->epoch;
+    m->stg.pending_kick = 1;
+}
+
+static inline void cpde_async_monitor_harvest(CpdeAsyncChannelMonitor* m, int expected_epoch) {
+    if (!m || !cpde_async_ready(&m->stg)) return;
+    const float* r6 = (const float*)cpde_async_begin_harvest(&m->stg, expected_epoch);
+    if (r6) {
+        for (int k = 0; k < 6; k++) m->last_obs[k] = isfinite(r6[k]) ? (double)r6[k] : 0.0;
+        cpde_async_end_harvest(&m->stg);
+    }
+}
+
+static inline int cpde_async_reduce_channel_sync(
+    const CpdeAsyncSeamRedKit* kt,
+    WGPUContext* ctx,
+    CpdeAsyncSession* s,
+    int ch,
+    const uint32_t* dir,
+    const uint32_t* hdr,
+    const uint8_t* mat_pool,
+    const uint8_t* sdf_pool,
+    const void* cpu_words,
+    const int* unf_slots,
+    int n_unf,
+    const float* fold_pal,
+    const float* solid_amb,
+    int solid_mask,
+    double* out5
+) {
+    if (!out5) return 0;
+    for (int k = 0; k < 5; k++) out5[k] = 0.0;
+    if (!kt || !kt->ready || !ctx || !ctx->device || !s || !dir || !hdr || !mat_pool ||
+        ch < 0 || (uint32_t)ch >= s->n_ch) return 0;
+
+    int is_sch = (solid_mask == -1) ? 1 : ((ch < 31 && (solid_mask & (1 << ch)) != 0) ? 1 : 0);
+    double s_vol = 0.0, s_l1 = 0.0, s_l2 = 0.0, vmin = 0.0, vmax = 0.0;
+    int any_v = 0;
+
+    int* unf_bi = (int*)malloc((size_t)s->ndir * sizeof(int));
+    if (!unf_bi) return 0;
+    int n_unf_bi = 0;
+
+    for (uint32_t bi = 0u; bi < s->ndir; bi++) {
+        uint32_t sl = dir[bi];
+        if (sl == 0u) {
+            if (!any_v) { vmin = vmax = 0.0; any_v = 1; }
+            else { if (0.0 < vmin) vmin = 0.0; if (0.0 > vmax) vmax = 0.0; }
+        } else if ((sl & CBLAS_FOLD_BIT) != 0u) {
+            uint32_t pay  = sl & CBLAS_PAYLOAD30;
+            uint32_t ftag = pay & CPDE_FOLD_TAG_MASK;
+            int is_stf = (ftag == CPDE_STATE_FOLD_TAG);
+            int is_slf = (ftag == CPDE_SOLID_FOLD_TAG);
+            int ok     = is_slf ? is_sch : 1;
+            double uv  = 0.0;
+            if (is_stf && fold_pal) {
+                uv = (double)fold_pal[(size_t)(pay & 0x3Fu) * (size_t)s->n_ch + (size_t)ch];
+            } else if (is_slf) {
+                uv = (is_sch && solid_amb) ? (double)solid_amb[ch] : 0.0;
+            } else if (ch == 0) {
+                uv = (double)(pay & 0xFFFFu) * (1.0 / 256.0);
+            }
+            if (ok) {
+                s_vol += 64.0 * uv;
+                s_l1  += 64.0 * fabs(uv);
+                s_l2  += 64.0 * (uv * uv);
+                if (!any_v) { vmin = vmax = uv; any_v = 1; }
+                else { if (uv < vmin) vmin = uv; if (uv > vmax) vmax = uv; }
+            }
+        } else {
+            unf_bi[n_unf_bi++] = (int)bi;
+        }
+    }
+
+#ifndef __EMSCRIPTEN__
+    if (n_unf_bi > 0) {
+        if (cpu_words && (!s->ever_uploaded || n_unf > 0)) {
+            if (!s->ever_uploaded) {
+                cpde_mark_all_unfolded(dir, s->ndir, s->pcap, s->cpu_dirty_bmap);
+                s->ever_uploaded = 1;
+            }
+            for (int k = 0; k < n_unf; k++) cpde_mark_slot(s->cpu_dirty_bmap, s->pcap, unf_slots[k]);
+            cpde_upload_dirty_slots_u32(ctx->queue, s->b_pa, s->b_pb, s->b_pc,
+                                        (const uint32_t*)cpu_words, s->stride_u32, s->pcap, s->cpu_dirty_bmap);
+        }
+        uint32_t n_nav = cpde_pack_nav(s->nav_scratch, dir, s->ndir, hdr, s->pcap, mat_pool, sdf_pool,
+                                       unf_bi, (uint32_t)n_unf_bi);
+        wgpuQueueWriteBuffer(ctx->queue, s->b_nav, 0ull, s->nav_scratch, (uint64_t)n_nav * 4ull);
+
+        float rcfg[8] = {
+            (float)s->bdim, (float)n_unf_bi, (float)s->pcap, (float)s->n_ch,
+            (float)ch, is_sch ? 1.0f : 0.0f, 0.0f, 0.0f
+        };
+        wgpuQueueWriteBuffer(ctx->queue, kt->b_red_cfg, 0ull, rcfg, sizeof(rcfg));
+
+        WGPUBuffer act_buf = cpde_async_session_active_buf(s);
+        WGPUBuffer b4[4]   = { kt->b_red_cfg, s->b_nav, act_buf, kt->b_red_meta };
+        WGPUBindGroup bg_b = cpde_async_mk_bg_bufs(ctx->device, kt->bgl_nested4, b4, NULL, 4u);
+        if (bg_b) {
+            WGPUComputePipeline p_brk = s->is_f16 ? kt->p_red_brick_f16 : kt->p_red_brick_f32;
+            WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, NULL);
+            WGPUComputePassEncoder cpass = wgpuCommandEncoderBeginComputePass(enc, NULL);
+            wgpuComputePassEncoderSetPipeline(cpass, p_brk);
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, bg_b, 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, (uint32_t)n_unf_bi, 1u, 1u);
+            wgpuComputePassEncoderSetPipeline(cpass, kt->p_red_final);
+            wgpuComputePassEncoderSetBindGroup(cpass, 0, kt->bg_red_fin, 0, NULL);
+            wgpuComputePassEncoderDispatchWorkgroups(cpass, 1u, 1u, 1u);
+            wgpuComputePassEncoderEnd(cpass);
+            wgpuComputePassEncoderRelease(cpass);
+            wgpuCommandEncoderCopyBufferToBuffer(enc, kt->b_red_meta, 0ull, kt->b_red_stg, 0ull, 24ull);
+            WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+            wgpuCommandEncoderRelease(enc);
+            wgpuQueueSubmit(ctx->queue, 1, &cb);
+            wgpuCommandBufferRelease(cb);
+            wgpuBindGroupRelease(bg_b);
+            wgpuDevicePoll(ctx->device, 1, NULL);
+
+            CpdeAsyncStage tmp_stg;
+            memset(&tmp_stg, 0, sizeof(tmp_stg));
+            WGPUBufferMapCallbackInfo mcb = {
+                .mode = WGPUCallbackMode_AllowSpontaneous, .callback = cpde_on_map_cb, .userdata1 = &tmp_stg,
+            };
+            wgpuBufferMapAsync(kt->b_red_stg, WGPUMapMode_Read, 0ull, 24ull, mcb);
+            while (!tmp_stg.map_done) wgpuInstanceProcessEvents(ctx->instance);
+            if (tmp_stg.map_ok) {
+                const float* o6 = (const float*)wgpuBufferGetConstMappedRange(kt->b_red_stg, 0ull, 24ull);
+                if (o6) {
+                    s_vol += (double)o6[0];
+                    s_l1  += (double)o6[1];
+                    s_l2  += (double)o6[2];
+                    if (o6[5] > 0.5f) {
+                        double gmin = (double)o6[3], gmax = (double)o6[4];
+                        if (!any_v) { vmin = gmin; vmax = gmax; any_v = 1; }
+                        else { if (gmin < vmin) vmin = gmin; if (gmax > vmax) vmax = gmax; }
+                    }
+                }
+                wgpuBufferUnmap(kt->b_red_stg);
+            }
+        }
+    }
+#else
+    (void)sdf_pool; (void)cpu_words; (void)unf_slots; (void)n_unf;
+#endif
+    free(unf_bi);
+    out5[0] = s_vol;
+    out5[1] = s_l1;
+    out5[2] = s_l2;
+    out5[3] = any_v ? vmin : 0.0;
+    out5[4] = any_v ? vmax : 0.0;
+    return 1;
+}
+
+/* Turnkey Active-Brick `PdeParcelGrid` -> VRAM `RingPool` (`pool_hdr_buf`, `pool_cell_buf`) Synthesizer! */
+typedef struct CpdeParcelRingPoolGpu {
+    WGPUContext*        ctx;
+    uint32_t            pool_cap_gpu;
+    uint32_t            max_parcels;
+    uint32_t            max_active_bricks;
+    uint64_t            parcel_slice_bytes;
+    uint64_t            parcel_stride_bytes;
+    WGPUBindGroupLayout bgl;
+    WGPUPipelineLayout  pl;
+    WGPUComputePipeline pipe;
+    WGPUBindGroup       bg;
+    WGPUBuffer          comp_uni_buf;
+    WGPUBuffer          active_brick_buf;
+    WGPUBuffer          parcel_cells_buf;
+    uint32_t*           dedup_scratch;
+    uint32_t*           seen_bmap;
+    uint32_t            num_active_bricks;
+    uint32_t            comp_tick;
+} CpdeParcelRingPoolGpu;
+
+static inline void cpde_parcel_ringpool_destroy(CpdeParcelRingPoolGpu* pg) {
+    if (!pg) return;
+    if (pg->bg)               wgpuBindGroupRelease(pg->bg);
+    if (pg->pipe)             wgpuComputePipelineRelease(pg->pipe);
+    if (pg->pl)               wgpuPipelineLayoutRelease(pg->pl);
+    if (pg->bgl)              wgpuBindGroupLayoutRelease(pg->bgl);
+    if (pg->comp_uni_buf)     wgpuBufferRelease(pg->comp_uni_buf);
+    if (pg->active_brick_buf) wgpuBufferRelease(pg->active_brick_buf);
+    if (pg->parcel_cells_buf) wgpuBufferRelease(pg->parcel_cells_buf);
+    free(pg->dedup_scratch);
+    free(pg->seen_bmap);
+    memset(pg, 0, sizeof(*pg));
+}
+
+static inline int cpde_parcel_ringpool_init(
+    CpdeParcelRingPoolGpu* pg,
+    WGPUContext* ctx,
+    WGPUBuffer pool_hdr_buf,
+    WGPUBuffer pool_cell_buf,
+    uint32_t pool_cap_gpu,
+    uint32_t max_parcels,
+    uint32_t max_active_bricks,
+    const char* compute_wgsl,
+    const char* entry_point
+) {
+    if (!pg || !ctx || !ctx->device || !pool_hdr_buf || !pool_cell_buf || !compute_wgsl || !entry_point ||
+        pool_cap_gpu == 0u || max_parcels == 0u || max_active_bricks == 0u) return 0;
+    memset(pg, 0, sizeof(*pg));
+    pg->ctx                 = ctx;
+    pg->pool_cap_gpu        = pool_cap_gpu;
+    pg->max_parcels         = max_parcels;
+    pg->max_active_bricks   = max_active_bricks;
+    pg->parcel_slice_bytes  = 16384ull;
+    pg->parcel_stride_bytes = 32ull * pg->parcel_slice_bytes;
+
+    uint64_t act_bytes = (uint64_t)max_active_bricks * 16ull;
+    uint64_t par_bytes = (uint64_t)max_parcels * pg->parcel_stride_bytes;
+    WGPUDevice dev = ctx->device;
+
+    pg->comp_uni_buf     = cpde_make_buf(dev, 64ull,     WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+    pg->active_brick_buf = cpde_make_buf(dev, act_bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    pg->parcel_cells_buf = cpde_make_buf(dev, par_bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    pg->dedup_scratch    = (uint32_t*)calloc((size_t)max_active_bricks * 4u, sizeof(uint32_t));
+    pg->seen_bmap        = (uint32_t*)calloc((size_t)((pool_cap_gpu + 31u) / 32u), sizeof(uint32_t));
+    if (!pg->comp_uni_buf || !pg->active_brick_buf || !pg->parcel_cells_buf || !pg->dedup_scratch || !pg->seen_bmap) {
+        cpde_parcel_ringpool_destroy(pg);
+        return 0;
+    }
+
+    WGPUBindGroupLayoutEntry c_ent[5];
+    memset(c_ent, 0, sizeof(c_ent));
+    c_ent[0] = (WGPUBindGroupLayoutEntry){ .binding = 0u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Uniform, .minBindingSize = 32 } };
+    c_ent[1] = (WGPUBindGroupLayoutEntry){ .binding = 1u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+    c_ent[2] = (WGPUBindGroupLayoutEntry){ .binding = 2u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_ReadOnlyStorage } };
+    c_ent[3] = (WGPUBindGroupLayoutEntry){ .binding = 3u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+    c_ent[4] = (WGPUBindGroupLayoutEntry){ .binding = 4u, .visibility = WGPUShaderStage_Compute, .buffer = { .type = WGPUBufferBindingType_Storage } };
+    WGPUBindGroupLayoutDescriptor c_bgld = { .entryCount = 5u, .entries = c_ent };
+    pg->bgl = wgpuDeviceCreateBindGroupLayout(dev, &c_bgld);
+    WGPUPipelineLayoutDescriptor c_pld = { .bindGroupLayoutCount = 1u, .bindGroupLayouts = &pg->bgl };
+    pg->pl   = wgpuDeviceCreatePipelineLayout(dev, &c_pld);
+    pg->pipe = cpde_compile_pipe(dev, pg->pl, compute_wgsl, entry_point);
+    if (!pg->pipe) { cpde_parcel_ringpool_destroy(pg); return 0; }
+
+    WGPUBuffer b5[5]  = { pg->comp_uni_buf, pg->active_brick_buf, pg->parcel_cells_buf, pool_hdr_buf, pool_cell_buf };
+    uint64_t sz5[5]   = { 32ull, act_bytes, par_bytes, (uint64_t)pool_cap_gpu * 32ull, (uint64_t)pool_cap_gpu * 256ull };
+    pg->bg = cpde_async_mk_bg_bufs(dev, pg->bgl, b5, sz5, 5u);
+    if (!pg->bg) { cpde_parcel_ringpool_destroy(pg); return 0; }
+    return 1;
+}
+
+static inline void cpde_parcel_ringpool_upload_slab(
+    CpdeParcelRingPoolGpu* pg, int parcel_slot, int z0, int zcount, const uint32_t* slab_words
+) {
+    if (!pg || !pg->ctx || !pg->parcel_cells_buf || !slab_words || zcount <= 0) return;
+    if (parcel_slot < 0 || (uint32_t)parcel_slot >= pg->max_parcels || z0 < 0 || z0 >= 32) return;
+    int zc = (z0 + zcount > 32) ? (32 - z0) : zcount;
+    if (zc <= 0) return;
+    uint64_t off   = (uint64_t)parcel_slot * pg->parcel_stride_bytes + (uint64_t)z0 * pg->parcel_slice_bytes;
+    uint64_t bytes = (uint64_t)zc * pg->parcel_slice_bytes;
+    wgpuQueueWriteBuffer(pg->ctx->queue, pg->parcel_cells_buf, off, slab_words, bytes);
+}
+
+static inline void cpde_parcel_ringpool_set_active_bricks(
+    CpdeParcelRingPoolGpu* pg, const uint32_t* brick_words, int num_bricks,
+    float p0, float p1, float p2, float p3
+) {
+    if (!pg) return;
+    uint32_t raw_nb = (num_bricks > 0) ? (uint32_t)num_bricks : 0u;
+    if (!pg->pipe || !pg->comp_uni_buf || !pg->active_brick_buf || raw_nb == 0u || !brick_words) {
+        pg->num_active_bricks = 0u;
+        return;
+    }
+    memset(pg->seen_bmap, 0, (size_t)((pg->pool_cap_gpu + 31u) / 32u) * sizeof(uint32_t));
+    uint32_t out_n = 0u;
+    for (int i = (int)raw_nb - 1; i >= 0 && out_n < pg->max_active_bricks; i--) {
+        uint32_t r_pid = brick_words[(size_t)i * 4u + 2u];
+        if (r_pid == 0u || r_pid >= pg->pool_cap_gpu) continue;
+        uint32_t w = r_pid >> 5u, m = 1u << (r_pid & 31u);
+        if ((pg->seen_bmap[w] & m) != 0u) continue;
+        pg->seen_bmap[w] |= m;
+        size_t db = (size_t)out_n * 4u, sb = (size_t)i * 4u;
+        pg->dedup_scratch[db + 0u] = brick_words[sb + 0u];
+        pg->dedup_scratch[db + 1u] = brick_words[sb + 1u];
+        pg->dedup_scratch[db + 2u] = brick_words[sb + 2u];
+        pg->dedup_scratch[db + 3u] = brick_words[sb + 3u];
+        out_n++;
+    }
+    pg->num_active_bricks = out_n;
+    if (out_n == 0u) return;
+
+    wgpuQueueWriteBuffer(pg->ctx->queue, pg->active_brick_buf, 0ull, pg->dedup_scratch, (uint64_t)out_n * 16ull);
+    pg->comp_tick++;
+    struct {
+        uint32_t num_bricks;
+        uint32_t tick;
+        float    f0, f1, f2, f3, pad0, pad1;
+    } cuni = { out_n, pg->comp_tick, p0, p1, p2, p3, 0.0f, 0.0f };
+    wgpuQueueWriteBuffer(pg->ctx->queue, pg->comp_uni_buf, 0ull, &cuni, 32ull);
+}
+
+static inline void cpde_parcel_ringpool_encode_pass(CpdeParcelRingPoolGpu* pg, WGPUCommandEncoder enc) {
+    if (!pg || !enc || !pg->pipe || !pg->bg || pg->num_active_bricks == 0u) return;
+    WGPUComputePassEncoder cpass = wgpuCommandEncoderBeginComputePass(enc, NULL);
+    wgpuComputePassEncoderSetPipeline(cpass, pg->pipe);
+    wgpuComputePassEncoderSetBindGroup(cpass, 0, pg->bg, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(cpass, pg->num_active_bricks, 1u, 1u);
+    wgpuComputePassEncoderEnd(cpass);
+    wgpuComputePassEncoderRelease(cpass);
+}
+
+#ifndef __EMSCRIPTEN__
+static inline int cpde_parcel_ringpool_readback_slot_verify(
+    CpdeParcelRingPoolGpu* pg, WGPUBuffer pool_hdr_buf, WGPUBuffer pool_cell_buf,
+    int ring_pool_pid, uint32_t* out_hdr8, uint32_t* out_cells64
+) {
+    if (!pg || !pg->ctx || !pg->ctx->device || !pg->pipe || !pool_hdr_buf || !pool_cell_buf ||
+        ring_pool_pid <= 0 || (uint32_t)ring_pool_pid >= pg->pool_cap_gpu ||
+        pg->num_active_bricks == 0u || !out_hdr8 || !out_cells64) return 0;
+
+    WGPUBuffer staging = cpde_make_buf(pg->ctx->device, 288ull, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead);
+    if (!staging) return 0;
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(pg->ctx->device, NULL);
+    cpde_parcel_ringpool_encode_pass(pg, enc);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, pool_hdr_buf,  (uint64_t)ring_pool_pid * 32ull,  staging, 0ull,  32ull);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, pool_cell_buf, (uint64_t)ring_pool_pid * 256ull, staging, 32ull, 256ull);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(pg->ctx->queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuDevicePoll(pg->ctx->device, 1, NULL);
+
+    MapResult mr = {0};
+    WGPUBufferMapCallbackInfo map_cb = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_map, .userdata1 = &mr };
+    wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0ull, 288ull, map_cb);
+    while (!mr.done) wgpuInstanceProcessEvents(pg->ctx->instance);
+
+    const uint8_t* mapped = (const uint8_t*)wgpuBufferGetConstMappedRange(staging, 0ull, 288ull);
+    if (!mapped) { wgpuBufferRelease(staging); return 0; }
+    memcpy(out_hdr8,    mapped,        32u);
+    memcpy(out_cells64, mapped + 32u, 256u);
+    wgpuBufferUnmap(staging);
+    wgpuBufferRelease(staging);
+    return 1;
+}
+#endif
+
 #endif /* CARP_PDE_WGPU_ASYNC_H */
